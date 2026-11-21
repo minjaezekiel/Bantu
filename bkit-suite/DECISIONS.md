@@ -2437,3 +2437,63 @@ would stop being equivalent the moment a parameter *value* were itself a list or
 a dict, and it costs one dict walk per clone. Recorded as equivalent with the
 mechanism, rather than papered over with a contrived fixture — claiming a gate
 that does not exist is worse than recording its absence ([K70]).
+
+### K75 — naive Bayes, and four fixtures that could not tell the difference
+
+25 mutations over the three models: **23 of the first 25 caught, 2 survived**,
+both fixed and then pinned. Final: **25 run, 25 caught.** What is worth keeping
+is not the count, it is that *every* miss in this phase — and in [K72] and
+[K74] before it — was the same mistake: **a fixture on which the right answer
+and the wrong answer are the same number.** Four instances, in one phase:
+
+**1. `alpha = 0` made both classes impossible, so the prediction did not move.**
+The design's claim is that an unsmoothed naive Bayes lets *one unseen token*
+make an entire class impossible, including for a document that is otherwise
+overwhelmingly that class. The first fixture used nine copies of token 0 as the
+class-0 evidence — and token 0 never appears in class 1 either. So with
+`alpha = 0` **both** log-likelihoods went to `−inf`, `argmax` fell through to the
+lowest label, and the prediction was unchanged. The assertion "something is
+`−inf`" passed while proving nothing.
+
+The fixture now uses tokens seen in *both* classes as the evidence, and the test
+asserts that **exactly one** class goes `−inf` — because if both do, the
+argmax's tie-break hides the error. That assertion is the fixture's own
+precondition, and it is the kind this phase keeps learning to write down.
+
+**2. `BernoulliNB` not binarising at `predict` survived**, because every fixture
+either passed data that was already 0/1 — where binarising is a no-op — or
+checked only `feature_count_`, which is a **fit-time** quantity. [K74]'s lesson
+with a transform in place of a guard: *one side of an estimator is not the
+estimator.*
+
+The replacement is an **invariance**, which is stronger than a value: above the
+threshold the magnitude cannot matter, so two rows with the same above/below
+pattern must have *identical* likelihoods. Without binarisation at predict a
+`40` would multiply its term fortyfold, since the likelihood is
+`x·(log θ − log(1−θ)) + Σ log(1−θ)`. The second assertion runs it the other way
+— thresholding inside `predict` must agree exactly with thresholding outside it.
+
+**3. `predict` returning the class CODE instead of the label survived**, because
+every naive Bayes fixture used labels `0, 1, 2` — which *are* their own codes.
+The kNN sections had used `−5` and `100` for exactly this reason; the naive Bayes
+sections had not, so one file contained both the lesson and the omission. All
+three models are now fitted on labels `−7, 42, 1000`.
+
+**4. [K74]'s `clone()` equivalence has a case that is not equivalent, and
+`priors` is it.** That entry recorded the dict copy as unobservable *while every
+parameter value is a scalar*. `priors` is a **list**, so it is the case where the
+copy earns its keep — and it is now asserted rather than reasoned about: a
+clone's `priors` can be changed without reaching the source.
+
+Recorded with them, from the same battery:
+
+- **`B12` — an untransposed `logtheta` in the GEMM — was caught by 4 assertions
+  and 4 section throws**, which is the triple-loop reference doing its job. A
+  `[n, f] × [C, f]` matmul is non-conformable *unless* `C = f`, and the fixture
+  has `C = 2`, `f = 5`; a square-ish fixture would have made this a silent wrong
+  answer rather than a throw, which is why the reference is the definition and
+  not a rearrangement ([K69] is the same lesson for PCA's `V`).
+- **`B17` — `n_c + α` instead of `n_c + 2α` in Bernoulli's denominator — was
+  caught by 5 assertions**, all of them from the triple loop and the closed form
+  at the all-zero row. Neither is a tolerance: the absent term there *is* the
+  whole likelihood, so a wrong denominator moves a number the test knows exactly.

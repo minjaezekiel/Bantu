@@ -452,6 +452,482 @@ $orig.set_params({"n_neighbors": 2});
 ok(!$orig.fitted(), "set_params invalidates the fit");
 } catch ($e) { section_threw("clone is independent", $e); }
 
+// ── independent references for the three likelihoods ───────────────────────
+// Each is the DEFINITION, written as a triple loop over rows, classes and
+// features, sharing no matmul and no broadcast with the implementation. A
+// reference that reused the GEMM would agree with a transposed parameter
+// matrix; these cannot.
+def bfGaussJLL($X, $mu, $vr, $logprior) {
+    $n = np.shape($X)[0];
+    $C = np.shape($mu)[0];
+    $f = np.shape($X)[1];
+    $out = [];
+    $i = 0;
+    while ($i < $n) {
+        $row = [];
+        $c = 0;
+        while ($c < $C) {
+            $s = np.get($logprior, [$c]);
+            $k = 0;
+            while ($k < $f) {
+                $v = np.get($vr, [$c, $k]);
+                $d = np.get($X, [$i, $k]) - np.get($mu, [$c, $k]);
+                $s = $s - 0.5 * log(2.0 * 3.14159265358979323846 * $v)
+                        - 0.5 * $d * $d / $v;
+                $k = $k + 1;
+            }
+            append($row, $s);
+            $c = $c + 1;
+        }
+        append($out, $row);
+        $i = $i + 1;
+    }
+    return nd($out, "f64");
+}
+def bfMultiJLL($X, $logtheta, $logprior) {
+    $n = np.shape($X)[0];
+    $C = np.shape($logtheta)[0];
+    $f = np.shape($X)[1];
+    $out = [];
+    $i = 0;
+    while ($i < $n) {
+        $row = [];
+        $c = 0;
+        while ($c < $C) {
+            $s = np.get($logprior, [$c]);
+            $k = 0;
+            while ($k < $f) {
+                $s = $s + np.get($X, [$i, $k]) * np.get($logtheta, [$c, $k]);
+                $k = $k + 1;
+            }
+            append($row, $s);
+            $c = $c + 1;
+        }
+        append($out, $row);
+        $i = $i + 1;
+    }
+    return nd($out, "f64");
+}
+def bfBernJLL($B, $logt, $logprior) {
+    $n = np.shape($B)[0];
+    $C = np.shape($logt)[0];
+    $f = np.shape($B)[1];
+    $out = [];
+    $i = 0;
+    while ($i < $n) {
+        $row = [];
+        $c = 0;
+        while ($c < $C) {
+            $s = np.get($logprior, [$c]);
+            $k = 0;
+            while ($k < $f) {
+                $t = exp(np.get($logt, [$c, $k]));
+                $x = np.get($B, [$i, $k]);
+                // The DEFINITION: present features contribute log θ, ABSENT
+                // features contribute log(1 − θ). The second half is the term
+                // the whole model turns on.
+                $s = $s + $x * log($t) + (1.0 - $x) * log(1.0 - $t);
+                $k = $k + 1;
+            }
+            append($row, $s);
+            $c = $c + 1;
+        }
+        append($out, $row);
+        $i = $i + 1;
+    }
+    return nd($out, "f64");
+}
+
+print("");
+print("== GaussianNB, against the definition ==");
+try {
+np.seed(7);
+$gX = np.concat([np.add(np.randn([30, 4], 0.0, 0.7), nd([0.0, 0.0, 0.0, 0.0], "f64"), null),
+                 np.add(np.randn([30, 4], 0.0, 0.7), nd([4.0, 4.0, 0.0, 0.0], "f64"), null),
+                 np.add(np.randn([30, 4], 0.0, 0.7), nd([0.0, 0.0, 4.0, 4.0], "f64"), null)], 0);
+$gy = np.concat([np.zeros([30], "f64"), np.ones([30], "f64"),
+                 np.full([30], 2.0, "f64")], 0);
+$gnb = nb.GaussianNB(null);
+$gnb.fit($gX, $gy);
+eq(np.to_list($gnb.classes()), [0, 1, 2], "classes_ is the sorted labels");
+eq(np.to_list($gnb.class_count()), [30, 30, 30], "class_count_ counts the rows");
+ok(maxAbsDiff($gnb.class_prior(), np.full([3], 1.0 / 3.0, "f64")) < 1.0e-15,
+   "and the learned priors are the class frequencies");
+$lp = np.reshape(np.log($gnb.class_prior(), null), [3]);
+$ref = bfGaussJLL($gX, $gnb.theta(), $gnb.var(), $lp);
+$w = maxAbsDiff($gnb.joint_log_likelihood($gX), $ref);
+print("        worst difference from the triple loop: " + str($w));
+ok($w < 1.0e-10,
+   "the joint log likelihood matches the definition, computed as a triple loop "
+   + "sharing no broadcast with it");
+// The means ARE the per-class means, which is checkable without the model.
+$c0 = np.take($gX, np.astype(np.arange(0.0, 30.0, 1.0), "i64"), 0);
+ok(maxAbsDiff(np.reshape(np.take($gnb.theta(),
+                  np.astype(nd([0.0], "f64"), "i64"), 0), [4]),
+              np.mean($c0, 0, false)) < 1.0e-14,
+   "theta_ row 0 IS the first class's column means");
+// The variance is the MAXIMUM-LIKELIHOOD one (/n_c), not the unbiased (/n_c-1),
+// because that is the variance the density above is the density of.
+ok(maxAbsDiff(np.subtract(np.reshape(np.take($gnb.var(),
+                  np.astype(nd([0.0], "f64"), "i64"), 0), [4]),
+                          $gnb.epsilon(), null),
+              np.var($c0, 0, false)) < 1.0e-14,
+   "and var_ is the ML variance plus epsilon, not the unbiased one");
+eq(np.to_list($gnb.predict($gX)), np.to_list($gy),
+   "three separated Gaussians are classified perfectly");
+$P = $gnb.predict_proba($gX);
+ok(maxAbsDiff(np.sum($P, 1, false), np.ones([90], "f64")) < 1.0e-12,
+   "the posteriors sum to 1 per row");
+ok(maxAbsDiff($P, np.exp($gnb.predict_log_proba($gX), null)) < 1.0e-15,
+   "and predict_proba IS exp(predict_log_proba)");
+} catch ($e) { section_threw("GaussianNB", $e); }
+
+print("");
+print("== var_smoothing is load-bearing, and the fixture proves it ==");
+try {
+// A feature CONSTANT WITHIN A CLASS has zero variance, and a Gaussian with zero
+// variance is a division by zero and an unbounded density. Column 1 is 5.0 for
+// every row of class 0.
+$cX = nd([[1.0, 5.0], [2.0, 5.0], [3.0, 5.0],
+          [8.0, 1.0], [9.0, 2.0], [7.0, 3.0]], "f64");
+$cy = nd([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], "f64");
+$ok1 = nb.GaussianNB(null);
+$ok1.fit($cX, $cy);
+$J = $ok1.joint_log_likelihood($cX);
+ok(sc(np.sum(np.astype(np.logical_not(np.isfinite($J, null), null), "f64"),
+             null, false)) == 0.0,
+   "with the default var_smoothing, a class with a constant column still gives "
+   + "a finite likelihood");
+ok(np.get($ok1.var(), [0, 1]) > 0.0,
+   "because the zero variance has been floored to " + str(np.get($ok1.var(), [0, 1])));
+close($ok1.epsilon(), 0.000000001 * sc(np.max(np.var($cX, 0, false), null, false)),
+      1.0e-20,
+      "and epsilon IS var_smoothing x the largest feature variance -- "
+      + "scale-relative, because an absolute floor is enormous in millivolts "
+      + "and nothing in millions");
+// var_smoothing = 0 is PERMITTED and this is what it means. The assertion is
+// the parameter's whole justification: without it the answer is not merely
+// less accurate, it is not a number.
+$bad = nb.GaussianNB({"var_smoothing": 0.0});
+$bad.fit($cX, $cy);
+$Jb = $bad.joint_log_likelihood($cX);
+ok(sc(np.sum(np.astype(np.logical_not(np.isfinite($Jb, null), null), "f64"),
+             null, false)) > 0.0,
+   "and with var_smoothing = 0 the SAME fixture gives a non-finite likelihood "
+   + "-- which is why it is not optional");
+} catch ($e) { section_threw("var_smoothing", $e); }
+
+print("");
+print("== MultinomialNB, against the definition, and alpha ==");
+try {
+// Three "documents" per class over five "tokens".
+$mX = nd([[3.0, 1.0, 0.0, 0.0, 0.0], [4.0, 2.0, 0.0, 0.0, 1.0], [2.0, 3.0, 1.0, 0.0, 0.0],
+          [0.0, 0.0, 2.0, 4.0, 0.0], [0.0, 1.0, 3.0, 3.0, 0.0], [0.0, 0.0, 1.0, 5.0, 2.0]], "f64");
+$my = nd([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], "f64");
+$mnb = nb.MultinomialNB(null);
+$mnb.fit($mX, $my);
+$mlp = np.reshape(np.log($mnb.class_prior(), null), [2]);
+$mref = bfMultiJLL($mX, $mnb.feature_log_prob(), $mlp);
+$mw = maxAbsDiff($mnb.joint_log_likelihood($mX), $mref);
+print("        worst difference from the triple loop: " + str($mw));
+ok($mw < 1.0e-12,
+   "the joint log likelihood matches the definition -- which is also what "
+   + "catches a TRANSPOSED feature_log_prob, since the GEMM would still have "
+   + "a conformable shape at C = f");
+eq(np.to_list($mnb.feature_count()), [[9, 6, 1, 0, 1], [0, 1, 6, 12, 2]],
+   "feature_count_ is the per-class token totals");
+// theta is smoothed counts over their row sum, which is checkable by hand:
+// class 0 token 0 is (9 + 1) / (17 + 5) = 10/22.
+close(exp(np.get($mnb.feature_log_prob(), [0, 0])), 10.0 / 22.0, 1.0e-14,
+      "and theta is the Lidstone-smoothed proportion, by hand: 10/22");
+eq(np.to_list($mnb.predict($mX)), [0, 0, 0, 1, 1, 1],
+   "the six documents are classified correctly");
+// ALPHA IS LOAD-BEARING, and this is the design's claim made testable. Token 3
+// never appears in class 0 (feature_count_ row 0 is [9, 6, 1, 0, 1]), so with
+// alpha = 0 its log theta is log(0) = -inf and ANY document containing it is
+// impossible for class 0 -- including one that is otherwise overwhelmingly
+// class 0.
+//
+// THE FIRST FIXTURE HERE DID NOT SHOW THAT, and the reason is worth keeping.
+// It used nine of token 0 as the class-0 evidence, and token 0 never appears in
+// class 1 -- so with alpha = 0 BOTH classes came out -inf, the argmax fell
+// through to the lowest label, and the prediction did not move at all. For the
+// parameter's effect to be visible, the document's other tokens must be seen in
+// BOTH classes: nine of token 1 (6 in class 0 against 1 in class 1, so it is
+// class-0 evidence), one of token 2, and the one unseen token 3.
+$doc = nd([[0.0, 9.0, 1.0, 1.0, 0.0]], "f64");
+$a1 = nb.MultinomialNB({"alpha": 1.0});
+$a1.fit($mX, $my);
+eq(np.to_list($a1.predict($doc)), [0],
+   "with alpha = 1 a document of nine class-0-indicative tokens is class 0");
+$a0 = nb.MultinomialNB({"alpha": 0.0});
+$a0.fit($mX, $my);
+$j0 = $a0.joint_log_likelihood($doc);
+eq(sc(np.sum(np.astype(np.isinf($j0, null), "f64"), null, false)), 1,
+   "with alpha = 0 exactly ONE of the two classes goes to -inf -- and it has "
+   + "to be exactly one, or the argmax falls through to the lowest label and "
+   + "the mistake is invisible");
+ok(np.get($j0, [0, 0]) < 0.0 - 1.0e300 && np.get($j0, [0, 1]) > 0.0 - 1.0e300,
+   "the -inf is CLASS 0's: one unseen token makes the whole class impossible");
+eq(np.to_list($a0.predict($doc)), [1],
+   "so alpha = 0 classifies it class 1 -- the wrong answer, produced by the "
+   + "parameter being zero rather than by the data");
+} catch ($e) { section_threw("MultinomialNB", $e); }
+
+print("");
+print("== BernoulliNB: the ABSENT-FEATURE term, two ways ==");
+try {
+$bnb = nb.BernoulliNB({"binarize": null});
+$bX = nd([[1.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 0.0],
+          [0.0, 0.0, 1.0, 1.0], [0.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0]], "f64");
+$by = nd([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], "f64");
+$bnb.fit($bX, $by);
+$blp = np.reshape(np.log($bnb.class_prior(), null), [2]);
+$bref = bfBernJLL($bX, $bnb.feature_log_prob(), $blp);
+$bw = maxAbsDiff($bnb.joint_log_likelihood($bX), $bref);
+print("        worst difference from the triple loop: " + str($bw));
+ok($bw < 1.0e-12,
+   "the joint log likelihood matches the definition, INCLUDING the (1 − x) "
+   + "log(1 − theta) half that the x · log theta form hides inside a constant");
+// THE CLOSED FORM. At the all-zero row, every feature is absent, so the whole
+// likelihood IS the absent term -- and MultinomialNB's is exactly zero there.
+// That makes the difference between the two models computable rather than
+// merely observable.
+$zrow = np.zeros([1, 4], "f64");
+$absentIndep = 0.0;
+$k = 0;
+while ($k < 4) {
+    $absentIndep = $absentIndep + log(1.0 - exp(np.get($bnb.feature_log_prob(), [0, $k])));
+    $k = $k + 1;
+}
+close(np.get($bnb.absent_log_prob(), [0, 0]), $absentIndep, 1.0e-14,
+      "absent_log_prob_ IS the independent sum of log(1 − theta)");
+close(np.get($bnb.joint_log_likelihood($zrow), [0, 0]),
+      $absentIndep + np.get($blp, [0]), 1.0e-14,
+      "and at the all-zero row the likelihood is EXACTLY that sum plus the "
+      + "log prior -- the closed form the absent term has to satisfy");
+// The DISAGREEMENT with Multinomial, which is the other half of the gate: it is
+// not enough that Bernoulli computes something, it has to compute something
+// else. (§10.4's TruncatedSVD gate has the same shape: agreement after
+// centring AND disagreement before.)
+$mb = nb.MultinomialNB(null);
+$mb.fit($bX, $by);
+close(np.get($mb.joint_log_likelihood($zrow), [0, 0]), np.get($blp, [0]), 1.0e-14,
+      "MultinomialNB at the all-zero row is JUST the log prior -- it has no "
+      + "absent-feature term at all");
+$gap = np.get($mb.joint_log_likelihood($zrow), [0, 0])
+       - np.get($bnb.joint_log_likelihood($zrow), [0, 0]);
+close($gap, 0.0 - $absentIndep, 1.0e-14,
+      "so the two models differ there by exactly Sum log(1 − theta) = "
+      + str($absentIndep));
+ok(abs($absentIndep) > 1.0,
+   "and that term is worth " + str($absentIndep) + " -- not a rounding "
+   + "difference, which is what makes the disagreement meaningful");
+// On data where absence is informative the two must actually predict
+// differently, or the term is real but inert.
+$probe = nd([[0.0, 0.0, 0.0, 0.0]], "f64");
+$bnb3 = nb.BernoulliNB({"binarize": null});
+$bX3 = nd([[1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 0.0, 0.0],
+           [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]], "f64");
+$bnb3.fit($bX3, $by);
+$mb3 = nb.MultinomialNB(null);
+$mb3.fit($bX3, $by);
+ok(np.get($bnb3.predict($probe), [0]) != np.get($mb3.predict($probe), [0]),
+   "an all-absent row is class 1 to Bernoulli and class 0 to Multinomial -- "
+   + "the absent term changes the ANSWER, not only the number");
+// binarize as a threshold, and as null meaning "already binary".
+$bt = nb.BernoulliNB({"binarize": 2.5});
+$bt.fit(nd([[3.0, 0.0], [4.0, 1.0], [0.0, 3.0], [1.0, 4.0]], "f64"),
+        nd([0.0, 0.0, 1.0, 1.0], "f64"));
+eq(np.to_list($bt.feature_count()), [[2, 0], [0, 2]],
+   "a threshold of 2.5 binarises before counting");
+raises(def() {
+    $m = nb.BernoulliNB({"binarize": null});
+    return $m.fit(nd([[3.0, 0.0], [4.0, 1.0], [0.0, 3.0], [1.0, 4.0]], "f64"),
+                  nd([0.0, 0.0, 1.0, 1.0], "f64"));
+}, "and binarize = null refuses data that is not already 0/1, rather than "
+   + "silently reinterpreting it");
+// BINARISATION HAPPENS AT PREDICT TOO, and a mutation that skipped it survived
+// the first battery: every fixture above either passes data that is already
+// 0/1 -- where binarising is a no-op -- or checks only feature_count_, which is
+// a FIT-time quantity. The same shape as [K74]: a transform on one side of an
+// estimator is not the transform.
+//
+// The assertion is an INVARIANCE, which is stronger than a value: above the
+// threshold, the magnitude cannot matter. Bernoulli's likelihood is
+// x·(log θ − log(1−θ)) + Σ log(1−θ), so an unbinarised 40 would multiply the
+// first term FORTYFOLD.
+$bz = nb.BernoulliNB({"binarize": 2.5});
+$bzX = nd([[3.0, 0.0, 9.0], [4.0, 1.0, 8.0], [0.0, 3.0, 0.0], [1.0, 4.0, 1.0]], "f64");
+$bzy = nd([0.0, 0.0, 1.0, 1.0], "f64");
+$bz.fit($bzX, $bzy);
+$raw    = nd([[9.0, 0.0, 40.0]], "f64");
+$scaled = nd([[3.0, 1.0, 99.0]], "f64");   // the SAME pattern above/below 2.5
+ok(maxAbsDiff($bz.joint_log_likelihood($raw),
+              $bz.joint_log_likelihood($scaled)) < 1.0e-15,
+   "two rows with the same above/below-threshold PATTERN have identical "
+   + "likelihoods -- binarisation at predict makes the magnitude irrelevant, "
+   + "and without it a 40 would count forty times");
+// And against the hand-binarised input, which is the other direction of the
+// same claim.
+$hand = nd([[1.0, 0.0, 1.0]], "f64");
+$bznull = nb.BernoulliNB({"binarize": null});
+$bznull.fit(np.astype(np.greater($bzX, 2.5, null), "f64"), $bzy);
+ok(maxAbsDiff($bz.joint_log_likelihood($raw),
+              $bznull.joint_log_likelihood($hand)) < 1.0e-15,
+   "and thresholding inside predict agrees exactly with thresholding outside it");
+} catch ($e) { section_threw("BernoulliNB", $e); }
+
+print("");
+print("== naive Bayes returns LABELS, not codes ==");
+try {
+// A mutation returning the class CODE instead of the label survived the first
+// battery, because every naive Bayes fixture above uses labels 0, 1, 2 -- which
+// ARE their own codes. [K72]'s pattern a fourth time: the right answer and the
+// wrong answer are the same number. The kNN sections already use -5 and 100 for
+// exactly this reason; naive Bayes did not.
+$lX = nd([[5.0, 0.0], [4.0, 1.0], [0.0, 5.0], [1.0, 4.0], [2.0, 2.0], [3.0, 3.0]], "f64");
+$ly = nd([0.0 - 7.0, 0.0 - 7.0, 42.0, 42.0, 1000.0, 1000.0], "f64");
+$each = [nb.GaussianNB(null), nb.MultinomialNB(null), nb.BernoulliNB({"binarize": 2.5})];
+$names = ["GaussianNB", "MultinomialNB", "BernoulliNB"];
+$i = 0;
+while ($i < 3) {
+    $m = $each[$i];
+    $m.fit($lX, $ly);
+    eq(np.to_list($m.classes()), [0 - 7, 42, 1000],
+       $names[$i] + ": classes_ is the sorted distinct labels, not 0..C-1");
+    $p = $m.predict($lX);
+    // Every prediction must be ONE OF THE LABELS. Returning codes would give
+    // 0, 1, 2 -- none of which is a label here.
+    eq(np.size(np.unique(np.concat([$p, $m.classes()], 0))), 3,
+       $names[$i] + ": every prediction is one of the three labels, so the "
+       + "codes are not leaking out");
+    $i = $i + 1;
+}
+} catch ($e) { section_threw("labels not codes", $e); }
+
+print("");
+print("== never a product of probabilities ==");
+try {
+// THE CLAIM: computed in log space throughout. The fixture is one where the
+// product underflows -- 400 tokens, so the per-row log likelihood is a few
+// thousand negative and exp() of it is exactly zero. A model that divided
+// probabilities would produce 0/0 here and argmax over zeros, which returns
+// class 0 for every row: a wrong answer that looks like a working model.
+np.seed(13);
+$uX = np.concat([np.astype(np.randint([20, 400], 0.0, 9.0), "f64"),
+                 np.astype(np.randint([20, 400], 0.0, 9.0), "f64")], 0);
+$uX = np.add($uX, np.concat([np.concat([np.full([20, 200], 30.0, "f64"),
+                                        np.zeros([20, 200], "f64")], 1),
+                             np.concat([np.zeros([20, 200], "f64"),
+                                        np.full([20, 200], 30.0, "f64")], 1)], 0),
+             null);
+$uy = np.concat([np.zeros([20], "f64"), np.ones([20], "f64")], 0);
+$un = nb.MultinomialNB(null);
+$un.fit($uX, $uy);
+$uJ = $un.joint_log_likelihood($uX);
+print("        most negative log likelihood: " + str(sc(np.min($uJ, null, false))));
+ok(sc(np.min($uJ, null, false)) < 0.0 - 700.0,
+   "the log likelihoods reach " + str(sc(np.min($uJ, null, false)))
+   + ", well past where exp() underflows to zero");
+ok(sc(np.max(np.exp(np.min($uJ, 1, false), null), null, false)) == 0.0,
+   "exp() of them IS exactly zero -- so a model that formed the product would "
+   + "be taking an argmax over zeros");
+$uP = $un.predict_proba($uX);
+ok(sc(np.sum(np.astype(np.isnan($uP, null), "f64"), null, false)) == 0.0,
+   "yet no posterior is NaN");
+ok(maxAbsDiff(np.sum($uP, 1, false), np.ones([40], "f64")) < 1.0e-12,
+   "the rows still sum to 1");
+eq(np.to_list($un.predict($uX)), np.to_list($uy),
+   "and all forty rows are still classified correctly");
+} catch ($e) { section_threw("never a product", $e); }
+
+print("");
+print("== priors: supplied, validated, and carried by clone ==");
+try {
+// A supplied prior must change the answer, or the parameter does nothing.
+$pX = nd([[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [0.0, 1.0]], "f64");
+$py = nd([0.0, 0.0, 0.0, 0.0, 1.0], "f64");
+$probe2 = nd([[1.0, 1.0]], "f64");
+$plearn = nb.MultinomialNB({"alpha": 1.0});
+$plearn.fit($pX, $py);
+$pflat = nb.MultinomialNB({"alpha": 1.0, "priors": [0.001, 0.999]});
+$pflat.fit($pX, $py);
+ok(maxAbsDiff($plearn.class_prior(), nd([0.8, 0.2], "f64")) < 1.0e-15,
+   "learned priors are the class frequencies, 4/5 and 1/5");
+ok(maxAbsDiff($pflat.class_prior(), nd([0.001, 0.999], "f64")) < 1.0e-15,
+   "and a supplied prior is used as given");
+ok(np.get($plearn.predict($probe2), [0]) != np.get($pflat.predict($probe2), [0]),
+   "and it changes the prediction -- otherwise the parameter is decoration");
+raises(def() { return nb.GaussianNB({"priors": [0.5, 0.5, 0.5]}).fit($pX, $py); },
+       "a priors list of the wrong length is refused AT FIT, since the class "
+       + "count is not known before then");
+raises(def() { return nb.GaussianNB({"priors": [0.3, 0.3]}).fit($pX, $py); },
+       "priors that do not sum to 1 are refused");
+raises(def() { return nb.GaussianNB({"priors": [1.5, 0.0 - 0.5]}); },
+       "a negative prior is refused at construction");
+raises(def() { return nb.GaussianNB({"priors": 0.5}); },
+       "and a priors that is not a list is refused");
+// [K74] recorded that clone()'s dict copy is EQUIVALENT only while every
+// parameter value is a scalar. `priors` is a LIST, so this is the case that
+// makes the copy load-bearing, and it is now asserted rather than reasoned
+// about.
+$src = nb.MultinomialNB({"priors": [0.25, 0.75]});
+$cp  = $src.clone();
+eq($cp.get_params().priors, [0.25, 0.75], "a clone carries the priors LIST");
+$cp.set_params({"priors": [0.9, 0.1]});
+eq($src.get_params().priors, [0.25, 0.75],
+   "and changing the clone's priors does not reach the source -- the one case "
+   + "where clone's dict copy is not merely defensive");
+} catch ($e) { section_threw("priors", $e); }
+
+print("");
+print("== naive Bayes: what it refuses, on BOTH sides ==");
+try {
+raises(def() { return nb.GaussianNB({"var_smoothing": 0.0 - 1.0}); },
+       "a negative var_smoothing is refused");
+raises(def() { return nb.MultinomialNB({"alpha": 0.0 - 0.5}); },
+       "a negative alpha is refused");
+raises(def() { return nb.MultinomialNB({"alpa": 1.0}); },
+       "a mistyped key is refused (K24)");
+raises(def() {
+    $m = nb.BernoulliNB(null);
+    return $m.set_params({"alpha": 0.0 - 1.0});
+}, "and set_params refuses the VALUE too (K68)");
+raises(def() { return nb.GaussianNB(null).predict($mX); },
+       "predict before fit is refused");
+raises(def() { return nb.MultinomialNB(null).joint_log_likelihood($mX); },
+       "and so is joint_log_likelihood before fit");
+raises(def() {
+    $m = nb.GaussianNB(null);
+    $m.fit($mX, $my);
+    return $m.predict(np.random([2, 9], 0.0, 1.0));
+}, "the wrong feature count is refused");
+raises(def() { return nb.GaussianNB(null).fit($mX, null); }, "a missing y is refused");
+// MultinomialNB's non-negativity, ON BOTH SIDES -- which is [K74]'s lesson
+// applied on purpose rather than after a battery found it missing.
+raises(def() {
+    $m = nb.MultinomialNB(null);
+    return $m.fit(np.multiply($mX, 0.0 - 1.0, null), $my);
+}, "a negative count is refused at FIT");
+raises(def() {
+    $m = nb.MultinomialNB(null);
+    $m.fit($mX, $my);
+    return $m.predict(np.multiply($mX, 0.0 - 1.0, null));
+}, "and a negative count is refused at PREDICT -- a guard on one side is not a "
+   + "guard (K74)");
+// And finiteness, also on both sides, through the same helper kNN uses.
+$nanM = np.divide($mX, np.concat([np.zeros([1, 5], "f64"),
+                                  np.ones([5, 5], "f64")], 0), null);
+raises(def() { return nb.GaussianNB(null).fit($nanM, $my); },
+       "a non-finite training X is refused");
+raises(def() {
+    $m = nb.GaussianNB(null);
+    $m.fit($mX, $my);
+    return $m.predict($nanM);
+}, "and a non-finite query is refused");
+} catch ($e) { section_threw("naive Bayes refusals", $e); }
+
 print("");
 print("== tier 4: a real-sized search, and the tree arithmetic ==");
 try {
@@ -501,6 +977,57 @@ ok(sc(np.sum(np.astype(np.isnan($brp, null), "f64"), null, false)) == 0.0
    && sc(np.sum(np.astype(np.isinf($brp, null), "f64"), null, false)) == 0.0,
    "and 1000 distance-weighted regressions produce no NaN and no inf");
 } catch ($e) { section_threw("tier 4", $e); }
+
+print("");
+print("== tier 4: naive Bayes at size ==");
+try {
+// 4000 x 300 counts in six classes. The point is the SHAPE of the work: the
+// whole [n, C] log-likelihood is one GEMM for Multinomial and Bernoulli, and C
+// broadcasts for Gaussian, so none of it scales with n in interpreter passes.
+np.seed(41);
+$nX = np.astype(np.randint([4000, 300], 0.0, 6.0), "f64");
+$nyc = np.astype(np.mod(np.arange(0.0, 4000.0, 1.0), 6.0, null), "f64");
+// Make the classes separable by boosting a distinct band of tokens per class.
+$j = 0;
+while ($j < 6) {
+    $mask = np.reshape(np.astype(np.equal($nyc, 1.0 * $j, null), "f64"), [4000, 1]);
+    $band = np.concat([np.zeros([1, 50 * $j], "f64"),
+                       np.full([1, 50], 40.0, "f64"),
+                       np.zeros([1, 250 - 50 * $j], "f64")], 1);
+    $nX = np.add($nX, np.multiply($mask, $band, null), null);
+    $j = $j + 1;
+}
+$t0 = clock();
+$mn = nb.MultinomialNB(null);
+$mn.fit($nX, $nyc);
+$tf = clock() - $t0;
+$t0 = clock();
+$mp = $mn.predict($nX);
+$tp = clock() - $t0;
+print("        MultinomialNB 4000x300, 6 classes: fit " + str($tf)
+      + " ms, predict " + str($tp) + " ms");
+eq(np.to_list($mn.predict($nX)), np.to_list($nyc),
+   "all 4000 rows classified correctly at 300 features");
+$mP = $mn.predict_proba($nX);
+ok(sc(np.sum(np.astype(np.isnan($mP, null), "f64"), null, false)) == 0.0,
+   "and no posterior is NaN, where a product of 300 probabilities would be 0/0");
+ok(maxAbsDiff(np.sum($mP, 1, false), np.ones([4000], "f64")) < 1.0e-12,
+   "with every row summing to 1");
+$t0 = clock();
+$gn = nb.GaussianNB(null);
+$gn.fit($nX, $nyc);
+$gp = $gn.predict($nX);
+print("        GaussianNB   4000x300, 6 classes: " + str(clock() - $t0) + " ms");
+ok(sc(np.mean(np.astype(np.equal($gp, $nyc, null), "f64"), null, false)) > 0.99,
+   "GaussianNB scores over 99% on the same data");
+$t0 = clock();
+$bn = nb.BernoulliNB({"binarize": 5.0});
+$bn.fit($nX, $nyc);
+$bp2 = $bn.predict($nX);
+print("        BernoulliNB  4000x300, 6 classes: " + str(clock() - $t0) + " ms");
+ok(sc(np.mean(np.astype(np.equal($bp2, $nyc, null), "f64"), null, false)) > 0.99,
+   "and so does BernoulliNB with a threshold above the noise floor");
+} catch ($e) { section_threw("tier 4: naive Bayes at size", $e); }
 
 print("");
 print("========================================");

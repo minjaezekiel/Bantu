@@ -1335,3 +1335,102 @@ Machine: 12 hardware threads, f64, numba's default 1 thread.
 
 **K10 part 1 is complete.** `neighbors.b` is 353 lines. The whole bkit suite:
 **1,466 assertions, all green.**
+
+## Phase K10 (part 2) — `neighbors.b`: naive Bayes
+
+Machine: 12 hardware threads, f64, numba's default 1 thread.
+
+- **[feature]** `GaussianNB`, `MultinomialNB`, `BernoulliNB`, sharing one
+  `_NBBase`: `joint_log_likelihood`, `predict_log_proba`, `predict_proba`,
+  `predict`, `classes()`, `class_prior()`, `class_count()`, plus each model's
+  own parameters (`theta()`/`var()`/`epsilon()`, `feature_log_prob()`/
+  `feature_count()`, `absent_log_prob()`).
+- **[design] One log-posterior, and never a product of probabilities.** All
+  three compute `argmax_c [log P(c) + log P(x|c)]` in log space throughout. The
+  gate is a fixture where the claim bites: 400 tokens, log-likelihoods reaching
+  **−56,660**, and `exp()` of them **exactly zero** — so a model forming the
+  product would be taking an `argmax` over zeros and returning class 0 for every
+  row. All forty rows still classify correctly and every posterior still sums
+  to 1.
+- **[design]** `predict_proba` goes through `base.logsumexp_rows`, the function
+  moved there in part 1 — so the row-maximum-subtracted log-sum-exp has one
+  implementation shared with Gaussian mixtures, and nothing numerically delicate
+  is written twice.
+- **[design]** The `argmax` is taken on the **joint**, not on the normalised
+  posterior: the normaliser is constant along a row so it cannot change the
+  argmax, and skipping it skips an `exp` that can only lose precision.
+- **[test] Each likelihood is gated against an independent TRIPLE LOOP** over
+  rows, classes and features — the definition, sharing no matmul and no
+  broadcast. Worst differences: **2.8e-14** (Gaussian), **3.6e-15**
+  (Multinomial), **8.9e-16** (Bernoulli). That reference is what catches a
+  transposed parameter matrix: a `[n, f] × [C, f]` matmul is non-conformable
+  *unless* `C = f`, so a square fixture would have made it a silent wrong answer
+  rather than a throw ([K69]'s lesson for PCA's `V`, again).
+- **[design] `var_smoothing` and `alpha` are not optional**, and the tests
+  assert they *matter* rather than that they exist:
+  - with `var_smoothing = 0`, a fixture whose column is constant **within a
+    class** gives a **non-finite** likelihood — the variance is zero, the
+    density unbounded. `epsilon_` is `1e-9 ×` the largest feature variance,
+    scale-relative on purpose: an absolute floor is enormous in millivolts and
+    nothing in millions.
+  - with `alpha = 0`, one token never seen in a class makes `log θ = −inf` and
+    that class **impossible for every row containing it**. The test shows the
+    answer flipping: a document of nine class-0-indicative tokens plus one
+    unseen token is class 0 at `alpha = 1` and class 1 at `alpha = 0`.
+- **[test] That `alpha` fixture is the phase's best example of a gate that
+  proved nothing** (K75). The first version used nine copies of a token that
+  never appears in class 1 *either*, so at `alpha = 0` **both** classes went
+  `−inf`, `argmax` fell through to the lowest label, and the prediction never
+  moved. The test now asserts that **exactly one** class goes `−inf` — because
+  if both do, the tie-break hides the error.
+- **[design] `BernoulliNB` keeps the absent-feature term**, which is the term
+  implementations drop and the only thing separating it from `MultinomialNB` on
+  binary data. It is a per-class constant — `Σ_f log(1−θ_cf)` — which is exactly
+  why it looks droppable and is not: it shifts the classes relative to each
+  other. Gated **two ways**, because only the second says the term is really
+  there:
+  - at the all-zero row the likelihood **is** that sum plus the log prior,
+    exactly, while `MultinomialNB`'s is exactly the log prior — so the two
+    models' difference there is a **closed form** (measured: −3.47 on the
+    fixture, not a rounding difference);
+  - and on a fixture where absence is informative, the two **predict different
+    classes** — the term changes the answer, not only the number.
+  The same shape as §10.4's `TruncatedSVD` gate: agreement after centring *and*
+  disagreement before.
+- **[design] `priors` is a list, validated in two places**, because its *length*
+  cannot be known before the fit sees how many classes there are — §10.3's split
+  between a requested value and a resolved one. Type and sign at construction;
+  length and sum at fit.
+- **[design] Every guard is on both sides, on purpose this time.**
+  `MultinomialNB`'s non-negativity and the shared finiteness check run at `fit`
+  **and** at `predict`, which is [K74]'s lesson applied deliberately rather than
+  after a battery found it missing.
+- **[test] 25 mutations, 25 caught** — 23 of the first 25, with both survivors
+  fixed and then pinned:
+  - **`BernoulliNB` not binarising at `predict`** survived, because every
+    fixture either passed data already 0/1 (where binarising is a no-op) or
+    checked only `feature_count_`, a **fit-time** quantity. Replaced with an
+    **invariance**, which is stronger than a value: two rows with the same
+    above/below-threshold pattern must have *identical* likelihoods, since a
+    `40` would otherwise multiply its term fortyfold.
+  - **`predict` returning the class CODE** survived, because every naive Bayes
+    fixture used labels `0, 1, 2` — which *are* their own codes. The kNN
+    sections already used `−5` and `100` for exactly this reason, so one file
+    held both the lesson and the omission. All three models are now fitted on
+    `−7, 42, 1000`.
+- **[test]** [K74]'s `clone()` equivalence now has its non-equivalent case
+  asserted: `priors` is a **list**, so the dict copy stops being merely
+  defensive, and the test changes a clone's priors and checks the source.
+- **[test]** `tests/bkit_neighbors_test.b` 71 → **140 assertions**, including
+  tier 4 at 4000×300 in six classes: `MultinomialNB` fit **28 ms** / predict
+  **22 ms**, `GaussianNB` **100 ms**, `BernoulliNB` **56 ms**, all over 99%
+  accurate — the whole `[n, C]` log-likelihood is one GEMM for two of them and
+  `C` broadcasts for the third, so none of it scales with `n` in interpreter
+  passes.
+- **[test]** `tests/bkit_protocol_test.b` 68 → **75 registry entries**.
+  `MultinomialNB` and `BernoulliNB` take the non-negative integer fixture, not
+  the continuous one: handing them `$Xc` would test the refusal rather than the
+  contract.
+
+**K10 part 2 is complete.** `neighbors.b` is 794 lines. The whole bkit suite:
+**1,542 assertions, all green.**

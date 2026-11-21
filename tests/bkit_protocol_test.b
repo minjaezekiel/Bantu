@@ -257,7 +257,18 @@ $registry = [
                                                                      $Xc, $yc],
     ["KNeighborsRegressor(distance)",
         nbr.KNeighborsRegressor({"n_neighbors": 4,
-                                 "weights": "distance"}),            $Xc, $yc]
+                                 "weights": "distance"}),            $Xc, $yc],
+    // The naive Bayes trio. GaussianNB takes the continuous fixture; the other
+    // two take $Xk, the small non-negative integers, because MultinomialNB's
+    // likelihood is a count distribution and refuses a negative feature -- so
+    // handing it $Xc would be testing the refusal, not the contract.
+    ["GaussianNB",        nbr.GaussianNB(null),                      $Xc, $yb],
+    ["GaussianNB(3-class)", nbr.GaussianNB(null),                    $Xc, $y3],
+    ["GaussianNB(priors)", nbr.GaussianNB({"priors": [0.3, 0.7]}),   $Xc, $yb],
+    ["MultinomialNB",     nbr.MultinomialNB(null),                   $Xk, $yb],
+    ["MultinomialNB(3-class)", nbr.MultinomialNB({"alpha": 0.5}),    $Xk, $y3],
+    ["BernoulliNB",       nbr.BernoulliNB(null),                     $Xk, $yb],
+    ["BernoulliNB(3-class)", nbr.BernoulliNB({"binarize": 1.5}),     $Xk, $y3]
 ];
 
 print("");
@@ -274,7 +285,7 @@ while ($i < len($registry)) {
     else { ok(false, $nm + " violates the protocol: " + str($bad)); }
     $i = $i + 1;
 }
-eqs(len($registry), 68,
+eqs(len($registry), 75,
     "the registry names every estimator K2-K10 added, in every mode");
 
 // ── the check can still fail ────────────────────────────────────────────────

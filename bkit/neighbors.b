@@ -350,4 +350,445 @@ class _KNeighborsRegressor extends _KNNBase {
 }
 def KNeighborsRegressor($params) { return new _KNeighborsRegressor($params); }
 
-def version() { return "bkit.neighbors 1.0.0 (kNN over one GEMM per query chunk)"; }
+// ── naive Bayes ─────────────────────────────────────────────────────────────
+// §11.7. Three models, ONE log-posterior, and NEVER a product of
+// probabilities. All three predict
+//
+//     argmax_c [ log P(c) + log P(x | c) ]
+//
+// computed in log space throughout. A product of a few hundred probabilities
+// underflows to exactly zero, and an argmax over zeros returns class 0 for
+// every row -- a wrong answer that looks like a working model, which is the
+// only kind worth building machinery against.
+//
+// predict_proba goes through base.logsumexp_rows, the same row-maximum-
+// subtracted log-sum-exp Gaussian mixtures needed (§10.7), so there is nothing
+// numerically delicate written twice.
+//
+// THE SMOOTHING PARAMETERS ARE NOT OPTIONAL, and both are reg_covar's argument
+// in a smaller costume:
+//
+//   * var_smoothing -- a feature constant WITHIN a class has zero variance, and
+//     a Gaussian with zero variance is a division by zero and an unbounded
+//     density;
+//   * alpha -- with alpha = 0, a token never seen in class c makes log θ =
+//     log 0 = −inf, and that one −inf makes the entire class impossible for
+//     every row containing the token, including rows that are otherwise
+//     overwhelmingly that class.
+//
+// Both are permitted at zero and documented as what that means, rather than
+// being silently clamped.
+
+// Priors are a LIST, not an array, because they are a constructor parameter and
+// have to survive get_params/clone. Their LENGTH cannot be checked before the
+// fit sees how many classes there are -- the same split §10.3 makes for PCA's
+// fractional n_components -- so the type is checked in _validateParams and the
+// length and sum at fit time.
+def _checkPriorsShape($v, $who) {
+    if ($v == null) { return null; }
+    if (type($v) != "list") {
+        throw $who + ": priors must be a list of per-class probabilities or "
+              + "null to learn them from the data, got " + type($v);
+    }
+    $i = 0;
+    while ($i < len($v)) {
+        if (type($v[$i]) != "number") {
+            throw $who + ": priors[" + str($i) + "] must be a number, got "
+                  + type($v[$i]);
+        }
+        if ($v[$i] < 0.0) {
+            throw $who + ": priors[" + str($i) + "] is negative (" + str($v[$i])
+                  + "); a probability is not";
+        }
+        $i = $i + 1;
+    }
+    return $v;
+}
+
+class _NBBase extends Estimator {
+    def init($name, $defaults, $params) {
+        super();
+        this.name_    = $name;
+        this.task_    = "classifier";
+        this.params_  = $defaults;
+        this.set_params($params);
+        this.fitted_  = false;
+        this._validateParams();
+        this.classes_ = null;
+        this.nclass_  = 0;
+        this.n_feat_  = 0;
+        this.logprior_ = null;   // [1, C]
+    }
+
+    def _checkX($X, $who) {
+        $A = base._asarray($X);
+        if (len(np.shape($A)) != 2) {
+            throw $who + ": X must be 2-d [n_samples, n_features], got shape "
+                  + str(np.shape($A));
+        }
+        // THE SAME GUARD ON BOTH SIDES, deliberately: [K74] was a guard that
+        // existed only in `fit`, and a non-finite row reaching `predict`
+        // propagates straight through a log-sum-exp into NaN posteriors. One
+        // routine, called from both, so the two cannot drift apart.
+        _finite($A, $who, "X");
+        return np.astype($A, "f64");
+    }
+
+    def _fitShared($X, $y, $who) {
+        this.fitted_ = false;
+        this._validateParams();
+        $A = this._checkX($X, $who);
+        if ($y == null) { throw $who + ": y is required"; }
+        $yv = np.reshape(base._asarray($y), [np.shape($A)[0]]);
+        this.n_feat_  = np.shape($A)[1];
+        this.classes_ = np.unique($yv);
+        this.nclass_  = np.size(this.classes_);
+        this.ycode_   = np.searchsorted(this.classes_, $yv, "left");
+        $n = np.shape($A)[0];
+        $counts = np.astype(np.bincount(this.ycode_, this.nclass_), "f64");
+        // A class with no rows cannot happen -- classes_ comes from the labels
+        // themselves -- so this is an invariant check rather than a guard.
+        if (_scalar(np.min($counts, null, false)) <= 0.0) {
+            throw $who + ": internal invariant -- a class from unique(y) has no "
+                  + "rows, which cannot happen unless the encoding is wrong";
+        }
+        $pr = this.params_.priors;
+        if ($pr == null) {
+            $prior = np.divide($counts, 1.0 * $n, null);
+        }
+        if ($pr != null) {
+            if (len($pr) != this.nclass_) {
+                throw $who + ": priors has " + str(len($pr)) + " entries but y "
+                      + "has " + str(this.nclass_) + " classes "
+                      + str(np.to_list(this.classes_));
+            }
+            $prior = nd($pr, "f64");
+            $tot = _scalar(np.sum($prior, null, false));
+            if (abs($tot - 1.0) > 1.0e-9) {
+                throw $who + ": priors sum to " + str($tot) + ", not 1";
+            }
+        }
+        this.counts_   = $counts;
+        this.prior_    = $prior;
+        this.logprior_ = np.reshape(np.log($prior, null), [1, this.nclass_]);
+        return [$A, $yv, $counts];
+    }
+
+    // Rows of X belonging to class j, as an [n_j, f] block. One nonzero and one
+    // take per class, which is C native passes rather than n interpreted ones.
+    def _classRows($A, $j) {
+        $mask = np.equal(np.astype(this.ycode_, "f64"), 1.0 * $j, null);
+        return np.take($A, np.nonzero($mask), 0);
+    }
+
+    // THE quantity: log P(c) + log P(x | c), as [n, C]. Public because it is
+    // what the model actually computes, and because the gates check it against
+    // an independent triple loop rather than against predict's argmax.
+    def joint_log_likelihood($X) {
+        $who = this.name_ + ".joint_log_likelihood";
+        this._check_fitted($who);
+        $A = this._checkX($X, $who);
+        if (np.shape($A)[1] != this.n_feat_) {
+            throw $who + ": X must have " + str(this.n_feat_) + " features, got "
+                  + str(np.shape($A)[1]);
+        }
+        return np.add(this._logLikelihood($A), this.logprior_, null);
+    }
+
+    def predict_log_proba($X) {
+        $jll = this.joint_log_likelihood($X);
+        return np.subtract($jll, base.logsumexp_rows($jll), null);
+    }
+
+    def predict_proba($X) { return np.exp(this.predict_log_proba($X), null); }
+
+    def predict($X) {
+        $jll = this.joint_log_likelihood($X);
+        // The argmax is taken on the JOINT, not on the normalised posterior:
+        // the normaliser is constant along a row, so it cannot change the
+        // argmax, and skipping it skips an exp that can only lose precision.
+        // A tie goes to the lowest index and therefore the lowest class label,
+        // as everywhere else in this package.
+        $pick = np.astype(np.reshape(np.argmax($jll, 1, false),
+                                     [np.shape($jll)[0]]), "i64");
+        return np.take(this.classes_, $pick, 0);
+    }
+
+    def classes()      { this._check_fitted("classes");      return this.classes_; }
+    def n_classes()    { this._check_fitted("n_classes");    return this.nclass_; }
+    def class_prior()  { this._check_fitted("class_prior");  return this.prior_; }
+    def class_count()  { this._check_fitted("class_count");  return this.counts_; }
+
+    def _paramsCopy() {
+        $d = {};
+        for $kk, $vv in this.params_.items() { $d[$kk] = $vv; }
+        return $d;
+    }
+}
+
+// ── GaussianNB ──────────────────────────────────────────────────────────────
+// log P(x | c) = −½ Σ_f [ log(2π σ²_cf) + (x_f − μ_cf)² / σ²_cf ]
+//
+// The variance is the MAXIMUM-LIKELIHOOD one (divided by n_c, not n_c − 1),
+// which is scikit-learn's choice and the one the likelihood above is the
+// likelihood of. Using the unbiased estimator here would be mixing an estimator
+// from one model into the density of another.
+class _GaussianNB extends _NBBase {
+    def init($params) {
+        // 1e-9 x the LARGEST feature variance, which is scikit-learn's rule and
+        // is scale-relative on purpose: an absolute floor would be enormous for
+        // data in millivolts and nothing at all for data in millions.
+        super("GaussianNB", {"var_smoothing": 0.000000001, "priors": null},
+              $params);
+        this.means_ = null;    // [C, f]
+        this.vars_  = null;    // [C, f]
+        this.eps_   = 0.0;
+    }
+
+    def _validateParams() {
+        $p = this.params_;
+        _num($p.var_smoothing, "var_smoothing", "GaussianNB");
+        if ($p.var_smoothing < 0.0) {
+            throw "GaussianNB: var_smoothing must be >= 0, got "
+                  + str($p.var_smoothing);
+        }
+        _checkPriorsShape($p.priors, "GaussianNB");
+        return null;
+    }
+
+    def fit($X, $y) {
+        $who = "GaussianNB.fit";
+        $sh = this._fitShared($X, $y, $who);
+        $A = $sh[0];
+        $f = this.n_feat_;
+        // The smoothing floor is computed from the WHOLE design matrix, once,
+        // before any per-class split -- so a class with one row still gets a
+        // floor that means something.
+        this.eps_ = this.params_.var_smoothing
+                    * _scalar(np.max(np.var($A, 0, false), null, false));
+        $mu = [];
+        $vr = [];
+        $j = 0;
+        while ($j < this.nclass_) {
+            $rows = this._classRows($A, $j);
+            append($mu, np.reshape(np.mean($rows, 0, false), [1, $f]));
+            append($vr, np.reshape(np.add(np.var($rows, 0, false), this.eps_,
+                                          null), [1, $f]));
+            $j = $j + 1;
+        }
+        this.means_  = np.concat($mu, 0);
+        this.vars_   = np.concat($vr, 0);
+        this.fitted_ = true;
+        return this;
+    }
+
+    // One pass per CLASS, not per row: C is small and f is wide, so C native
+    // broadcasts beat anything shaped [n, C, f], which would be the memory of
+    // the design matrix times the class count.
+    def _logLikelihood($A) {
+        $n = np.shape($A)[0];
+        $f = this.n_feat_;
+        $cols = [];
+        $j = 0;
+        while ($j < this.nclass_) {
+            $one = np.astype(nd([1.0 * $j], "f64"), "i64");
+            $mu  = np.reshape(np.take(this.means_, $one, 0), [$f]);
+            $vv  = np.reshape(np.take(this.vars_, $one, 0), [$f]);
+            $d   = np.subtract($A, $mu, null);
+            $q   = np.sum(np.divide(np.multiply($d, $d, null), $vv, null), 1, true);
+            // Σ_f log(2π σ²) read off the variances once per class, not per row.
+            $ld  = _scalar(np.sum(np.log(np.multiply($vv,
+                       2.0 * 3.14159265358979323846, null), null), null, false));
+            append($cols, np.multiply(np.add($q, $ld, null), 0.0 - 0.5, null));
+            $j = $j + 1;
+        }
+        return np.concat($cols, 1);
+    }
+
+    def theta()    { this._check_fitted("theta");    return this.means_; }
+    def var()      { this._check_fitted("var");      return this.vars_; }
+    def epsilon()  { this._check_fitted("epsilon");  return this.eps_; }
+    def clone()    { return GaussianNB(this._paramsCopy()); }
+}
+def GaussianNB($params) { return new _GaussianNB($params); }
+
+// ── MultinomialNB ───────────────────────────────────────────────────────────
+// θ_cf = (N_cf + α) / (Σ_f N_cf + α f),  log P(x | c) = x · log θ_c
+//
+// which makes the whole [n, C] log-likelihood ONE GEMM. Counts must be
+// non-negative, and a negative entry is refused rather than fed to a model
+// whose likelihood is a count distribution.
+class _MultinomialNB extends _NBBase {
+    def init($params) {
+        super("MultinomialNB", {"alpha": 1.0, "priors": null}, $params);
+        this.logtheta_ = null;   // [C, f]
+        this.fcount_   = null;   // [C, f]
+    }
+
+    def _validateParams() {
+        $p = this.params_;
+        _num($p.alpha, "alpha", this.name_);
+        if ($p.alpha < 0.0) {
+            throw this.name_ + ": alpha must be >= 0, got " + str($p.alpha);
+        }
+        _checkPriorsShape($p.priors, this.name_);
+        return null;
+    }
+
+    def _requireNonNegative($A, $who) {
+        if (_scalar(np.min($A, null, false)) < 0.0) {
+            throw $who + ": X has a negative entry ("
+                  + str(_scalar(np.min($A, null, false))) + "). MultinomialNB's "
+                  + "likelihood is a count distribution, so a negative feature "
+                  + "has no meaning in it -- scale to counts, or use GaussianNB.";
+        }
+        return $A;
+    }
+
+    def fit($X, $y) {
+        $who = "MultinomialNB.fit";
+        $sh = this._fitShared($X, $y, $who);
+        $A  = this._requireNonNegative($sh[0], $who);
+        $f  = this.n_feat_;
+        $rows = [];
+        $j = 0;
+        while ($j < this.nclass_) {
+            append($rows, np.reshape(np.sum(this._classRows($A, $j), 0, false),
+                                     [1, $f]));
+            $j = $j + 1;
+        }
+        this.fcount_ = np.concat($rows, 0);                          // [C, f]
+        $sm = np.add(this.fcount_, this.params_.alpha, null);
+        this.logtheta_ = np.log(np.divide($sm, np.sum($sm, 1, true), null), null);
+        this.fitted_ = true;
+        return this;
+    }
+
+    def _logLikelihood($A) {
+        this._requireNonNegative($A, this.name_ + ".predict");
+        return np.matmul($A, np.transpose(this.logtheta_, null));
+    }
+
+    def feature_log_prob() {
+        this._check_fitted("feature_log_prob");
+        return this.logtheta_;
+    }
+    def feature_count() {
+        this._check_fitted("feature_count");
+        return this.fcount_;
+    }
+    def clone() { return MultinomialNB(this._paramsCopy()); }
+}
+def MultinomialNB($params) { return new _MultinomialNB($params); }
+
+// ── BernoulliNB ─────────────────────────────────────────────────────────────
+// θ_cf = (N_cf + α) / (n_c + 2α),
+//
+//   log P(x | c) = Σ_f [ x_f log θ_cf + (1 − x_f) log(1 − θ_cf) ]
+//                = x · (log θ_c − log(1 − θ_c)) + Σ_f log(1 − θ_cf)
+//
+// THE SECOND TERM IS THE WHOLE POINT, and it is the term implementations drop.
+// It is the likelihood of the features that are ABSENT, and without it this is
+// MultinomialNB on binary data with different smoothing. Note that it does not
+// depend on x at all -- it is a per-class constant -- which is exactly why it
+// looks droppable and is not: it shifts the classes relative to each other.
+//
+// At the ALL-ZERO row it is the entire likelihood, which is the closed form the
+// gate uses: there, log P(x | c) must equal Σ_f log(1 − θ_cf) exactly, while
+// MultinomialNB's is exactly 0.
+class _BernoulliNB extends _NBBase {
+    def init($params) {
+        super("BernoulliNB",
+              {"alpha": 1.0, "binarize": 0.0, "priors": null}, $params);
+        this.logt_   = null;    // [C, f]  log θ
+        this.log1mt_ = null;    // [C, f]  log(1 − θ)
+        this.absent_ = null;    // [1, C]  Σ_f log(1 − θ_cf)
+        this.fcount_ = null;
+    }
+
+    def _validateParams() {
+        $p = this.params_;
+        _num($p.alpha, "alpha", "BernoulliNB");
+        if ($p.alpha < 0.0) {
+            throw "BernoulliNB: alpha must be >= 0, got " + str($p.alpha);
+        }
+        // `binarize` may be null, which means "the input is already binary and
+        // is to be used as given" -- scikit-learn's convention, and the only way
+        // to pass {0,1} data through untouched when the threshold would other-
+        // wise map 0 to false and everything else to true.
+        if ($p.binarize != null) { _num($p.binarize, "binarize", "BernoulliNB"); }
+        _checkPriorsShape($p.priors, "BernoulliNB");
+        return null;
+    }
+
+    def _binarize($A, $who) {
+        if (this.params_.binarize == null) {
+            // Used as given, so it had BETTER be binary: anything else would be
+            // silently reinterpreted by a likelihood that only has two outcomes.
+            $bad = _scalar(np.sum(np.astype(np.logical_and(
+                       np.not_equal($A, 0.0, null),
+                       np.not_equal($A, 1.0, null), null), "f64"), null, false));
+            if ($bad > 0.0) {
+                throw $who + ": binarize = null means X is used as given, but X "
+                      + "has " + str($bad) + " entries that are neither 0 nor 1. "
+                      + "Set binarize to a threshold, or pass binary data.";
+            }
+            return $A;
+        }
+        return np.astype(np.greater($A, this.params_.binarize, null), "f64");
+    }
+
+    def fit($X, $y) {
+        $who = "BernoulliNB.fit";
+        $sh = this._fitShared($X, $y, $who);
+        $A  = this._binarize($sh[0], $who);
+        $f  = this.n_feat_;
+        $rows = [];
+        $j = 0;
+        while ($j < this.nclass_) {
+            append($rows, np.reshape(np.sum(this._classRows($A, $j), 0, false),
+                                     [1, $f]));
+            $j = $j + 1;
+        }
+        this.fcount_ = np.concat($rows, 0);                          // [C, f]
+        $den = np.add(np.reshape(this.counts_, [this.nclass_, 1]),
+                      2.0 * this.params_.alpha, null);
+        $th  = np.divide(np.add(this.fcount_, this.params_.alpha, null), $den, null);
+        this.logt_   = np.log($th, null);
+        this.log1mt_ = np.log(np.subtract(1.0, $th, null), null);
+        this.absent_ = np.reshape(np.sum(this.log1mt_, 1, false),
+                                  [1, this.nclass_]);
+        this.fitted_ = true;
+        return this;
+    }
+
+    def _logLikelihood($A) {
+        $B = this._binarize($A, this.name_ + ".predict");
+        return np.add(np.matmul($B, np.transpose(
+                          np.subtract(this.logt_, this.log1mt_, null), null)),
+                      this.absent_, null);
+    }
+
+    def feature_log_prob() {
+        this._check_fitted("feature_log_prob");
+        return this.logt_;
+    }
+    def feature_count() {
+        this._check_fitted("feature_count");
+        return this.fcount_;
+    }
+    // Σ_f log(1 − θ_cf) per class: the absent-feature term, exposed because it
+    // is the one piece of this model that distinguishes it from Multinomial,
+    // and the gate compares it against an independent sum.
+    def absent_log_prob() {
+        this._check_fitted("absent_log_prob");
+        return this.absent_;
+    }
+    def clone() { return BernoulliNB(this._paramsCopy()); }
+}
+def BernoulliNB($params) { return new _BernoulliNB($params); }
+
+def version() {
+    return "bkit.neighbors 1.1.0 (kNN over one GEMM per query chunk; "
+           + "naive Bayes in log space)";
+}
