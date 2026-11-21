@@ -40,6 +40,12 @@
 
 include "../numba/numba.b" as np;
 include "./base.b" as base;
+// For `_weighted_ridge_solve` and `_with_ones` (§11.8). A deliberate
+// intra-package dependency, the same shape as `ensemble.b` including `tree.b`
+// and `selection.b`: the alternative, moving the ridge solve into `base.b`, is
+// rejected because §1 keeps `base.b` to the protocol alone so `btext` can
+// depend on it ([E12]) without pulling in a solver.
+include "./linear.b" as lin;
 
 // 0-D reductions come back as handles, and a handle passed to a scalar builtin
 // silently reads as zero. Reshape to [1] and index, always.
@@ -788,7 +794,347 @@ class _BernoulliNB extends _NBBase {
 }
 def BernoulliNB($params) { return new _BernoulliNB($params); }
 
+// ── LinearSVC ───────────────────────────────────────────────────────────────
+// §11.8, and the one decision here is which problem to solve.
+//
+//   minimise  ½‖w‖² + C Σᵢ max(0, 1 − yᵢ xᵢᵀw)²
+//
+// THE L2-REGULARISED SQUARED HINGE, minimised by Newton's method over the
+// active set. That is LinearSVC's default loss and liblinear's -s 2, so the
+// answer is comparable to a reference rather than invented. Both options the
+// design doc originally posed were rejected:
+//
+//   * FULL SMO updates two dual coefficients per step, so one pass is O(n)
+//     INTERPRETER iterations and a solve is many passes -- K35's objection to
+//     per-sample SGD at a larger constant. The only thing it buys that the
+//     primal does not is KERNELS, and bkit has no kernel machinery to spend
+//     that on. Revisit if a kernel SVM is actually asked for.
+//   * HINGE-VIA-SGD has no stopping criterion beyond an epoch budget, and §6.6
+//     already documents that the SGD path differs from the closed form. An
+//     SVM's answer is a MARGIN; "approximately the max margin after 200
+//     epochs" cannot be checked against anything.
+//
+// AND THE NEWTON STEP IS A WEIGHTED RIDGE SOLVE, which is why this is the
+// cheap option as well as the right one. Squared hinge is C¹ where plain hinge
+// is not, so Newton applies; on the active set A = { i : yᵢzᵢ < 1 } the local
+// quadratic model is ½‖w‖² + C Σ_A (1 − yᵢ xᵢᵀw)², and because yᵢ ∈ {−1, +1}
+// makes (1 − yᵢz)² = (yᵢ − z)², that is
+//
+//     C [ Σᵢ aᵢ (yᵢ − xᵢᵀw)² + (1/2C)‖P w‖² ],   aᵢ = 1 on the active set
+//
+// -- exactly lin._weighted_ridge_solve(Xd, y, a, 1/(2C), skip). The inner solve
+// of IRLS, written for §6.5, already gated by K32, and going through lstsq so no
+// Gram matrix is ever formed (K31). One lstsq per Newton iteration, everything
+// native, and the intercept unpenalised by the construction §6.3 established
+// rather than by a step somebody has to remember.
+//
+// THE LINE SEARCH IS NOT OPTIONAL, and the reason is a specific iterate. If an
+// iterate's w is large enough that every point clears its margin, the active set
+// is EMPTY, the model minimises ‖w‖² alone, and the solve returns w = 0 --
+// whereupon every point is active again and the iteration can cycle. w = 0 has
+// a worse objective than what came before, so Armijo backtracking rules it out,
+// and monotone descent becomes a property the test asserts per iteration rather
+// than a hope.
+//
+// Convergence is on the RELATIVE GRADIENT NORM, ‖∇f(w)‖ ≤ tol·‖∇f(0)‖, which is
+// a real criterion. The active set no longer changing is reported alongside it
+// but is not the test, because it can stall an iteration early.
+def _svmDefaults() {
+    return {
+        "C":             1.0,
+        "fit_intercept": true,
+        "max_iter":      100,
+        "tol":           0.000000001
+    };
+}
+
+// The penalty mask: 0 on the unpenalised leading columns, 1 elsewhere. P from
+// §6.3, as a vector, so `P w` is one multiply.
+def _penMask($p, $skip) {
+    return np.astype(np.greater_equal(np.arange(0.0, 1.0 * $p, 1.0),
+                                      1.0 * $skip, null), "f64");
+}
+
+// ½‖P w‖² + C Σ max(0, 1 − y z)². The objective itself, so the line search and
+// the tests measure the same number.
+def _svmObjective($Xd, $ys, $w, $C, $mask) {
+    $z = np.matmul($Xd, $w);
+    $h = np.maximum(np.subtract(1.0, np.multiply($ys, $z, null), null), 0.0, null);
+    $loss = _scalar(np.sum(np.multiply($h, $h, null), null, false));
+    $wp = np.multiply($w, $mask, null);
+    return 0.5 * _scalar(np.sum(np.multiply($wp, $wp, null), null, false))
+           + $C * $loss;
+}
+
+// ∇f = P w − 2C Xᵀ[ a ⊙ y ⊙ (1 − y⊙z) ].
+//
+// The active-set predicate here is `1 − yz > 0`, and it MUST be the same
+// predicate the Newton solve uses. If the two disagree on the boundary the step
+// is not a Newton step for this gradient, and the line search would then be
+// backtracking against a direction that is not a descent direction for the
+// function being measured.
+def _svmGradient($Xd, $ys, $w, $C, $mask) {
+    $z = np.matmul($Xd, $w);
+    $r = np.subtract(1.0, np.multiply($ys, $z, null), null);
+    $a = np.astype(np.greater($r, 0.0, null), "f64");
+    $g = np.multiply(np.multiply($a, $ys, null), $r, null);
+    return np.add(np.multiply($w, $mask, null),
+                  np.multiply(np.matmul(np.transpose($Xd, null), $g),
+                              0.0 - 2.0 * $C, null), null);
+}
+
+// One binary fit. Returns [w, n_iter, converged, objective, history].
+def _svmFitBinary($Xd, $ys, $C, $skip, $maxIter, $tol) {
+    $p    = np.shape($Xd)[1];
+    $mask = _penMask($p, $skip);
+    $lam  = 1.0 / (2.0 * $C);
+    $w    = np.zeros([$p], "f64");
+    $g0   = _scalar(np.norm(_svmGradient($Xd, $ys, $w, $C, $mask), null));
+    $hist = [_svmObjective($Xd, $ys, $w, $C, $mask)];
+    $it   = 0;
+    $conv = false;
+    // A gradient of zero at w = 0 means there is nothing to do, and it happens:
+    // with no active rows at all the problem is already solved. Guarding here
+    // keeps the relative test below from dividing by zero.
+    if ($g0 == 0.0) { $conv = true; }
+    while ($it < $maxIter && !$conv) {
+        $grad = _svmGradient($Xd, $ys, $w, $C, $mask);
+        $gn   = _scalar(np.norm($grad, null));
+        if ($gn <= $tol * $g0) { $conv = true; break; }
+        $act  = np.astype(np.greater(
+                    np.subtract(1.0, np.multiply($ys, np.matmul($Xd, $w), null),
+                                null), 0.0, null), "f64");
+        $wn = lin._weighted_ridge_solve($Xd, $ys, $act, $lam, $skip);
+        $d  = np.subtract($wn, $w, null);
+        $f0 = _svmObjective($Xd, $ys, $w, $C, $mask);
+        $gd = _scalar(np.sum(np.multiply($grad, $d, null), null, false));
+        // Armijo backtracking. 30 halvings is 1e-9 of the full step; past that
+        // the iterate is at the optimum to the precision available and another
+        // step would be noise.
+        $t   = 1.0;
+        $acc = false;
+        $try = 0;
+        while ($try < 30) {
+            $wt = np.add($w, np.multiply($d, $t, null), null);
+            $ft = _svmObjective($Xd, $ys, $wt, $C, $mask);
+            if ($ft <= $f0 + 0.0001 * $t * $gd) {
+                $w = $wt;
+                append($hist, $ft);
+                $acc = true;
+                break;
+            }
+            $t = $t * 0.5;
+            $try = $try + 1;
+        }
+        if (!$acc) { break; }
+        $it = $it + 1;
+    }
+    return [$w, $it, $conv,
+            _svmObjective($Xd, $ys, $w, $C, $mask), $hist];
+}
+
+class _LinearSVC extends Estimator {
+    def init($params) {
+        super();
+        this.name_   = "LinearSVC";
+        this.task_   = "classifier";
+        this.params_ = _svmDefaults();
+        this.set_params($params);
+        this.fitted_ = false;
+        this._validateParams();
+        this.coef_      = null;   // [f] binary, [C, f] one-vs-rest
+        this.intercept_ = null;   // scalar binary, [C] one-vs-rest
+        this.classes_   = null;
+        this.nclass_    = 0;
+        this.n_feat_    = 0;
+        this.iters_     = 0;
+        this.conv_      = false;
+        this.obj_       = 0.0;
+        this.hist_      = [];
+    }
+
+    def _validateParams() {
+        $p = this.params_;
+        _num($p.C, "C", "LinearSVC");
+        if ($p.C <= 0.0) {
+            throw "LinearSVC: C must be > 0, got " + str($p.C);
+        }
+        if (type($p.fit_intercept) != "bool") {
+            throw "LinearSVC: fit_intercept must be a bool, got "
+                  + type($p.fit_intercept);
+        }
+        _whole($p.max_iter, 1, "max_iter", "LinearSVC");
+        _num($p.tol, "tol", "LinearSVC");
+        if ($p.tol <= 0.0) {
+            throw "LinearSVC: tol must be > 0, got " + str($p.tol);
+        }
+        return null;
+    }
+
+    def _design($X, $who) {
+        $A = base._asarray($X);
+        if (len(np.shape($A)) != 2) {
+            throw $who + ": X must be 2-d [n_samples, n_features], got shape "
+                  + str(np.shape($A));
+        }
+        _finite($A, $who, "X");
+        $F = np.astype($A, "f64");
+        if (this.params_.fit_intercept) { return lin._with_ones($F); }
+        return $F;
+    }
+
+    def fit($X, $y) {
+        $who = "LinearSVC.fit";
+        this.fitted_ = false;
+        this._validateParams();
+        $Xd = this._design($X, $who);
+        if ($y == null) { throw $who + ": y is required"; }
+        $yv = np.reshape(base._asarray($y), [np.shape($Xd)[0]]);
+        this.n_feat_  = np.shape($Xd)[1];
+        if (this.params_.fit_intercept) { this.n_feat_ = this.n_feat_ - 1; }
+        this.classes_ = np.unique($yv);
+        this.nclass_  = np.size(this.classes_);
+        if (this.nclass_ < 2) {
+            throw $who + ": y has only " + str(this.nclass_) + " distinct "
+                  + "label; a separating hyperplane needs two classes";
+        }
+        $skip = 0;
+        if (this.params_.fit_intercept) { $skip = 1; }
+        $C = this.params_.C;
+        if (this.nclass_ == 2) {
+            // ±1, with the LOWER class label as −1, so decision_function > 0
+            // means classes_[1] and the sign convention is readable off
+            // classes_ rather than remembered.
+            $ys = np.subtract(np.multiply(np.astype(
+                      np.equal($yv, np.get(this.classes_, [1]), null),
+                      "f64"), 2.0, null), 1.0, null);
+            $r = _svmFitBinary($Xd, $ys, $C, $skip, this.params_.max_iter,
+                               this.params_.tol);
+            this._storeOne($r, $skip);
+        }
+        if (this.nclass_ > 2) {
+            // ONE-VS-REST, which is the choice §6.5 made for multiclass
+            // logistic regression and is a documented difference from a true
+            // multiclass SVM ([K34], [K43]) rather than a claimed match.
+            $rows = [];
+            $ints = [];
+            $its  = 0;
+            $conv = true;
+            $obj  = 0.0;
+            $j = 0;
+            while ($j < this.nclass_) {
+                $ys = np.subtract(np.multiply(np.astype(
+                          np.equal($yv, np.get(this.classes_, [$j]), null),
+                          "f64"), 2.0, null), 1.0, null);
+                $r = _svmFitBinary($Xd, $ys, $C, $skip, this.params_.max_iter,
+                                   this.params_.tol);
+                $w = $r[0];
+                append($rows, np.reshape(np.slice($w,
+                          [[$skip, np.size($w), 1]]), [1, this.n_feat_]));
+                $b = 0.0;
+                if ($skip == 1) { $b = np.get($w, [0]); }
+                append($ints, $b);
+                if ($r[1] > $its) { $its = $r[1]; }
+                if (!$r[2]) { $conv = false; }
+                $obj = $obj + $r[3];
+                $j = $j + 1;
+            }
+            this.coef_      = np.concat($rows, 0);
+            this.intercept_ = nd($ints, "f64");
+            this.iters_     = $its;
+            this.conv_      = $conv;
+            this.obj_       = $obj;
+            this.hist_      = [];
+        }
+        this.fitted_ = true;
+        return this;
+    }
+
+    def _storeOne($r, $skip) {
+        $w = $r[0];
+        this.coef_ = np.reshape(np.slice($w, [[$skip, np.size($w), 1]]),
+                                [this.n_feat_]);
+        this.intercept_ = 0.0;
+        if ($skip == 1) { this.intercept_ = np.get($w, [0]); }
+        this.iters_ = $r[1];
+        this.conv_  = $r[2];
+        this.obj_   = $r[3];
+        this.hist_  = $r[4];
+        return null;
+    }
+
+    def _checkQ($X, $who) {
+        this._check_fitted($who);
+        $A = base._asarray($X);
+        if (len(np.shape($A)) != 2 || np.shape($A)[1] != this.n_feat_) {
+            throw $who + ": X must be 2-d with " + str(this.n_feat_)
+                  + " features, got shape " + str(np.shape($A));
+        }
+        _finite($A, $who, "X");
+        return np.astype($A, "f64");
+    }
+
+    // wᵀx + b: [n] for two classes, [n, C] for one-vs-rest. Positive means
+    // classes_[1] in the binary case.
+    def decision_function($X) {
+        $who = "LinearSVC.decision_function";
+        $A = this._checkQ($X, $who);
+        if (this.nclass_ == 2) {
+            return np.add(np.matmul($A, this.coef_), this.intercept_, null);
+        }
+        return np.add(np.matmul($A, np.transpose(this.coef_, null)),
+                      np.reshape(this.intercept_, [1, this.nclass_]), null);
+    }
+
+    def predict($X) {
+        $d = this.decision_function($X);
+        if (this.nclass_ == 2) {
+            $pick = np.astype(np.greater($d, 0.0, null), "i64");
+            return np.take(this.classes_, $pick, 0);
+        }
+        $pick = np.astype(np.reshape(np.argmax($d, 1, false),
+                                     [np.shape($d)[0]]), "i64");
+        return np.take(this.classes_, $pick, 0);
+    }
+
+    // The geometric margin 2/‖w‖, which is what an SVM is for -- and which only
+    // means what it says for the binary case, so it refuses otherwise rather
+    // than returning a number for one-vs-rest that nobody can interpret.
+    def margin() {
+        this._check_fitted("margin");
+        if (this.nclass_ != 2) {
+            throw "LinearSVC.margin: defined for two classes only; a "
+                  + "one-vs-rest fit has " + str(this.nclass_)
+                  + " hyperplanes and no single margin";
+        }
+        return 2.0 / _scalar(np.norm(this.coef_, null));
+    }
+
+    def coef()        { this._check_fitted("coef");        return this.coef_; }
+    def intercept()   { this._check_fitted("intercept");   return this.intercept_; }
+    def classes()     { this._check_fitted("classes");     return this.classes_; }
+    def n_classes()   { this._check_fitted("n_classes");   return this.nclass_; }
+    def n_iter()      { this._check_fitted("n_iter");      return this.iters_; }
+    def converged()   { this._check_fitted("converged");   return this.conv_; }
+    def objective()   { this._check_fitted("objective");   return this.obj_; }
+    // The objective at every accepted iterate, so monotone descent -- the line
+    // search's whole job -- is a property a test can assert rather than trust.
+    // Empty for a one-vs-rest fit, which has one history per class.
+    def objective_history() {
+        this._check_fitted("objective_history");
+        return this.hist_;
+    }
+
+    def _paramsCopy() {
+        $d = {};
+        for $kk, $vv in this.params_.items() { $d[$kk] = $vv; }
+        return $d;
+    }
+    def clone() { return LinearSVC(this._paramsCopy()); }
+}
+def LinearSVC($params) { return new _LinearSVC($params); }
+
 def version() {
-    return "bkit.neighbors 1.1.0 (kNN over one GEMM per query chunk; "
-           + "naive Bayes in log space)";
+    return "bkit.neighbors 1.2.0 (kNN over one GEMM per query chunk; "
+           + "naive Bayes in log space; LinearSVC by Newton over the active set)";
 }

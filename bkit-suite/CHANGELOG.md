@@ -1434,3 +1434,90 @@ Machine: 12 hardware threads, f64, numba's default 1 thread.
 
 **K10 part 2 is complete.** `neighbors.b` is 794 lines. The whole bkit suite:
 **1,542 assertions, all green.**
+
+## Phase K10 (part 3) — `neighbors.b`: `LinearSVC`, and K10 complete
+
+Machine: 12 hardware threads, f64, numba's default 1 thread.
+
+- **[feature]** `LinearSVC`: `C`, `fit_intercept`, `max_iter`, `tol`;
+  `decision_function`, `predict`, `margin()`, `coef()`, `intercept()`,
+  `n_iter()`, `converged()`, `objective()`, `objective_history()`. Binary, and
+  one-vs-rest above two classes.
+- **[design] Open item §15.4 is settled, and neither option as posed was
+  right** (K76). Full SMO: two dual coefficients per step is `O(n)`
+  **interpreter** iterations per pass — [K35]'s objection to per-sample SGD at a
+  larger constant — and **kernels** are the only thing it buys, which `bkit` has
+  no machinery to spend on. Hinge-via-SGD: no stopping criterion beyond an epoch
+  budget, and an SVM's answer is a *margin*.
+- **[design] A Newton step for the squared hinge IS a weighted ridge solve**, so
+  the chosen method is also the one already written and already gated. On the
+  active set the local model is `½‖w‖² + C Σ_A (1 − yᵢxᵢᵀw)²`, and because
+  `yᵢ ∈ {−1,+1}` makes `(1 − yᵢz)² = (yᵢ − z)²` that is exactly
+  `_weighted_ridge_solve(Xd, y, a, 1/(2C), skip)` — IRLS's inner solve from
+  [§6.5], gated by [K32], through `lstsq` so no Gram matrix is formed ([K31]),
+  intercept unpenalised by construction ([§6.3]). **4000×20: 10 Newton steps,
+  90 ms, 99.75% accuracy**, and halving the data changes the count by one — the
+  iteration count follows the *conditioning*, not `n`.
+- **[test] Stationarity is the first gate and needs no reference value.**
+  `‖∇f‖` at the returned `w`, from a loop written from the definition, is
+  **1.7e-15** against **436** at the origin. Plus **optimality by
+  perturbation** — the objective is convex, so a point no one-coordinate
+  perturbation improves *is* the global minimum, which makes it a proof rather
+  than a smoke test — and a coarse grid that beats nothing.
+- **[test]** The **two-point closed form**: points at ±1 give `w = (1, 0)`,
+  `b = 0` and a margin of exactly **2**, matched to 1e-5.
+- **[docs] §11.8's `C`/margin gate had the direction backwards** (K76). It said
+  raising `C` must not decrease the margin. `C` is the *price* of violating the
+  margin, so raising it buys a closer fit with a larger `‖w‖` and the geometric
+  margin **shrinks**: `‖w‖` 0.358 → 0.872 and margin 5.59 → 2.29 as `C` goes
+  0.01 → 100, with the hinge loss falling 4.01 → 4.3e-06. The assertable
+  statement is the standard regularisation path — `‖w‖` non-decreasing, hinge
+  loss non-increasing — and that is what the test makes. [K73] in the same
+  phase: a design section's claims belong where they can fail.
+- **[test] The relative tolerance survived the battery, and the fixture that
+  proves it is ILL-CONDITIONED rather than large** (K76). An absolute
+  `‖g‖ ≤ tol` changed nothing on any fixture, because on well-scaled data the
+  exact Newton solve reaches ~1e-15 in a few steps and both tests fire at the
+  same iteration. Scaling `X` **up** does not separate them — that shrinks `‖w‖`
+  and the gradient with it. Conditioning does: at columns of 1e-6, 1 and 1e6 the
+  gradient plateaus at **0.22 absolute** while being **4.1e-16 relative**, so an
+  absolute 1e-9 could never be met and the fit would exhaust `max_iter` on a
+  solution it had already found. The test asserts the fixture's own precondition
+  — that the attained gradient is *above* `tol`.
+- **[test]** And that fixture corrected an assertion of mine: I first required
+  >95% accuracy there and measured **0.80**, which is the model being *right*.
+  The planted boundary needs the 1e-6 column, giving it influence costs a weight
+  near 1e6, and `½‖w‖²` will not pay that. The textbook reason to standardise
+  features, as a number — the assertion now says so rather than demanding an
+  accuracy the objective forbids.
+- **[design] The Armijo line search is not optional**, and removing it turns
+  monotone descent red — caught by exactly the assertion written for it. The
+  iterate it rules out: when every point clears its margin the active set is
+  **empty**, the model minimises `‖w‖²` alone, the solve returns `w = 0`, and
+  then every point is active again. Also gated at `C = 1e5` on separable data —
+  where the active set nearly empties — where it still converges in 14 steps.
+- **[design] `margin()` refuses a one-vs-rest fit** rather than returning a
+  number nobody can interpret: three hyperplanes have no single margin.
+  Multiclass is OvR, the choice [§6.5] made for logistic regression and a
+  documented difference from a true multiclass SVM ([K34], [K43]).
+- **[design]** `neighbors.b` includes `linear.b`, a deliberate intra-package
+  dependency — `ensemble.b` already includes `tree.b` and `selection.b`. Moving
+  the ridge solve into `base.b` is rejected: [§1] keeps `base.b` to the protocol
+  alone so `btext` can depend on it ([E12]) without pulling in a solver.
+- **[test] 22 mutations, 22 caught** (21 of the first 22). Worth naming: a
+  mutation moving the **gradient's** active-set predicate away from the
+  **solve's** was caught by 4 assertions, and the failure mode is subtle — if
+  the two disagree on the boundary, the step is not a Newton step for the
+  gradient being measured, and the line search backtracks against a direction
+  that is not a descent direction for the function it is evaluating.
+- **[test]** `tests/bkit_neighbors_test.b` 140 → **192 assertions**;
+  `tests/bkit_protocol_test.b` 75 → **78 registry entries** (binary, one-vs-rest
+  and no-intercept). `LinearSVC` is also the registry's check that an
+  **iterative** estimator reports `fitted()` only once it has finished.
+
+**K10 is complete.** `neighbors.b` is 1,140 lines. Across its three parts: **70
+mutations, 69 caught, 1 equivalent.** Every miss in K9 and K10 — eight of them —
+was the same mistake, a fixture on which the right answer and the wrong answer
+are the same number, and two of §11's own numeric claims were corrected against
+measurement rather than left standing. The whole bkit suite: **1,597 assertions,
+all green.**

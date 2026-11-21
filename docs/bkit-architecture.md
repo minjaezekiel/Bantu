@@ -1561,8 +1561,25 @@ The gates, in order of how much they prove:
 2. **A closed form.** Two points at `±1` with a large `C`: the max-margin
    separator is their perpendicular bisector, so `w` and `b` are known exactly.
 3. **Monotone descent**, asserted at every iteration — the line search's job.
-4. **`C` and the margin.** On separable data, raising `C` must not *decrease*
-   the margin, since `C` is the price of violating it.
+4. **`C` and the margin — and this gate as first written had the direction
+   backwards.** It said "raising `C` must not *decrease* the margin". It is the
+   other way round: `C` is the price of violating the margin, so raising it buys
+   a better fit with a larger `‖w‖`, and the geometric margin `2/‖w‖` therefore
+   **shrinks**. Measured on a separable fixture:
+
+   | `C` | `‖w‖` | margin | Newton iterations |
+   |---|---|---|---|
+   | 0.01 | 0.358 | 5.59 | 4 |
+   | 0.1 | 0.562 | 3.56 | 5 |
+   | 1 | 0.792 | 2.52 | 7 |
+   | 10 | 0.863 | 2.32 | 8 |
+   | 100 | 0.872 | 2.29 | 9 |
+
+   So the assertable monotonicity is **`‖w‖` non-decreasing in `C`** (and the
+   hinge loss non-increasing), which is the standard regularisation-path
+   statement and the one the test makes. The table also shows the iteration
+   count creeping up with `C`, as the problem stiffens — 4 to 9 Newton steps
+   across four orders of magnitude, which is the point of using Newton at all.
 5. **Agreement in sign with `LogisticRegression`** on a well-separated problem:
    weaker, but independent of everything above.
 

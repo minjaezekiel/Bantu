@@ -2497,3 +2497,102 @@ Recorded with them, from the same battery:
   caught by 5 assertions**, all of them from the triple loop and the closed form
   at the all-zero row. Neither is a tolerance: the absent term there *is* the
   whole likelihood, so a wrong denominator moves a number the test knows exactly.
+
+### K76 — the SVM: a Newton step that is already written, and two of §11.8's own claims
+
+22 mutations, **21 of the first 22 caught**, the survivor fixed and pinned.
+Final: **22 run, 22 caught.** With K74 and K75 that is **70 mutations over K10,
+69 caught, 1 equivalent.**
+
+**The decision §15.4 had been holding open since K0 is settled, and neither
+option as posed was right.** Full SMO updates two dual coefficients per step, so
+one pass is `O(n)` *interpreter* iterations — [K35]'s objection to per-sample SGD
+at a larger constant — and the only thing it buys that the primal does not is
+**kernels**, which `bkit` has no machinery to spend on. Hinge-via-SGD, the
+"existing solver may be enough" option, has no stopping criterion beyond an
+epoch budget, and an SVM's answer is a *margin*: "approximately the max margin
+after 200 epochs" cannot be checked against anything.
+
+**The third option is better than either, and the reason is an identity.** For
+the L2-regularised squared hinge, on the active set `A = { i : yᵢzᵢ < 1 }`, the
+local quadratic model is `½‖w‖² + C Σ_A (1 − yᵢ xᵢᵀw)²` — and because
+`yᵢ ∈ {−1,+1}` makes `(1 − yᵢz)² = (yᵢ − z)²`, that is
+
+> `C [ Σᵢ aᵢ (yᵢ − xᵢᵀw)² + (1/2C)‖P w‖² ]`,  `aᵢ = 1` on the active set,
+
+which is **exactly `_weighted_ridge_solve(Xd, y, a, 1/(2C), skip)`** — the inner
+solve of IRLS, written for [§6.5], already gated by [K32], going through `lstsq`
+so no Gram matrix is formed ([K31]), with the intercept unpenalised by the
+construction [§6.3] established. **A Newton step for the SVM is a function this
+package already had and already tested.** One `lstsq` per iteration; 4000×20 in
+**10 Newton steps, 90 ms, 99.75% accuracy**, and halving the data changes the
+count by one — the iteration count is a property of the conditioning, not of `n`.
+
+**Stationarity is the first gate, and it needs no reference value at all.**
+`‖∇f‖` at the returned `w`, computed by a loop written from the definition, is
+**1.7e-15** against **436** at the origin. Backed by optimality *by
+perturbation*: the objective is convex, so a point that no one-coordinate
+perturbation improves **is** the global minimum — a proof rather than a smoke
+test — plus a coarse grid that beats nothing.
+
+**Two of §11.8's own claims were wrong, and measurement corrected both.**
+
+**1. The `C`/margin gate had the direction backwards.** It said "raising `C` must
+not *decrease* the margin". `C` is the *price* of violating the margin, so
+raising it buys a closer fit with a larger `‖w‖`, and the geometric margin
+`2/‖w‖` **shrinks**:
+
+| `C` | `‖w‖` | margin | hinge loss | Newton steps |
+|---|---|---|---|---|
+| 0.01 | 0.358 | 5.59 | 4.014 | 4 |
+| 0.1 | 0.562 | 3.56 | 0.618 | 5 |
+| 1 | 0.792 | 2.52 | 0.0300 | 7 |
+| 10 | 0.863 | 2.32 | 0.000419 | 8 |
+| 100 | 0.872 | 2.29 | 4.3e-06 | 9 |
+
+The assertable statement is the standard regularisation path: **`‖w‖`
+non-decreasing in `C`, hinge loss non-increasing**. This is [K73] in the same
+phase — a design section's claims are claims, and belong where they can fail.
+
+**2. The relative tolerance survived the battery, and the fixture that proves it
+is ill-conditioned rather than large.** Replacing `‖g‖ ≤ tol·‖g(0)‖` with an
+absolute `‖g‖ ≤ tol` changed nothing on any fixture: on well-scaled data the
+exact Newton solve drives the gradient to ~1e-15 in a handful of steps, which
+satisfies both tests at the same iteration. [K72]'s pattern a fifth time.
+
+Scaling the data up does **not** separate them — scaling `X` up shrinks `‖w‖`
+and the gradient with it, so the absolute test is satisfied *more* easily. What
+separates them is **conditioning**: with columns at 1e-6, 1 and 1e6, the
+gradient plateaus at **0.22 absolute** while being **4.1e-16 relative**, so an
+absolute tolerance of 1e-9 could never be met and the fit would exhaust
+`max_iter` on a solution it had already found. The test asserts the fixture's own
+precondition — that the attained gradient is *above* `tol` — which is the
+assertion whose absence let the mutation through.
+
+That fixture also produced an honest correction to a *test* assertion of mine.
+I first asserted >95% accuracy on it and got **0.80**, which is the model being
+right: the planted boundary needs the 1e-6 column, giving it any influence costs
+a weight near 1e6, and `½‖w‖²` will not pay that. The fit correctly ignores it.
+That is the textbook reason to standardise features, visible as a number, and
+the assertion now says so instead of asserting an accuracy the objective
+forbids.
+
+**Recorded with them:**
+
+- **The line search is load-bearing, and removing it turns monotone descent
+  red** — caught by exactly the assertion written for it. §11.8 names the
+  iterate: when every point clears its margin the active set is **empty**, the
+  model minimises `‖w‖²` alone, the solve returns `w = 0`, and then every point
+  is active again. `w = 0` has a worse objective, so Armijo backtracking refuses
+  it. Gated additionally at `C = 1e5` on separable data — the regime where the
+  active set nearly empties — where it still converges, in 14 steps.
+- **`margin()` refuses a one-vs-rest fit** rather than returning a number nobody
+  can interpret: three hyperplanes have no single margin. Multiclass is OvR, the
+  choice [§6.5] made for logistic regression, and a documented difference from a
+  true multiclass SVM ([K34], [K43]) rather than a claimed match.
+- **The gradient's active-set predicate must be the solve's.** A mutation moving
+  one of them to `r > 0.5` was caught by 4 assertions, and the failure mode is
+  subtle enough to be worth naming: if the two disagree on the boundary, the step
+  is not a Newton step for the gradient being measured, and the line search is
+  then backtracking against a direction that is not a descent direction for the
+  function it is evaluating.

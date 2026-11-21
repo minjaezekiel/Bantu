@@ -268,7 +268,15 @@ $registry = [
     ["MultinomialNB",     nbr.MultinomialNB(null),                   $Xk, $yb],
     ["MultinomialNB(3-class)", nbr.MultinomialNB({"alpha": 0.5}),    $Xk, $y3],
     ["BernoulliNB",       nbr.BernoulliNB(null),                     $Xk, $yb],
-    ["BernoulliNB(3-class)", nbr.BernoulliNB({"binarize": 1.5}),     $Xk, $y3]
+    ["BernoulliNB(3-class)", nbr.BernoulliNB({"binarize": 1.5}),     $Xk, $y3],
+    // LinearSVC. Its `fit` runs a Newton iteration to convergence, so this is
+    // also the registry's check that an iterative estimator reports `fitted()`
+    // only after it has actually finished -- and the one-vs-rest entry fits
+    // THREE of them behind one call.
+    ["LinearSVC",         nbr.LinearSVC(null),                       $Xc, $yb],
+    ["LinearSVC(3-class, one-vs-rest)", nbr.LinearSVC({"C": 0.5}),   $Xc, $y3],
+    ["LinearSVC(no intercept)", nbr.LinearSVC({"fit_intercept": false}),
+                                                                     $Xc, $yb]
 ];
 
 print("");
@@ -285,7 +293,7 @@ while ($i < len($registry)) {
     else { ok(false, $nm + " violates the protocol: " + str($bad)); }
     $i = $i + 1;
 }
-eqs(len($registry), 75,
+eqs(len($registry), 78,
     "the registry names every estimator K2-K10 added, in every mode");
 
 // ── the check can still fail ────────────────────────────────────────────────

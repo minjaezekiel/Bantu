@@ -353,22 +353,35 @@ written before any of it.
 | `var_smoothing` and `alpha` proven load-bearing | not asserted to exist — asserted to *matter*: with `var_smoothing = 0` the same constant-column fixture gives a **non-finite** likelihood, and with `alpha = 0` one unseen token makes a whole class impossible and flips the answer ([K75]) | [x] |
 | `BernoulliNB`'s absent-feature term | gated **two ways**: at the all-zero row the likelihood *is* `Σ log(1−θ)` exactly, where Multinomial's is exactly the log prior — so the two models' difference there is a **closed form**, not an observation. Plus a fixture where it changes the predicted class | [x] |
 | `priors` | a list parameter, validated for type at construction and for length and sum **at fit**, since the class count is not known before then ([§10.3]'s split). It is also the case where [K74]'s `clone()` dict copy stops being equivalent, now asserted | [x] |
-| `LinearSVC` | the L2-regularised **squared hinge by Newton over the active set**, where a Newton step **is** `_weighted_ridge_solve` ([K32]) — so neither SMO nor hinge-via-SGD, and the design says why ([§11.8]). Gated on stationarity first, a two-point closed form second | [ ] |
+| `LinearSVC` | the L2-regularised **squared hinge by Newton over the active set**, where a Newton step **is** `_weighted_ridge_solve` ([K32]) — so neither SMO nor hinge-via-SGD, and the design says why ([§11.8]). One `lstsq` per iteration; 4000×20 in **10 Newton steps, 90 ms, 99.75%** | [x] |
+| stationarity as the first gate | `‖∇f‖` at the returned `w`, computed by an **independent loop**, is **1.7e-15** against 436 at the origin. Plus optimality by perturbation — the objective is convex, so a point no perturbation improves *is* the global minimum — and a coarse grid that beats nothing | [x] |
+| the two-point closed form | points at ±1: `w = (1, 0)`, `b = 0`, margin exactly **2**, matched to 1e-5 | [x] |
+| the line search, and the iterate it rules out | monotone descent asserted at **every** accepted iterate; removing the line search turns that red. The iterate is the empty active set, where the solve returns `w = 0` and everything becomes active again ([§11.8]) | [x] |
+| `C` and the margin — **the design had this backwards** | it said raising `C` must not decrease the margin. Measured: `‖w‖` 0.358 → 0.872 and margin 5.59 → 2.29 as `C` goes 0.01 → 100, so `C` buys fit at the price of margin. The assertable statement is `‖w‖` **non-decreasing** and hinge loss non-increasing ([K76]) | [x] |
+| the tolerance is **relative** | and the fixture that proves it is **ill-conditioned**, not merely large: at columns of 1e-6/1/1e6 the gradient plateaus at **0.22 absolute** while being 4e-16 relative, so an absolute tolerance could never be met ([K76]) | [x] |
+| multiclass is one-vs-rest | the choice [§6.5] made for logistic regression, and a documented difference from a true multiclass SVM ([K34], [K43]) rather than a claimed match. `margin()` **refuses** a one-vs-rest fit instead of returning a number nobody can interpret | [x] |
 
-**Parts 1 and 2 are done** — kNN and the three naive Bayes models — gated by
-`tests/bkit_neighbors_test.b` (**140 assertions**) behind two batteries: 23
-mutations for kNN (22 caught, 1 equivalent, [K74]) and 25 for naive Bayes (25
-caught, two of them only after the gates that let them through were replaced,
-[K75]).
+**K10 IS COMPLETE** — kNN, the three naive Bayes models and `LinearSVC` — gated
+by `tests/bkit_neighbors_test.b` (**192 assertions**) behind three batteries: 23
+mutations for kNN (22 caught, 1 equivalent, [K74]), 25 for naive Bayes (25
+caught, [K75]) and 22 for the SVM (22 caught, [K76]). **70 mutations, 69 caught,
+1 equivalent.**
 
 **Every miss across K9 and K10 was one mistake**: a fixture on which the right
-answer and the wrong answer are the same number. Seven instances now ([K72],
-[K74], [K75]) — separated blobs where every restart finds the same optimum,
-uniform weights where the weight sum *is* `k`, labels that *are* their own
-codes, a NaN fixture that raised while being constructed, and `alpha = 0`
-sending *both* classes to `−inf` so the argmax's tie-break hid the error. The
-habit that follows: **assert the fixture's own precondition**, so a gate that
-has stopped discriminating says so.
+answer and the wrong answer are the same number. Eight instances now ([K72],
+[K74], [K75], [K76]) — separated blobs where every restart finds the same
+optimum, uniform weights where the weight sum *is* `k`, labels that *are* their
+own codes, a NaN fixture that raised while being constructed, `alpha = 0`
+sending *both* classes to `−inf` so the argmax's tie-break hid the error,
+Bernoulli fixtures already binary so binarising was a no-op, and an absolute
+gradient tolerance that is indistinguishable from a relative one until the data
+is ill-conditioned. The habit that follows: **assert the fixture's own
+precondition**, so a gate that has stopped discriminating says so.
+
+**And two of §11's own claims were wrong, both corrected against measurement
+rather than left in place**: the kNN cost estimate (17 µs for what is 129 µs,
+and the *selection* is 87% of a query, [K73]) and the direction of the `C`/margin
+relationship ([K76]).
 
 Design in [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) §11,
 written before any of it.
@@ -398,26 +411,30 @@ Datasets fetched and SHA-256 verified, **never committed** — the method
 
 ## Where to resume
 
-**K0–K9 are done, and K10 parts 1 and 2 (kNN, naive Bayes) with them. Next is
-K10 part 3: `LinearSVC`**, which is designed already ([§11.8]) and whose central
-decision is written down and settles open item §15.4: not SMO (two dual
-coefficients per step is [K35]'s objection at a larger constant, and kernels are
-the only thing it buys), not hinge-via-SGD (no stopping criterion, and an SVM's
-answer is a *margin*), but the **L2-regularised squared hinge by Newton over the
-active set** — where, because `yᵢ ∈ {−1,+1}` makes `(1 − yᵢz)² = (yᵢ − z)²`, a
-Newton step **is** `_weighted_ridge_solve(Xd, y, active, 1/(2C), skip)`, the
-inner solve of IRLS that [K32] already gated.
+**K0–K10 are done. Next is K11 — `persist.b`:** `.btsd` with
+`kind: "bkit.estimator"` ([C3]), reusing btorch's container, its single SHA-256
+and its twelve load-failure messages rather than writing a second idea of them.
+**The gate is bit-identity**: a loaded model must predict *bit-identically* to
+the model that was saved, on the same input — the same gate btorch's checkpoint
+already meets, and the reason its MNIST numbers are quoted from a reloaded
+checkpoint rather than from memory.
 
-**Three things part 3 should not rediscover.** `neighbors.b` must include
-`linear.b` for that solve, which is a deliberate intra-package dependency —
-`ensemble.b` already includes `tree.b` and `selection.b`. The **line search is
-not optional**, and §11.8 names the iterate that proves it: when every point
-clears its margin the active set is empty, the model minimises `‖w‖²` alone, the
-solve returns `w = 0`, and then everything is active again — so Armijo
-backtracking is what rules out the cycle, and monotone descent becomes a
-property the test asserts per iteration. And the first gate is **stationarity**,
-`‖∇f‖ ≈ 0`, which is the definition of the optimum and needs no reference value
-at all.
+**What K11 has to cover, and where the payloads differ.** The protocol now has
+**eighteen** estimator families, and their state is not one shape: a GBDT or
+forest is a node array plus bin edges plus an objective name; a scaler is two
+vectors; PCA is a component matrix with a resolved `n_components_` that is *not*
+the requested one ([§10.3]); kNN stores **the training data itself**, which is
+the first payload whose size is the dataset's rather than the model's; naive
+Bayes is per-class parameter matrices plus a prior; `LinearSVC` is coefficients
+plus an intercept. One container, one header `kind`, different bodies.
+
+**Two things K11 should not rediscover.** `tests/bkit_protocol_test.b`'s 78
+registry entries already enumerate every estimator in every mode, so the
+round-trip gate should be **table-driven over that same list** rather than a
+hand-written set that will drift from it — a protocol with eighteen implementers
+fragments silently, which is why tier 3 exists. And `set_params` invalidates the
+fit ([K68]), so a loaded model must come back **fitted** without having gone
+through `set_params` — the one path in `base.b` that would quietly undo a load.
 
 **K0–K7 are done, and K8's boosters are done; the forests are what remains of K8.** It inherits
 a split finder that has already been checked against an independent criterion
@@ -438,15 +455,15 @@ objectives and early stopping — not split finding.
    both histograms required to choose an identical split.
 
 `base.b` is 391 lines, `preprocess.b` 1,011, `selection.b` 1,051, `metrics.b` 695,
-`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271, `cluster.b` 779 and `neighbors.b` 794, over the
+`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271, `cluster.b` 779 and `neighbors.b` 1,140, over the
 `tree_` family in `bantu-src/compiler/src/tree_native.hpp`;
 `tests/bkit_base_test.b` is 61 assertions,
 `tests/bkit_preprocess_test.b` 174, `tests/bkit_selection_test.b`
 117, `tests/bkit_metrics_test.b` 123, `tests/bkit_linear_test.b` 135,
 `tests/bkit_compose_test.b` 77, `tests/bkit_tree_test.b` 229,
 `tests/bkit_ensemble_test.b` 210, `tests/bkit_decompose_test.b` 44,
-`tests/bkit_cluster_test.b` 143, `tests/bkit_neighbors_test.b` 140 and
-`tests/bkit_protocol_test.b` 75 registry entries — **1,542 assertions**, all
+`tests/bkit_cluster_test.b` 143, `tests/bkit_neighbors_test.b` 192 and
+`tests/bkit_protocol_test.b` 78 registry entries — **1,597 assertions**, all
 green. Read
 [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) first, then
 [`DECISIONS.md`](DECISIONS.md).

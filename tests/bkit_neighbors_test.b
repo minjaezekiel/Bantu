@@ -24,6 +24,7 @@
 include "../numba/numba.b" as np;
 include "../bkit/base.b" as base;
 include "../bkit/neighbors.b" as nb;
+include "../bkit/linear.b" as lin;
 
 $R = {"pass": 0, "fail": 0};
 def ok($cond, $name) {
@@ -928,6 +929,385 @@ raises(def() {
 }, "and a non-finite query is refused");
 } catch ($e) { section_threw("naive Bayes refusals", $e); }
 
+// ── an independent objective and gradient for the SVM ──────────────────────
+// Written as explicit loops from the definition in §11.8, so the stationarity
+// gate does not go through the implementation's own arithmetic. These are the
+// SVM's equivalent of the triple-loop likelihoods above.
+//
+//   f(w, b) = ½‖w‖² + C Σᵢ max(0, 1 − yᵢ(xᵢ·w + b))²
+//
+// y here is ±1, with the LOWER class label mapped to −1, which is the mapping
+// `fit` documents.
+def svmObj($X, $ys, $w, $b, $C) {
+    $n = np.shape($X)[0];
+    $f = np.shape($X)[1];
+    $reg = 0.0;
+    $k = 0;
+    while ($k < $f) { $reg = $reg + $w[$k] * $w[$k]; $k = $k + 1; }
+    $loss = 0.0;
+    $i = 0;
+    while ($i < $n) {
+        $z = $b;
+        $k = 0;
+        while ($k < $f) { $z = $z + np.get($X, [$i, $k]) * $w[$k]; $k = $k + 1; }
+        $m = 1.0 - np.get($ys, [$i]) * $z;
+        if ($m > 0.0) { $loss = $loss + $m * $m; }
+        $i = $i + 1;
+    }
+    return 0.5 * $reg + $C * $loss;
+}
+// ∇f as a list [∂b, ∂w₀, …]. The intercept is unpenalised, which is why its
+// entry has no w term.
+def svmGrad($X, $ys, $w, $b, $C) {
+    $n = np.shape($X)[0];
+    $f = np.shape($X)[1];
+    $g = [0.0];
+    $k = 0;
+    while ($k < $f) { append($g, $w[$k]); $k = $k + 1; }
+    $i = 0;
+    while ($i < $n) {
+        $z = $b;
+        $k = 0;
+        while ($k < $f) { $z = $z + np.get($X, [$i, $k]) * $w[$k]; $k = $k + 1; }
+        $yi = np.get($ys, [$i]);
+        $r = 1.0 - $yi * $z;
+        if ($r > 0.0) {
+            $g[0] = $g[0] - 2.0 * $C * $yi * $r;
+            $k = 0;
+            while ($k < $f) {
+                $g[$k + 1] = $g[$k + 1] - 2.0 * $C * $yi * $r * np.get($X, [$i, $k]);
+                $k = $k + 1;
+            }
+        }
+        $i = $i + 1;
+    }
+    return $g;
+}
+def gnorm($g) {
+    $s = 0.0;
+    $i = 0;
+    while ($i < len($g)) { $s = $s + $g[$i] * $g[$i]; $i = $i + 1; }
+    return sqrt($s);
+}
+def pm1($y, $lo) {
+    return np.subtract(np.multiply(np.astype(np.not_equal($y, $lo, null),
+                                             "f64"), 2.0, null), 1.0, null);
+}
+
+print("");
+print("== LinearSVC: STATIONARITY, which is the definition of the optimum ==");
+try {
+np.seed(5);
+$sX = np.concat([np.add(np.randn([40, 3], 0.0, 0.8), nd([2.0, 2.0, 0.0], "f64"), null),
+                 np.add(np.randn([40, 3], 0.0, 0.8),
+                        nd([0.0 - 2.0, 0.0 - 2.0, 0.0], "f64"), null)], 0);
+$sy = np.concat([np.ones([40], "f64"), np.zeros([40], "f64")], 0);
+$sv = nb.LinearSVC({"C": 1.0});
+$sv.fit($sX, $sy);
+ok($sv.converged(), "it converges (" + str($sv.n_iter()) + " Newton steps)");
+$ys1 = pm1($sy, 0.0);
+$wl = np.to_list($sv.coef());
+$g  = svmGrad($sX, $ys1, $wl, $sv.intercept(), 1.0);
+$g0 = svmGrad($sX, $ys1, [0.0, 0.0, 0.0], 0.0, 1.0);
+print("        ||grad|| at the solution: " + str(gnorm($g))
+      + "   at w = 0: " + str(gnorm($g0)));
+ok(gnorm($g) <= 0.000000001 * gnorm($g0),
+   "the gradient at the returned w is tol x its value at zero -- computed by "
+   + "an INDEPENDENT loop from the definition, so this is stationarity and not "
+   + "the solver agreeing with itself");
+// OPTIMALITY BY PERTURBATION. The objective is convex, so a point no
+// perturbation improves is the global minimum -- which makes this a proof
+// rather than a smoke test.
+$f0 = svmObj($sX, $ys1, $wl, $sv.intercept(), 1.0);
+close($f0, $sv.objective(), 1.0e-9,
+      "the independent objective agrees with the reported one");
+$worse = true;
+$kk = 0;
+while ($kk < 3) {
+    $dl = [0.01, 0.0 - 0.01];
+    $di = 0;
+    while ($di < 2) {
+        $wp = [$wl[0], $wl[1], $wl[2]];
+        $wp[$kk] = $wp[$kk] + $dl[$di];
+        if (svmObj($sX, $ys1, $wp, $sv.intercept(), 1.0) <= $f0) { $worse = false; }
+        $di = $di + 1;
+    }
+    $kk = $kk + 1;
+}
+$di = 0;
+while ($di < 2) {
+    $dl = [0.01, 0.0 - 0.01];
+    if (svmObj($sX, $ys1, $wl, $sv.intercept() + $dl[$di], 1.0) <= $f0) {
+        $worse = false;
+    }
+    $di = $di + 1;
+}
+ok($worse,
+   "and every one-coordinate perturbation of w and b makes the objective "
+   + "WORSE -- which, the objective being convex, is the global optimum and "
+   + "not merely a stopping point");
+// An independent coarse grid, which catches a gross error that a local
+// perturbation test would not.
+$best = $f0;
+$a = 0.0 - 1.5;
+while ($a <= 1.5) {
+    $b2 = 0.0 - 1.5;
+    while ($b2 <= 1.5) {
+        if (svmObj($sX, $ys1, [$a, $b2, 0.0], 0.0, 1.0) < $best) { $best = 0.0 - 1.0; }
+        $b2 = $b2 + 0.25;
+    }
+    $a = $a + 0.25;
+}
+ok($best == $f0, "and no point of a coarse grid over (w0, w1) beats it either");
+} catch ($e) { section_threw("LinearSVC: stationarity", $e); }
+
+print("");
+print("== LinearSVC: the two-point CLOSED FORM ==");
+try {
+// Two points at ±1 on the first axis. The hard-margin constraints are
+// w0 + b >= 1 and w0 - b >= 1, and minimising ½‖w‖² gives w = (1, 0), b = 0 --
+// so the separator is the perpendicular bisector and the margin is exactly 2.
+// With C large the squared hinge approaches that.
+$tX = nd([[0.0 - 1.0, 0.0], [1.0, 0.0]], "f64");
+$ty = nd([0.0, 1.0], "f64");
+$tv = nb.LinearSVC({"C": 1000000.0});
+$tv.fit($tX, $ty);
+close(np.get($tv.coef(), [0]), 1.0, 1.0e-5,
+      "w0 is 1 -- the hand-computed max-margin weight");
+close(np.get($tv.coef(), [1]), 0.0, 1.0e-9,
+      "w1 is 0, since the second axis separates nothing");
+close($tv.intercept(), 0.0, 1.0e-9, "and the intercept is 0, by symmetry");
+close($tv.margin(), 2.0, 1.0e-5, "so the margin is exactly 2");
+eq(np.to_list($tv.predict($tX)), [0, 1], "and both points are on their own side");
+// The SIGN CONVENTION is readable off classes_, not remembered: the lower label
+// maps to -1, so a positive decision_function means classes_[1].
+ok(np.get($tv.decision_function($tX), [0]) < 0.0
+   && np.get($tv.decision_function($tX), [1]) > 0.0,
+   "decision_function is negative for classes_[0] and positive for classes_[1]");
+} catch ($e) { section_threw("LinearSVC: the closed form", $e); }
+
+print("");
+print("== LinearSVC: the LINE SEARCH, and what it rules out ==");
+try {
+// Monotone descent is the line search's whole job, so it is asserted at every
+// accepted iterate rather than trusted. The iterate it rules out is specific
+// and §11.8 names it: if w ever grows enough that EVERY point clears its
+// margin, the active set is empty, the model minimises ‖w‖² alone, the solve
+// returns w = 0 -- and then everything is active again, so the iteration can
+// cycle. w = 0 has a worse objective than what came before, which is exactly
+// what Armijo backtracking refuses.
+$hist = $sv.objective_history();
+ok(len($hist) >= 2, "the fit recorded " + str(len($hist)) + " iterates");
+$mono = true;
+$i = 1;
+while ($i < len($hist)) {
+    if ($hist[$i] > $hist[$i - 1]) { $mono = false; }
+    $i = $i + 1;
+}
+ok($mono, "and the objective is non-increasing at EVERY one of them");
+ok($hist[len($hist) - 1] < $hist[0],
+   "ending strictly below where it started (" + str($hist[0]) + " -> "
+   + str($hist[len($hist) - 1]) + ")");
+// The empty-active-set regime is reached by a large C on separable data, where
+// the optimum has a big ‖w‖ and few violations. If the cycle were possible this
+// is where it would happen, so convergence here is the gate.
+$big = nb.LinearSVC({"C": 100000.0});
+$big.fit($sX, $sy);
+ok($big.converged(),
+   "and at C = 1e5 on separable data -- where the optimum has a large ||w|| and "
+   + "the active set nearly empties -- it still converges, in "
+   + str($big.n_iter()) + " steps");
+$hb = $big.objective_history();
+$mono2 = true;
+$i = 1;
+while ($i < len($hb)) {
+    if ($hb[$i] > $hb[$i - 1]) { $mono2 = false; }
+    $i = $i + 1;
+}
+ok($mono2, "monotonically there too");
+} catch ($e) { section_threw("LinearSVC: the line search", $e); }
+
+print("");
+print("== LinearSVC: the tolerance is RELATIVE, and here is why ==");
+try {
+// THE BATTERY'S SURVIVOR. Replacing the relative test `||g|| <= tol*||g(0)||`
+// with an absolute `||g|| <= tol` changed nothing on any fixture above --
+// because on well-scaled data the exact Newton solve drives the gradient to
+// about 1e-15 in a handful of steps, which satisfies BOTH tests at the same
+// iteration. [K72]'s pattern a fifth time.
+//
+// The fixture that tells them apart is ILL-CONDITIONED rather than merely
+// large: columns at 1e-6, 1 and 1e6. The gradient's scale then follows the
+// data's, so the smallest value floating point can represent for it is nowhere
+// near 1e-9 -- it PLATEAUS far above an absolute tolerance while being at
+// machine precision relative to the problem.
+np.seed(17);
+$iBase = np.randn([600, 3], 0.0, 1.0);
+$iX = np.multiply($iBase, nd([0.000001, 1.0, 1000000.0], "f64"), null);
+$iy = np.astype(np.greater(np.sum($iBase, 1, false), 0.0, null), "f64");
+$iys = pm1($iy, 0.0);
+$iC = 1000000.0;
+$im = nb.LinearSVC({"C": $iC, "max_iter": 200});
+$im.fit($iX, $iy);
+$ig  = gnorm(svmGrad($iX, $iys, np.to_list($im.coef()), $im.intercept(), $iC));
+$ig0 = gnorm(svmGrad($iX, $iys, [0.0, 0.0, 0.0], 0.0, $iC));
+print("        ill-conditioned: ||g|| = " + str($ig) + "   ||g(0)|| = "
+      + str($ig0) + "   relative = " + str($ig / $ig0));
+// The fixture's own precondition, asserted -- this is the assertion whose
+// absence let the mutation through.
+ok($ig > 0.000000001,
+   "the attained gradient is " + str($ig) + ", far ABOVE the 1e-9 tolerance, so "
+   + "an absolute test could never be satisfied on this problem");
+ok($ig / $ig0 < 0.000000001,
+   "while relative to its value at the origin it is " + str($ig / $ig0)
+   + " -- machine precision for this scaling");
+ok($im.converged(),
+   "so the fit converges, which is the whole of the relative criterion's job");
+ok($im.n_iter() < 20,
+   "and in " + str($im.n_iter()) + " steps rather than exhausting max_iter, "
+   + "which is what an absolute test would do here");
+// Accuracy here is about 0.80, NOT near 1, and that is the model being right
+// rather than wrong: the planted boundary needs all three columns, but giving
+// the 1e-6 column any influence costs a weight near 1e6, which ½‖w‖² cannot
+// afford. So the fit correctly ignores it. This is the textbook reason to
+// standardise features, visible as a number -- and the assertion is set where
+// it says "a real solution, well above chance", which is what this section is
+// actually about.
+ok($im.score($iX, $iy) > 0.7,
+   "with " + str($im.score($iX, $iy)) + " accuracy -- a real solution, well "
+   + "above chance, though not near 1: the 1e-6 column would need a weight "
+   + "near 1e6 to matter and the L2 penalty will not pay that, which is the "
+   + "textbook reason to scale features, here as a number");
+} catch ($e) { section_threw("LinearSVC: the relative tolerance", $e); }
+
+print("");
+print("== LinearSVC: C buys fit at the price of margin ==");
+try {
+// THIS GATE WAS WRITTEN BACKWARDS IN §11.8 and the measurement corrected it.
+// The design said "raising C must not decrease the margin". It is the other way
+// round: C is the PRICE of violating the margin, so raising it buys a closer
+// fit with a larger ‖w‖, and the geometric margin 2/‖w‖ therefore SHRINKS. The
+// assertable monotonicity is ||w|| non-decreasing in C, with the hinge loss
+// non-increasing -- the standard regularisation-path statement.
+$cs = [0.01, 0.1, 1.0, 10.0, 100.0];
+$norms = [];
+$losses = [];
+$i = 0;
+while ($i < len($cs)) {
+    $m = nb.LinearSVC({"C": $cs[$i]});
+    $m.fit($sX, $sy);
+    append($norms, sc(np.norm($m.coef(), null)));
+    // The hinge loss alone, at this solution -- not the objective, which has the
+    // C in it and so cannot be compared across C.
+    append($losses, svmObj($sX, $ys1, np.to_list($m.coef()), $m.intercept(), 1.0)
+                    - 0.5 * sc(np.norm($m.coef(), null))
+                          * sc(np.norm($m.coef(), null)));
+    print("        C = " + str($cs[$i]) + "   ||w|| = " + str($norms[$i])
+          + "   margin = " + str($m.margin()) + "   hinge = " + str($losses[$i]));
+    $i = $i + 1;
+}
+$up = true;
+$down = true;
+$i = 1;
+while ($i < len($cs)) {
+    if ($norms[$i] < $norms[$i - 1] - 1.0e-9) { $up = false; }
+    if ($losses[$i] > $losses[$i - 1] + 1.0e-9) { $down = false; }
+    $i = $i + 1;
+}
+ok($up, "||w|| is non-decreasing in C across four orders of magnitude");
+ok($down, "and the hinge loss is non-increasing -- C trades regularisation for "
+          + "fit, in that direction and not the one the design first claimed");
+ok($norms[4] > $norms[0] * 2.0,
+   "and the range is real, not a rounding difference: " + str($norms[0])
+   + " to " + str($norms[4]));
+} catch ($e) { section_threw("LinearSVC: C and the margin", $e); }
+
+print("");
+print("== LinearSVC: one-vs-rest, the intercept, and agreement with logistic ==");
+try {
+$oX = nd([[0.0, 0.0], [0.1, 0.1], [0.0 - 0.1, 0.1],
+          [5.0, 0.0], [5.1, 0.1], [4.9, 0.0 - 0.1],
+          [0.0, 5.0], [0.1, 5.1], [0.0 - 0.1, 4.9]], "f64");
+$oy = nd([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0], "f64");
+$ov = nb.LinearSVC({"C": 1.0});
+$ov.fit($oX, $oy);
+eq(np.shape($ov.coef()), [3, 2],
+   "three classes give a [3, 2] coefficient matrix -- one hyperplane per class");
+eq(np.size($ov.intercept()), 3, "and three intercepts");
+eq(np.to_list($ov.predict($oX)), np.to_list($oy),
+   "all nine rows classified correctly");
+$D = $ov.decision_function($oX);
+$pick = np.take($ov.classes(),
+                np.astype(np.reshape(np.argmax($D, 1, false), [9]), "i64"), 0);
+ok(bits($ov.predict($oX)) == bits($pick),
+   "and predict IS classes_[argmax(decision_function)]");
+// margin() is refused for one-vs-rest rather than returning a number nobody
+// can interpret.
+raises(def() { return $ov.margin(); },
+       "margin() is refused for a one-vs-rest fit -- three hyperplanes have no "
+       + "single margin");
+// fit_intercept = false pins the separator through the origin, which on data
+// that needs an offset must be measurably worse.
+$shX = np.add($sX, nd([6.0, 6.0, 0.0], "f64"), null);   // both blobs shifted off 0
+$wi = nb.LinearSVC({"C": 1.0, "fit_intercept": true});
+$wi.fit($shX, $sy);
+$ni = nb.LinearSVC({"C": 1.0, "fit_intercept": false});
+$ni.fit($shX, $sy);
+eq($ni.intercept(), 0, "fit_intercept = false leaves the intercept exactly 0");
+ok($wi.score($shX, $sy) > $ni.score($shX, $sy),
+   "and on data shifted away from the origin the fitted intercept scores "
+   + "better (" + str($wi.score($shX, $sy)) + " against "
+   + str($ni.score($shX, $sy)) + ") -- so the parameter is not decoration");
+// An independent check that is not about the objective at all: on well-separated
+// data the SVM and logistic regression must agree on every sign.
+$lg = lin.LogisticRegression(1.0, true, 100, 0.000001);
+$lg.fit($sX, $sy);
+ok(bits($lg.predict($sX)) == bits($sv.predict($sX)),
+   "and LinearSVC agrees with LogisticRegression on every row of a separable "
+   + "problem -- weaker than the gates above, and independent of all of them");
+} catch ($e) { section_threw("LinearSVC: one-vs-rest", $e); }
+
+print("");
+print("== LinearSVC: what it refuses, and clone ==");
+try {
+raises(def() { return nb.LinearSVC({"C": 0.0}); }, "C = 0 is refused");
+raises(def() { return nb.LinearSVC({"C": 0.0 - 1.0}); }, "a negative C is refused");
+raises(def() { return nb.LinearSVC({"tol": 0.0}); }, "tol = 0 is refused");
+raises(def() { return nb.LinearSVC({"max_iter": 0}); }, "max_iter 0 is refused");
+raises(def() { return nb.LinearSVC({"fit_intercept": 1.0}); },
+       "a non-bool fit_intercept is refused");
+raises(def() { return nb.LinearSVC({"c": 1.0}); }, "a mistyped key is refused");
+raises(def() {
+    $m = nb.LinearSVC(null);
+    return $m.set_params({"C": 0.0 - 5.0});
+}, "and set_params refuses the VALUE too (K68)");
+raises(def() {
+    $m = nb.LinearSVC(null);
+    return $m.fit($sX, np.ones([80], "f64"));
+}, "a single-class y is refused -- a separating hyperplane needs two sides");
+raises(def() { return nb.LinearSVC(null).predict($sX); },
+       "predict before fit is refused");
+raises(def() { return nb.LinearSVC(null).decision_function($sX); },
+       "and so is decision_function");
+raises(def() {
+    $m = nb.LinearSVC(null);
+    $m.fit($sX, $sy);
+    return $m.predict(np.random([4, 9], 0.0, 1.0));
+}, "the wrong feature count is refused");
+raises(def() {
+    $m = nb.LinearSVC(null);
+    $m.fit($sX, $sy);
+    return $m.predict(np.divide(np.ones([1, 3], "f64"),
+                                nd([[0.0, 1.0, 1.0]], "f64"), null));
+}, "and a non-finite query is refused, through the same helper (K74)");
+$sc1 = nb.LinearSVC({"C": 3.0});
+$sclone = $sc1.clone();
+ok(!$sclone.fitted(), "a clone is unfitted");
+eq($sclone.get_params().C, 3, "and carries C");
+$sc1.fit($sX, $sy);
+ok(!$sc1.clone().fitted(), "a clone of a fitted model is unfitted (K2)");
+} catch ($e) { section_threw("LinearSVC refusals", $e); }
+
 print("");
 print("== tier 4: a real-sized search, and the tree arithmetic ==");
 try {
@@ -1028,6 +1408,50 @@ print("        BernoulliNB  4000x300, 6 classes: " + str(clock() - $t0) + " ms")
 ok(sc(np.mean(np.astype(np.equal($bp2, $nyc, null), "f64"), null, false)) > 0.99,
    "and so does BernoulliNB with a threshold above the noise floor");
 } catch ($e) { section_threw("tier 4: naive Bayes at size", $e); }
+
+print("");
+print("== tier 4: LinearSVC at size ==");
+try {
+// 4000 x 20, separable with noise. The point is the SHAPE of the work: one
+// lstsq per Newton iteration, so the iteration count is what matters and it
+// does not grow with n.
+np.seed(53);
+$lX = np.concat([np.add(np.randn([2000, 20], 0.0, 1.0),
+                        np.multiply(np.ones([20], "f64"), 0.6, null), null),
+                 np.add(np.randn([2000, 20], 0.0, 1.0),
+                        np.multiply(np.ones([20], "f64"), 0.0 - 0.6, null), null)], 0);
+$ly2 = np.concat([np.ones([2000], "f64"), np.zeros([2000], "f64")], 0);
+$t0 = clock();
+$lv = nb.LinearSVC({"C": 1.0});
+$lv.fit($lX, $ly2);
+$el2 = clock() - $t0;
+print("        4000x20: " + str($el2) + " ms in " + str($lv.n_iter())
+      + " Newton steps, accuracy " + str($lv.score($lX, $ly2)));
+ok($lv.converged(), "it converges at 4000 rows");
+ok($lv.n_iter() <= 30,
+   "in " + str($lv.n_iter()) + " Newton steps -- the iteration count is what "
+   + "this method buys, and it does not grow with n");
+ok($lv.score($lX, $ly2) > 0.97, "with better than 97% accuracy");
+// Stationarity again, at size, with the independent gradient.
+$lys = pm1($ly2, 0.0);
+$gl  = svmGrad($lX, $lys, np.to_list($lv.coef()), $lv.intercept(), 1.0);
+$gl0 = svmGrad($lX, $lys, np.to_list(np.zeros([20], "f64")), 0.0, 1.0);
+print("        ||grad|| at the solution: " + str(gnorm($gl))
+      + "   at w = 0: " + str(gnorm($gl0)));
+ok(gnorm($gl) <= 0.000001 * gnorm($gl0),
+   "and the independent gradient is still ~0 at 4000x20");
+// Doubling n must not change the iteration count materially: the Newton step is
+// a solve, not a pass over the data.
+$half = np.concat([np.slice($lX, [[0, 1000, 1], [0, 20, 1]]),
+                   np.slice($lX, [[2000, 3000, 1], [0, 20, 1]])], 0);
+$halfy = np.concat([np.ones([1000], "f64"), np.zeros([1000], "f64")], 0);
+$lh = nb.LinearSVC({"C": 1.0});
+$lh.fit($half, $halfy);
+ok(abs($lh.n_iter() - $lv.n_iter()) <= 6,
+   "half the data converges in " + str($lh.n_iter()) + " steps against "
+   + str($lv.n_iter()) + " -- within a few, because the iteration count is a "
+   + "property of the CONDITIONING and not of n");
+} catch ($e) { section_threw("tier 4: LinearSVC at size", $e); }
 
 print("");
 print("========================================");
