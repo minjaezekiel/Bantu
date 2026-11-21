@@ -45,6 +45,9 @@
 #include <cstring>
 #include <csignal>
 #include <cstdlib>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <set>
 #include <iterator>
@@ -880,10 +883,49 @@ struct BantuHttpResponseState {
 inline std::string bantuJsonStringify(const Value& v) {
     switch (v.type) {
         case Value::NUMBER: {
-            if (v.numberVal == std::floor(v.numberVal) && !std::isinf(v.numberVal)) {
-                return std::to_string((long long)v.numberVal);
+            // THREE THINGS WENT WRONG HERE, and all three were silent.
+            //
+            // 1. JSON has no syntax for NaN or infinity, and this emitted the
+            //    platform's `nan` / `inf` -- not JSON at all, so the result did
+            //    not even reparse. `null` is what JavaScript's JSON.stringify
+            //    produces and is the only conforming option.
+            //
+            // 2. The integral fast path cast to `long long` after checking
+            //    only `floor(x) == x`. Every integral double ABOVE 2^63 passes
+            //    that test, and the cast is then UNDEFINED BEHAVIOUR: on x86
+            //    it yields INT64_MIN, so json.stringify(1.8e308) emitted
+            //    -9223372036854775808 -- a negative integer for a positive
+            //    double. The range test is now explicit, and both bounds are
+            //    powers of two and therefore exact in double.
+            //
+            // 3. The fallback was `ostringstream <<`, whose default precision
+            //    is SIX SIGNIFICANT DIGITS. So 1/3 serialized as 0.333333 and
+            //    read back as a different number -- a lossy serializer, which
+            //    is a contradiction in terms. Anything that round-trips a
+            //    model, a dataframe or an HTTP body through json.stringify was
+            //    quietly losing eleven digits.
+            //
+            // The replacement is the standard shortest-round-trip search:
+            // print at 15, 16 then 17 significant digits and take the first
+            // that strtod maps back to the same bits. 17 always round-trips
+            // for IEEE-754 double, so the loop terminates; starting at 15
+            // keeps 0.1 printing as "0.1" rather than "0.10000000000000001".
+            // std::to_chars would do this in one call, but floating-point
+            // to_chars is not reliably available in the C++17 libraries this
+            // builds against.
+            double d = v.numberVal;
+            if (std::isnan(d) || std::isinf(d)) return "null";
+            if (d == std::floor(d) && d >= -9223372036854775808.0
+                                   && d <   9223372036854775808.0) {
+                return std::to_string((long long)d);
             }
-            std::ostringstream oss; oss << v.numberVal; return oss.str();
+            char buf[40];
+            for (int prec = 15; prec <= 17; prec++) {
+                snprintf(buf, sizeof(buf), "%.*g", prec, d);
+                if (std::strtod(buf, nullptr) == d) return std::string(buf);
+            }
+            snprintf(buf, sizeof(buf), "%.17g", d);
+            return std::string(buf);
         }
         case Value::STRING: {
             std::string out = "\"";
@@ -1133,9 +1175,24 @@ inline Value bantuJsonParseValue(const std::string& s, size_t& pos, int depth) {
         size_t start = pos;
         if (c == '-') pos++;
         while (pos < s.size() && ((s[pos]>='0'&&s[pos]<='9')||s[pos]=='.'||s[pos]=='e'||s[pos]=='E'||s[pos]=='+'||s[pos]=='-')) pos++;
-        try {
-            return Value(std::stod(s.substr(start, pos - start)));
-        } catch (...) { return Value(); }
+        {
+            // strtod, NOT std::stod. std::stod throws out_of_range whenever
+            // strtod sets ERANGE -- and strtod sets ERANGE for a SUBNORMAL
+            // result, not only for overflow. So 2.2250738585072014e-308, an
+            // ordinary double just below the smallest normal, hit the catch
+            // below and parsed as `null`: a number went in and nothing came
+            // out. Underflow is accepted at whatever precision the platform
+            // gives it; only a genuine overflow to infinity is an error, and
+            // that is reported the same way every other parse error here is.
+            std::string numText = s.substr(start, pos - start);
+            const char* numBegin = numText.c_str();
+            char* numEnd = nullptr;
+            errno = 0;
+            double parsed = std::strtod(numBegin, &numEnd);
+            if (numEnd == numBegin) return Value();
+            if (std::isinf(parsed)) return Value();
+            return Value(parsed);
+        }
     }
     return Value();
 }

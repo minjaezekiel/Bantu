@@ -91,6 +91,47 @@ All notable changes to the Bantu programming language are documented in this fil
 
 ### Fixed
 
+- **[bug fix] `json.stringify` destroyed numbers in three ways, and `json.parse` in a fourth.**
+  Found while designing `bkit`'s persistence, whose container is a JSON header over a binary
+  payload: the first question was whether a double survives `stringify` → `parse`. It did not.
+
+  | | before | after |
+  |---|---|---|
+  | `1/3` | `0.333333` — **six significant digits** | `0.3333333333333333` |
+  | `DBL_MAX` | `-9223372036854775808` | `1.7976931348623157e+308` |
+  | `1e19` | `-9223372036854775808` | `1e+19` |
+  | `2.2250738585072014e-308` | parsed back as **`null`** | exact |
+  | `inf` | `inf` — **not JSON**, the document would not reparse | `null` |
+
+  Each has its own cause. **Non-integral doubles** went through `ostringstream <<`, whose default
+  precision is six significant digits — so a serializer was *lossy*, which is a contradiction in
+  terms, and every ORM row, HTTP body and PWA payload was paying it. **Integral doubles** took a
+  `(long long)` cast guarded only by `floor(x) == x`, which every integral double above 2^63
+  satisfies; the cast is **undefined behaviour** there and on x86 yields `INT64_MIN`, so a positive
+  double serialized as a negative integer with no error. **NaN and infinity** were emitted as the
+  platform's `nan`/`inf`, which JSON has no syntax for — one non-finite value made the whole
+  document unparseable, so it now serializes as `null`, as JavaScript's `JSON.stringify` does.
+  And on the parse side, **`std::stod` throws `out_of_range` whenever `strtod` sets `ERANGE`** —
+  which `strtod` does for a *subnormal* result, not only for overflow — so an ordinary double just
+  below the smallest normal was caught and returned as `null`: a number went in and nothing came
+  out.
+
+  Serialization now uses the standard **shortest-round-trip** search — print at 15, 16 then 17
+  significant digits and take the first that `strtod` maps back to the same bits, which terminates
+  because 17 always round-trips for IEEE-754 double, and starting at 15 keeps `0.1` printing as
+  `0.1` rather than `0.10000000000000001`. Integers still print as integers, within an explicit and
+  exactly-representable int64 range test. Parsing uses `strtod` directly, accepting underflow at
+  whatever precision the platform gives it and failing only on a genuine overflow to infinity.
+
+  **The gate is a round trip, not a string comparison**: asserting on the text would pin an
+  incidental formatting choice, where asserting the value comes back *equal* is the property that
+  was false. And it cannot be checked by printing, because `str()` gives six significant digits
+  too — `str(1/3)` is `0.333333` whether the round trip worked or not, which is this project's
+  test rule 1 in its original habitat. Regression test: `tests/lang_json_test.b`, **34
+  assertions**, including eight magnitudes from 1e-300 to 1e300 each perturbed in its last bit,
+  both sides of the 2^63 boundary, the smallest subnormal there is, and that the fields *after* a
+  non-finite one survive it.
+
 - **[bug fix] A broadcast operand had no fast tier, and cost 3.4× the same-shape one.**
   `nd_add`, `nd_subtract`, `nd_multiply` and the rest had a vectorized path for two same-shape
   arrays and another for an array against a single value — and nothing for an array against a
