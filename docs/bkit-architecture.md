@@ -1221,15 +1221,47 @@ memory is the chunk, not the matrix. The chunk size is a parameter with a
 documented default rather than a constant, because the right value depends on
 `f` as well as `n`.
 
-Expansion is **iterative over an explicit stack**. Bantu's call depth is capped
-at 1000 and a cluster can easily be longer than that, so a recursive flood fill
-would fail on exactly the inputs DBSCAN is for — the same reason [§8] grows
-trees over a queue.
+Expansion is **iterative**, for the reason [§8] grows trees over a queue:
+Bantu's call depth is capped at 1000 and a cluster can easily be longer than
+that, so a recursive flood fill would fail on exactly the inputs DBSCAN is for.
+
+It is iterative **level-synchronously over a frontier**, not over a
+point-at-a-time stack, and that is a change from this section's first draft.
+A stack visits one point per iteration, so its cost is one interpreter loop pass
+per *edge* — which is the one thing §10.6 is trying to avoid, since the whole
+reason the neighbour search is a GEMM is that the per-element work must stay
+native. A frontier's reach is a single chunked distance pass:
+
+> `reach = (min over the frontier of d²(·, ·)) ≤ eps²`
+
+so the loop body runs once per BFS **level** — a cluster's hop diameter — rather
+than once per point or once per edge. A 4,000-point, eight-blob fit is 1.7 s
+this way; the same fit over a stack would be 4,000 passes through the
+interpreter instead of a handful.
+
+**The newly-claimed set is `reached AND still unlabelled`, and the second half
+is not an optimisation.** `reach` reports the frontier's own rows as reached, at
+a distance of exactly zero. A frontier of core points that is not filtered by
+"still unlabelled" therefore regenerates itself *identically* on every pass, and
+the fit never returns. That is not a wrong answer; it is a hang, on any input
+with a single core point ([K71]). The same conjunct is what makes a border point
+belong to the first cluster that reaches it, so one term carries both the
+termination argument and the documented tie-break — which is exactly why it was
+easy to drop and worth stating here.
 
 Border points are assigned to the **first** core point that reaches them, which
 is order-dependent and is documented as such. scikit-learn has the same
 property; stating it is the difference between a documented behaviour and a
 surprise.
+
+`predict` is **refused by name**. DBSCAN labels the rows it was fitted on and
+builds no model to apply to new data; scikit-learn makes the same choice. The
+alternative — assigning an unseen point to the nearest core point's cluster — is
+a different algorithm that nobody asked for, and inventing it quietly would make
+`DBSCAN` the one estimator in the package whose output does not mean what its
+name says. The protocol's requirement is that `predict` before `fit` raises
+([§C1]), which DBSCAN satisfies for a reason the conformance check cannot see,
+so it is listed in the tier-3 registry deliberately rather than left out.
 
 ### 10.7 Gaussian mixtures need the Cholesky, not the inverse
 
@@ -1249,6 +1281,44 @@ The responsibilities go through **log-sum-exp with the row maximum subtracted**,
 not through a ratio of exponentials. `exp(−800)` is zero and `exp(800)` is
 infinity, and both occur on ordinary data once the dimension is more than a
 handful.
+
+**The identity is an accuracy claim, so it is gated against the route it
+refuses.** "Cholesky instead of `Σ⁻¹`" is only worth writing down if the two
+agree where both are well conditioned, so the test computes `log N` the
+forbidden way — with an explicit `inv` and `slogdet` — and requires agreement to
+`1e-9`. Observed worst difference: **5.7 × 10⁻¹⁴**. The one place in this
+package where forming an inverse is correct is the test that proves the
+implementation does not.
+
+**numba has no triangular solve.** Its architecture doc listed one; it does not
+exist (numba N42). So the quadratic form goes through `nd_solve` on the
+triangular factor rather than through back-substitution: more flops than a
+triangular solver would need, exact to the same precision, and — the property
+that actually matters — still never forming the inverse. A triangular-solve
+kernel would make this cheaper and would change no answer, which is what makes
+it an optimisation rather than a correction.
+
+**Initialisation is a KMeans fit, not a random draw**, which is what
+scikit-learn does. A random start spends its first iterations rediscovering
+structure k-means++ finds in one pass, and is prone to settling with two
+components on one cluster. The covariances all start from the *data's* own
+covariance rather than from per-cluster ones: a per-cluster covariance is
+singular whenever a cluster holds fewer rows than there are features, which is
+ordinary at initialisation and is the one moment `reg_covar` cannot be relied on
+to rescue.
+
+**`N_k` is floored, not guarded.** A component can lose all its responsibility;
+dividing by it gives `NaN` means and `NaN` covariances, and from then on the fit
+is over. Flooring at `1e-300` leaves that component with the parameters it
+already had, so the next E step gets to offer it rows again. `max_iter` restarts
+keep the **highest lower bound** — the quantity EM ascends — for the same reason
+`n_init` in [§10.5] keeps the lowest inertia ([K70]).
+
+**The stopping test is on the lower bound's *increase*, not on a parameter
+shift.** EM's bound is non-decreasing by construction, so its increase is a
+quantity with a known sign and a meaning; a change in the means is neither. The
+gate on that is a monotonicity assertion rather than a convergence one: sixty
+iterations must end no lower than two, from the same seed.
 
 ---
 

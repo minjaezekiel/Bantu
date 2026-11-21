@@ -227,7 +227,22 @@ $registry = [
     // KMeans provides its own (negated inertia, higher-is-better) and the
     // protocol checks that an estimator with no y still satisfies the contract.
     ["KMeans(3)",         cl.KMeans({"n_clusters": 3, "n_init": 2}),  $Xc, null],
-    ["KMeans(2)",         cl.KMeans({"n_clusters": 2, "n_init": 1}),  $Xc, null]
+    ["KMeans(2)",         cl.KMeans({"n_clusters": 2, "n_init": 1}),  $Xc, null],
+    // DBSCAN is the one estimator in the package whose `predict` raises AFTER a
+    // fit as well as before it -- it labels the rows it saw and builds no model
+    // to apply to new ones. The contract asks that `predict` before `fit`
+    // raises, and DBSCAN satisfies that for a reason the check cannot see, so
+    // it is listed here deliberately: a conformance suite that silently accepts
+    // an estimator for the wrong reason is worth knowing about.
+    ["DBSCAN",            cl.DBSCAN({"eps": 2.0, "min_samples": 3}),  $Xc, null],
+    // A clusterer that DOES predict, and whose score() is a mean log
+    // likelihood rather than a negated loss -- so the higher-is-better rule is
+    // satisfied by the quantity itself rather than by a sign flip.
+    ["GaussianMixture(2)", cl.GaussianMixture({"n_components": 2,
+                                               "max_iter": 20}),      $Xc, null],
+    ["GaussianMixture(3)", cl.GaussianMixture({"n_components": 3,
+                                               "max_iter": 20,
+                                               "n_init": 2}),         $Xc, null]
 ];
 
 print("");
@@ -244,8 +259,8 @@ while ($i < len($registry)) {
     else { ok(false, $nm + " violates the protocol: " + str($bad)); }
     $i = $i + 1;
 }
-eqs(len($registry), 61,
-    "the registry names every estimator K2-K8 added, in every mode");
+eqs(len($registry), 64,
+    "the registry names every estimator K2-K9 added, in every mode");
 
 // ── the check can still fail ────────────────────────────────────────────────
 // A conformance suite that cannot fail proves nothing. `bkit_base_test.b` has

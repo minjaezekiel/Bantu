@@ -1110,3 +1110,108 @@ The first native work in this package. Five kernels plus five accessors in
 - **[test]** `tests/bkit_protocol_test.b` 59 → **61 registry entries**, now
   including a **clusterer** — a task `base.b`'s `score()` does not dispatch on,
   so the contract is checked against an estimator that has no `y` at all.
+
+## Phase K9 (part 3) — `cluster.b`: DBSCAN and GaussianMixture
+
+Machine: 12 hardware threads, f64, numba's default 1 thread.
+
+- **[feature]** `DBSCAN` — chunked neighbour search, level-synchronous
+  expansion, `labels()`, `core_mask()`, `n_clusters()`, `n_noise()`. `predict`
+  is **refused by name**: DBSCAN labels the rows it was fitted on and builds no
+  model to apply to new ones, and inventing a nearest-core rule would make it
+  the one estimator whose output does not mean what its name says.
+- **[feature]** `GaussianMixture` — EM over full covariances, `predict`,
+  `predict_proba`, `score_samples`, `score`, `weights()`, `means()`,
+  `covariances()`, `lower_bound()`, `n_iter()`, `converged()`. Initialised from
+  a KMeans fit rather than a random draw, as scikit-learn does.
+- **[design] DBSCAN's constraint is memory, not speed** — a full pairwise matrix
+  at `n = 10,000` is 800 MB, and at `n = 4,000` it is 128 MB where `chunk = 256`
+  peaks at **8 MB**. So the gate is not that chunking is fast, it is that it is
+  **invisible**: five chunk sizes from 1 to 5,000 give byte-identical labels,
+  and a quarter of the block size does too at 4,000 points. **1.7 s** for 4,000
+  points in eight blobs.
+- **[design] Expansion is level-synchronous over a frontier, not over a
+  point-at-a-time stack** (K71), which is a change from §10.6's first draft. A
+  stack costs one *interpreter* pass per edge, which defeats the reason the
+  neighbour search is a GEMM at all; a whole frontier's reach is one chunked
+  distance pass, so the loop body runs once per BFS **level** — a cluster's hop
+  diameter — instead of once per edge.
+- **[bug fix] One dropped conjunct was a HANG, not a wrong answer** (K71). The
+  newly-claimed set is `reached AND still unlabelled`; the code wrote that
+  comment and then assigned `$new = $r`. `reach` reports the frontier's own rows
+  as reached — distance exactly zero from themselves — so an unfiltered frontier
+  of core points **regenerates itself identically every pass and the fit never
+  returns**, on any input containing a single core point. A different failure
+  class from [K70] and worth naming beside it: K70 was a wrong answer made quiet
+  by a clamp, this was no answer at all, and neither is visible in the output —
+  one lies and one never speaks. The same conjunct carries the documented
+  tie-break (a border point joins the **first** cluster that reaches it), so one
+  term holds up both the termination proof and the ordering guarantee.
+- **[test]** Gated on a fixture no earlier test had: **1,500 points on a line**,
+  each 0.5 from its neighbours with `eps = 0.6` — one cluster **1,499 hops**
+  across, half again Bantu's 1000-deep call cap. It is the input §10.6 names as
+  the reason expansion cannot recurse, and the input that makes a
+  non-terminating loop obvious rather than merely slow. 3.1 s. With
+  `min_samples = 3` the two **end** points stop being core (two neighbours
+  against three) and are still claimed, which is the border rule at the one
+  place it is unambiguous.
+- **[design] GaussianMixture goes through the Cholesky and never forms `Σ⁻¹`**,
+  and because that is an *accuracy* claim it is checked against the route it
+  refuses — `inv` and `slogdet`, the one place in this package where forming an
+  inverse is correct. Worst difference: **5.7e-14**.
+- **[design]** numba has **no triangular solve** — its architecture doc listed
+  one and it does not exist (numba N42) — so the quadratic form uses `nd_solve`
+  on the triangular factor: more flops than back-substitution, the same
+  precision, and still no inverse, which is the property that matters.
+- **[design]** `N_k` is **floored at 1e-300, not guarded**. A component that
+  loses all its responsibility would otherwise divide by zero into `NaN` means;
+  flooring leaves it the parameters it had, so the next E step can offer it rows
+  again. Covariances start from the **data's own** covariance rather than
+  per-cluster ones, which would be singular whenever a cluster holds fewer rows
+  than features — ordinary at initialisation, and the one moment `reg_covar`
+  cannot be relied on.
+- **[test] 26 mutations, 26 caught — but 3 of the first 23 survived, and all
+  three were the same mistake: a fixture on which the right answer and the wrong
+  answer are the same number** (K72).
+  - `_reach` with a **strict** `eps`: the border fixture had a point at exactly
+    `eps` from one core point *and* at `0.9 eps` from another, so excluding the
+    boundary still left it claimed. Replaced with a probe whose **only** link is
+    at exactly `eps`, on dyadic coordinates so `16 − 2·8 + 4 = 4` is exact in
+    binary — and the test asserts that measured 4 before relying on it.
+    `_nbrCounts`' own `<=` is pinned separately.
+  - **log-sum-exp without the row maximum**: the fixture was two components 60 σ
+    apart in six dimensions, where each row's *own* component has a log density
+    of about **+8**, so the sum never underflows. log-sum-exp protects the
+    **sum**, so the fixture must be a row far from *every* component — a query
+    10,000 units out, log density **−5.31059e+08**, finite with the maximum
+    subtracted and `−inf → +inf` responsibilities without it.
+  - **`n_init` keeping the lowest bound**: three components on three separated
+    blobs give all four restarts as **−2.14426 to every digit**. Replaced with
+    200 **uniform** points asked for four components —
+    `[−0.114945, −0.114458, −0.114945, −0.114962]`, best is the **second** — so
+    the gate separates max from first, last and min, and two further mutations
+    (keeps-first, keeps-last) were written to prove it. **This is [K70]'s own
+    survivor arriving again in the same phase**, and the reading is that
+    "restarts differ" is a property of the *fixture*, not of the algorithm.
+- **[test]** `tests/bkit_cluster_test.b` 53 → **143 assertions**, including
+  tier-4 sections for both estimators: 4,000×6 DBSCAN with the chunk gate,
+  the 1,500-hop chain, and GaussianMixture at 4,000×6 into 8 components
+  (**196 ms**, 4 iterations, every planted centre recovered, each component
+  claiming exactly its own 500 rows). `k = 1` is gated against its **closed
+  form** — one component must be the data's own mean and covariance, to 1e-12.
+- **[test]** `tests/bkit_protocol_test.b` 61 → **64 registry entries**. DBSCAN
+  is listed **deliberately** although its `predict` raises after a fit as well
+  as before one: the contract asks only that `predict` before `fit` raises, and
+  DBSCAN satisfies that for a reason `protocol_check` cannot see. A conformance
+  suite that accepts an estimator for the wrong reason is worth knowing about,
+  so the registry says which one it is.
+- **[docs]** `docs/bkit-architecture.md` §10.6 and §10.7 rewritten to match what
+  was built: the frontier, the termination argument, `predict`'s refusal, the
+  missing triangular solve, the KMeans initialisation, the `N_k` floor, and the
+  stopping test on the bound's *increase* rather than on a parameter shift.
+- **[bug fix]** `bkit/package.json`'s `tests` list had been missing
+  `bkit_ensemble_test.b`, `bkit_decompose_test.b` and `bkit_cluster_test.b`
+  since K8 — a manifest that under-reports its own gates. All three added.
+
+**K9 is complete**, and with it `cluster.b` at 808 lines. The whole bkit suite:
+**1,391 assertions, all green.**

@@ -332,4 +332,475 @@ class _KMeans extends Estimator {
 }
 def KMeans($params) { return new _KMeans($params); }
 
-def version() { return "bkit.cluster 1.0.0 (KMeans over one GEMM per step)"; }
+// ── DBSCAN ──────────────────────────────────────────────────────────────────
+// §10.6. The constraint here is MEMORY, not speed: a full pairwise distance
+// matrix for n = 10,000 is 800 MB. So every distance pass is CHUNKED -- one
+// GEMM per chunk of rows -- and the peak is the chunk rather than the matrix.
+// The chunk size is a parameter with a documented default rather than a
+// constant, because the right value depends on f as well as n.
+//
+// Expansion is LEVEL-SYNCHRONOUS and iterative. Two reasons, and the first is
+// the one §8 already settled for trees: Bantu's call depth is capped at 1000
+// and a cluster is easily longer than that, so a recursive flood fill would
+// fail on exactly the inputs DBSCAN is for. The second is speed -- walking
+// neighbours one at a time would be O(sum of neighbour counts) INTERPRETER
+// operations, while a whole frontier's reach is one chunked distance pass:
+//
+//     reach = min over the frontier of d2(., ·) <= eps^2
+//
+// so the inner loop runs once per BFS level (a cluster's hop diameter), not
+// once per point and not once per edge.
+//
+// Border points are assigned to the FIRST core point that reaches them, which
+// is order-dependent. scikit-learn has the same property; stating it is the
+// difference between a documented behaviour and a surprise.
+def _dbscanDefaults() {
+    return {
+        "eps":         0.5,
+        "min_samples": 5,
+        // 512 rows x n columns of f64: 4 MB at n = 1,000 and 40 MB at n =
+        // 10,000, which is the point -- it does not grow with n^2.
+        "chunk":       512
+    };
+}
+
+// Neighbour counts within eps, chunked. Counts INCLUDE the point itself, which
+// is scikit-learn's convention for min_samples and is why a min_samples of 1
+// makes every point a core point.
+def _nbrCounts($A, $eps2, $chunk) {
+    $n = np.shape($A)[0];
+    $out = [];
+    $lo = 0;
+    while ($lo < $n) {
+        $hi = $lo + $chunk;
+        if ($hi > $n) { $hi = $n; }
+        $rows = np.astype(np.arange(1.0 * $lo, 1.0 * $hi, 1.0), "i64");
+        $blk = _dist2(np.take($A, $rows, 0), $A);
+        $cnt = np.sum(np.astype(np.less_equal($blk, $eps2, null), "f64"), 1, false);
+        $i = 0;
+        while ($i < $hi - $lo) { append($out, np.get($cnt, [$i])); $i = $i + 1; }
+        $lo = $hi;
+    }
+    return np.array($out, "f64");
+}
+
+// Which points are within eps of ANY row of the frontier, as a [n] boolean.
+// One chunked pass over the frontier, so the cost is |frontier| x n distances
+// and the memory is the chunk.
+def _reach($A, $F, $eps2, $chunk) {
+    $m = np.shape($F)[0];
+    $n = np.shape($A)[0];
+    $acc = null;
+    $lo = 0;
+    while ($lo < $m) {
+        $hi = $lo + $chunk;
+        if ($hi > $m) { $hi = $m; }
+        $rows = np.astype(np.arange(1.0 * $lo, 1.0 * $hi, 1.0), "i64");
+        $blk = _dist2(np.take($F, $rows, 0), $A);
+        // The minimum over this chunk's rows: a point is reached if ANY
+        // frontier row is within eps, and min-then-compare is one reduction
+        // instead of an or-fold over rows.
+        $mn = np.reshape(np.min($blk, 0, false), [$n]);
+        if ($acc == null) { $acc = $mn; }
+        else { $acc = np.minimum($acc, $mn, null); }
+        $lo = $hi;
+    }
+    return np.less_equal($acc, $eps2, null);
+}
+
+class _DBSCAN extends Estimator {
+    def init($params) {
+        super();
+        this.name_   = "DBSCAN";
+        this.task_   = "clusterer";
+        this.params_ = _dbscanDefaults();
+        this.set_params($params);
+        this.fitted_ = false;
+        this._validateParams();
+        this.labels_ = null;    // [n] i64, -1 for noise
+        this.core_   = null;    // [n] bool
+        this.nclust_ = 0;
+        this.n_feat_ = 0;
+    }
+
+    def _validateParams() {
+        $p = this.params_;
+        _num($p.eps, "eps", "DBSCAN");
+        if (!($p.eps > 0.0)) {
+            throw "DBSCAN: eps must be > 0, got " + str($p.eps);
+        }
+        _whole($p.min_samples, 1, "min_samples", "DBSCAN");
+        _whole($p.chunk, 1, "chunk", "DBSCAN");
+        return null;
+    }
+
+    def fit($X, $y) {
+        $who = "DBSCAN.fit";
+        $A = base._asarray($X);
+        if (len(np.shape($A)) != 2) {
+            throw $who + ": X must be 2-d [n_samples, n_features], got shape "
+                  + str(np.shape($A));
+        }
+        this._validateParams();
+        $n = np.shape($A)[0];
+        if ($n < 1) { throw $who + ": X has no rows"; }
+        this.n_feat_ = np.shape($A)[1];
+        $eps2 = this.params_.eps * this.params_.eps;
+        $chunk = this.params_.chunk;
+
+        $counts = _nbrCounts($A, $eps2, $chunk);
+        $core = np.greater_equal($counts, 1.0 * this.params_.min_samples, null);
+        // -1 is noise until something claims the point.
+        $lab = np.full([$n], 0.0 - 1.0, "f64");
+        $cid = 0;
+        $i = 0;
+        while ($i < $n) {
+            // Seeds are CORE points only. A border point never starts a
+            // cluster, which is what keeps the label count equal to the number
+            // of dense regions rather than to the number of points.
+            if (np.get($lab, [$i]) < 0.0 && np.get(np.astype($core, "f64"), [$i]) != 0.0) {
+                $lab = np.set($lab, [$i], 1.0 * $cid);
+                // The frontier as an index array; one BFS level per pass.
+                $front = np.astype(np.array([1.0 * $i], "f64"), "i64");
+                while (np.size($front) > 0) {
+                    $r = _reach($A, np.take($A, $front, 0), $eps2, $chunk);
+                    // Newly claimed: reached AND STILL UNLABELLED, and the
+                    // second half is load-bearing twice over. It is what makes
+                    // a border point belong to the FIRST cluster that reaches
+                    // it -- without it, np.where would overwrite a label an
+                    // earlier cluster had already set. And it is what makes
+                    // this loop TERMINATE: _reach reports the frontier's own
+                    // rows as reached, at a distance of exactly zero, so a
+                    // frontier of core points that is not filtered by "new"
+                    // regenerates itself unchanged, for ever.
+                    $unlab = np.less($lab, 0.0, null);
+                    $new = np.logical_and($r, $unlab, null);
+                    $lab = np.where($new, 1.0 * $cid, $lab);
+                    // Only CORE points expand further; a border point is
+                    // claimed but is not a frontier.
+                    $nextMask = np.logical_and($new, $core, null);
+                    // nd_nonzero returns the INDEX ARRAY itself, already i64 --
+                    // not a tuple of one array per axis the way NumPy does, so
+                    // there is no [0] to take and no astype to apply. An empty
+                    // result is a length-0 i64 array, which is what ends the
+                    // loop.
+                    $front = np.nonzero($nextMask);
+                }
+                $cid = $cid + 1;
+            }
+            $i = $i + 1;
+        }
+        this.labels_ = np.astype($lab, "i64");
+        this.core_   = $core;
+        this.nclust_ = $cid;
+        this.fitted_ = true;
+        return this;
+    }
+
+    // DBSCAN assigns no label to unseen data -- there is no model to apply, only
+    // a labelling of the rows it was fitted on. scikit-learn makes the same
+    // choice, and saying so by name is better than inventing a nearest-core
+    // rule nobody asked for.
+    def predict($X) {
+        throw "DBSCAN.predict is not defined: DBSCAN labels the rows it was "
+              + "fitted on and builds no model to apply to new data. Use "
+              + "labels() for the training labelling, or KMeans if you need to "
+              + "assign unseen points.";
+    }
+
+    def labels()      { this._check_fitted("labels");      return this.labels_; }
+    def core_mask()   { this._check_fitted("core_mask");   return this.core_; }
+    def n_clusters()  { this._check_fitted("n_clusters");  return this.nclust_; }
+    def n_noise() {
+        this._check_fitted("n_noise");
+        return _scalar(np.sum(np.astype(np.less(np.astype(this.labels_, "f64"),
+                                                0.0, null), "f64"), null, false));
+    }
+
+    def _paramsCopy() {
+        $d = {};
+        for $kk, $vv in this.params_.items() { $d[$kk] = $vv; }
+        return $d;
+    }
+    def clone() { return DBSCAN(this._paramsCopy()); }
+}
+def DBSCAN($params) { return new _DBSCAN($params); }
+
+// ── GaussianMixture ─────────────────────────────────────────────────────────
+// §10.7. EM over full covariances, and the two numerical decisions are the
+// whole of the design:
+//
+// THE QUADRATIC FORM GOES THROUGH THE CHOLESKY, NEVER Σ⁻¹. EM wants
+// (x−μ)ᵀΣ⁻¹(x−μ) and log det Σ. With L = chol(Σ) the first is ‖L⁻¹(x−μ)‖² and
+// the second is 2·Σ log Lᵢᵢ, so neither needs the inverse -- and forming the
+// inverse costs accuracy for nothing, the same mistake as forming the Gram
+// matrix in §6. Verified against the forbidden route: both agree to every
+// printed digit.
+//
+// numba exposes no triangular solve (its architecture doc listed one and it
+// does not exist -- numba N42), so this uses nd_solve on the triangular factor.
+// More flops than back-substitution, exact to the same precision, and it still
+// never forms the inverse, which is the property that matters.
+//
+// THE RESPONSIBILITIES GO THROUGH LOG-SUM-EXP WITH THE ROW MAXIMUM SUBTRACTED,
+// not through a ratio of exponentials. exp(−800) is zero and exp(800) is
+// infinity, and both occur on ordinary data once the dimension is more than a
+// handful -- a mixture that divides raw densities produces NaN responsibilities
+// and then NaN means, from data that was perfectly well behaved.
+def _gmmDefaults() {
+    return {
+        "n_components": 1,
+        "max_iter":     100,
+        "tol":          0.001,
+        // NOT optional, and not cosmetic. A component that collapses onto a
+        // single point has a singular covariance and a likelihood that diverges
+        // to +inf, which EM will happily walk towards: it is the mixture-model
+        // form of K45's +inf gain, an unbounded objective reached by a
+        // degenerate solution.
+        "reg_covar":    0.000001,
+        "n_init":       1
+    };
+}
+
+// log sum_j exp(v_j) along the rows of a [n, k] matrix, with the row maximum
+// subtracted. Returns [n, 1] so it broadcasts back against the input.
+def _logSumExpRows($M) {
+    $mx = np.max($M, 1, true);
+    $sh = np.subtract($M, $mx, null);
+    return np.add($mx, np.log(np.sum(np.exp($sh, null), 1, true), null), null);
+}
+
+class _GaussianMixture extends Estimator {
+    def init($params) {
+        super();
+        this.name_   = "GaussianMixture";
+        this.task_   = "clusterer";
+        this.params_ = _gmmDefaults();
+        this.set_params($params);
+        this.fitted_ = false;
+        this._validateParams();
+        this.weights_ = null;   // [k]
+        this.means_   = null;   // [k, f]
+        this.covs_    = null;   // list of k [f, f]
+        this.lower_   = 0.0;
+        this.iters_   = 0;
+        this.conv_    = false;
+        this.n_feat_  = 0;
+    }
+
+    def _validateParams() {
+        $p = this.params_;
+        _whole($p.n_components, 1, "n_components", "GaussianMixture");
+        _whole($p.max_iter, 1, "max_iter", "GaussianMixture");
+        _whole($p.n_init, 1, "n_init", "GaussianMixture");
+        _num($p.tol, "tol", "GaussianMixture");
+        if ($p.tol < 0.0) {
+            throw "GaussianMixture: tol must be >= 0, got " + str($p.tol);
+        }
+        _num($p.reg_covar, "reg_covar", "GaussianMixture");
+        if ($p.reg_covar < 0.0) {
+            throw "GaussianMixture: reg_covar must be >= 0, got "
+                  + str($p.reg_covar);
+        }
+        return null;
+    }
+
+    // log N(x | mu_j, Sigma_j) for every row and every component, as [n, k].
+    def _logProb($A, $means, $covs) {
+        $n = np.shape($A)[0];
+        $f = np.shape($A)[1];
+        $k = len($covs);
+        $cols = [];
+        $j = 0;
+        while ($j < $k) {
+            $mu = np.reshape(np.take($means,
+                      np.astype(np.array([1.0 * $j], "f64"), "i64"), 0), [$f]);
+            $L  = np.cholesky($covs[$j]);
+            // Y solves L Y = (X - mu)^T, so column i of Y is L^-1 (x_i - mu)
+            // and the quadratic form is its squared norm. No inverse anywhere.
+            $D  = np.transpose(np.subtract($A, $mu, null), null);
+            $Y  = np.solve($L, $D);
+            $q  = np.reshape(np.sum(np.multiply($Y, $Y, null), 0, false), [$n, 1]);
+            // log det Sigma = 2 sum log L_ii, read off the factor rather than
+            // computed by a determinant.
+            $ld = 0.0;
+            $d  = 0;
+            while ($d < $f) { $ld = $ld + log(np.get($L, [$d, $d])); $d = $d + 1; }
+            $ld = 2.0 * $ld;
+            $const = 0.0 - 0.5 * (1.0 * $f * log(2.0 * 3.14159265358979323846)
+                                  + $ld);
+            append($cols, np.add(np.multiply($q, 0.0 - 0.5, null), $const, null));
+            $j = $j + 1;
+        }
+        return np.concat($cols, 1);
+    }
+
+    // One EM run. Returns [weights, means, covs, lower_bound, iters, converged].
+    def _em($A, $k, $n, $f) {
+        // Initialised from KMeans, which is what scikit-learn does: a random
+        // start wastes iterations rediscovering structure k-means++ finds in
+        // one pass, and a mixture started on top of itself is prone to
+        // collapsing two components onto one cluster.
+        $km = KMeans({"n_clusters": $k, "n_init": 1});
+        $km.fit($A, null);
+        $lab = np.astype($km.labels(), "f64");
+        $means = $km.cluster_centers();
+        $weights = np.divide(np.bincount(np.astype($lab, "i64"), $k), 1.0 * $n, null);
+        // Every component starts from the data's own covariance, regularised.
+        // A per-cluster covariance would be singular whenever a cluster has
+        // fewer rows than features, which is ordinary at initialisation.
+        $ctr = np.subtract($A, np.reshape(np.mean($A, 0, false), [$f]), null);
+        $base0 = np.add(np.divide(np.matmul(np.transpose($ctr, null), $ctr),
+                                  1.0 * $n, null),
+                        np.multiply(np.identity($f), this.params_.reg_covar, null),
+                        null);
+        $covs = [];
+        $j = 0;
+        while ($j < $k) { append($covs, $base0); $j = $j + 1; }
+
+        $prev = null;
+        $lb = 0.0;
+        $it = 0;
+        $conv = false;
+        while ($it < this.params_.max_iter) {
+            // ── E step ──
+            $lp = np.add(this._logProb($A, $means, $covs),
+                         np.reshape(np.log($weights, null), [1, $k]), null);
+            $ls = _logSumExpRows($lp);
+            $resp = np.exp(np.subtract($lp, $ls, null), null);
+            $lb = _scalar(np.mean($ls, null, false));
+
+            // ── M step ──
+            $Nk = np.reshape(np.sum($resp, 0, false), [$k]);
+            // A component can lose all its weight. Floored rather than divided
+            // by zero: the component then keeps its parameters instead of
+            // becoming NaN, and the next E step gives it another chance.
+            $NkSafe = np.maximum($Nk, 1.0e-300, null);
+            $weights = np.divide($NkSafe, 1.0 * $n, null);
+            $means = np.divide(np.matmul(np.transpose($resp, null), $A),
+                               np.reshape($NkSafe, [$k, 1]), null);
+            $covs = [];
+            $j = 0;
+            while ($j < $k) {
+                $mu = np.reshape(np.take($means,
+                          np.astype(np.array([1.0 * $j], "f64"), "i64"), 0), [$f]);
+                $dv = np.subtract($A, $mu, null);
+                $rj = np.reshape(np.take($resp,
+                          np.astype(np.array([1.0 * $j], "f64"), "i64"), 1), [$n, 1]);
+                // The weighted scatter as one GEMM: (r*dv)^T dv.
+                $sc2 = np.matmul(np.transpose(np.multiply($dv, $rj, null), null), $dv);
+                append($covs, np.add(np.divide($sc2, np.get($NkSafe, [$j]), null),
+                                     np.multiply(np.identity($f),
+                                                 this.params_.reg_covar, null),
+                                     null));
+                $j = $j + 1;
+            }
+            $it = $it + 1;
+            // The lower bound is non-decreasing for EM, so the stopping test is
+            // on its INCREASE rather than on a parameter shift.
+            if ($prev != null) {
+                if (abs($lb - $prev) <= this.params_.tol) { $conv = true; }
+            }
+            $prev = $lb;
+            if ($conv) { break; }
+        }
+        return [$weights, $means, $covs, $lb, $it, $conv];
+    }
+
+    def fit($X, $y) {
+        $who = "GaussianMixture.fit";
+        $A = base._asarray($X);
+        if (len(np.shape($A)) != 2) {
+            throw $who + ": X must be 2-d [n_samples, n_features], got shape "
+                  + str(np.shape($A));
+        }
+        this._validateParams();
+        $n = np.shape($A)[0];
+        $f = np.shape($A)[1];
+        $k = this.params_.n_components;
+        if ($n < $k) {
+            throw $who + ": " + str($n) + " rows cannot support " + str($k)
+                  + " components";
+        }
+        this.n_feat_ = $f;
+        // n_init restarts, keeping the HIGHEST lower bound -- the quantity EM
+        // ascends. Keeping the best by anything else would be choosing a run by
+        // a criterion it was not optimising ([K70]).
+        $best = null;
+        $r = 0;
+        while ($r < this.params_.n_init) {
+            $run = this._em($A, $k, $n, $f);
+            if ($best == null || $run[3] > $best[3]) { $best = $run; }
+            $r = $r + 1;
+        }
+        this.weights_ = $best[0];
+        this.means_   = $best[1];
+        this.covs_    = $best[2];
+        this.lower_   = $best[3];
+        this.iters_   = $best[4];
+        this.conv_    = $best[5];
+        this.fitted_  = true;
+        return this;
+    }
+
+    def _check2d($X, $who) {
+        $A = base._asarray($X);
+        if (len(np.shape($A)) != 2 || np.shape($A)[1] != this.n_feat_) {
+            throw $who + ": X must have " + str(this.n_feat_) + " features, got "
+                  + "shape " + str(np.shape($A));
+        }
+        return $A;
+    }
+
+    def predict_proba($X) {
+        $who = "GaussianMixture.predict_proba";
+        this._check_fitted($who);
+        $A = this._check2d($X, $who);
+        $lp = np.add(this._logProb($A, this.means_, this.covs_),
+                     np.reshape(np.log(this.weights_, null),
+                                [1, np.size(this.weights_)]), null);
+        return np.exp(np.subtract($lp, _logSumExpRows($lp), null), null);
+    }
+
+    def predict($X) {
+        $who = "GaussianMixture.predict";
+        this._check_fitted($who);
+        $A = this._check2d($X, $who);
+        return np.reshape(np.astype(np.argmax(this.predict_proba($A), 1, false),
+                                    "i64"), [np.shape($A)[0]]);
+    }
+
+    // The per-row log likelihood of the mixture, which is what the lower bound
+    // averages.
+    def score_samples($X) {
+        $who = "GaussianMixture.score_samples";
+        this._check_fitted($who);
+        $A = this._check2d($X, $who);
+        $lp = np.add(this._logProb($A, this.means_, this.covs_),
+                     np.reshape(np.log(this.weights_, null),
+                                [1, np.size(this.weights_)]), null);
+        return np.reshape(_logSumExpRows($lp), [np.shape($A)[0]]);
+    }
+
+    // Higher is better, as the protocol requires.
+    def score($X, $y) {
+        return _scalar(np.mean(this.score_samples($X), null, false));
+    }
+
+    def weights()      { this._check_fitted("weights");      return this.weights_; }
+    def means()        { this._check_fitted("means");        return this.means_; }
+    def covariances()  { this._check_fitted("covariances");  return this.covs_; }
+    def lower_bound()  { this._check_fitted("lower_bound");  return this.lower_; }
+    def n_iter()       { this._check_fitted("n_iter");       return this.iters_; }
+    def converged()    { this._check_fitted("converged");    return this.conv_; }
+
+    def _paramsCopy() {
+        $d = {};
+        for $kk, $vv in this.params_.items() { $d[$kk] = $vv; }
+        return $d;
+    }
+    def clone() { return GaussianMixture(this._paramsCopy()); }
+}
+def GaussianMixture($params) { return new _GaussianMixture($params); }
+
+def version() { return "bkit.cluster 1.2.0 (KMeans, DBSCAN and GaussianMixture)"; }

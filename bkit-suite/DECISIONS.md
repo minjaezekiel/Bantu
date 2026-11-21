@@ -2217,3 +2217,114 @@ the second moves nothing — the loop simply cannot know that until it has run a
 measured a zero shift. So the thing to assert is the **count**, not the centres,
 and the test says so explicitly rather than leaving a reader to wonder why the
 weaker-looking assertion is the right one.
+
+---
+
+### K71 — DBSCAN expands over a frontier, and one dropped conjunct was a hang
+
+Two decisions, and the second is the interesting one.
+
+**Expansion is level-synchronous over a frontier, not a point-at-a-time
+stack.** §10.6 originally said "iterative over an explicit stack", and the stack
+is the wrong iteration for this language. A stack visits one point per
+iteration, so its cost is one *interpreter* loop pass per edge — which is the
+one thing this section exists to avoid, since the entire reason the neighbour
+search is a GEMM is that the per-element work must stay native. A whole
+frontier's reach is a single chunked distance pass:
+
+> `reach = (min over the frontier of d²(·, ·)) ≤ eps²`
+
+so the loop body runs once per BFS **level** — a cluster's hop diameter —
+instead of once per edge. `min`-then-compare rather than an or-fold over rows,
+because "within eps of *any* frontier row" is one reduction written that way.
+Measured: 4,000 points in eight blobs, chunk 256, **1.7 s**.
+
+**The newly-claimed set is `reached AND still unlabelled`, and the second half
+is a termination argument.** The implementation wrote the comment and then
+dropped the conjunct:
+
+```
+$new = $r;                       // the comment above it said "reached AND still unlabelled"
+```
+
+`reach` reports the frontier's own rows as reached — they are at distance
+exactly zero from themselves. A frontier of core points that is not filtered by
+"still unlabelled" therefore regenerates itself *identically* on every pass, and
+the fit never returns. **The symptom was not a wrong answer; it was a hang**, on
+any input containing a single core point — which is to say on the first fixture
+the test file runs.
+
+That is a different failure class from [K70] and worth naming beside it. K70 was
+a wrong answer made quiet by a clamp; this was no answer at all. The reason both
+cost the same to find is that neither one is *visible in the output* — one lies
+and one never speaks.
+
+The same conjunct also carries the documented tie-break (a border point joins
+the **first** cluster that reaches it, since an already-labelled point is not
+"new"), so one term holds up both the termination proof and the ordering
+guarantee. That is exactly why it was easy to drop, and why §10.6 now says so in
+as many words instead of leaving it as an implementation detail.
+
+Gated on a fixture no earlier test had: **1,500 points on a line, each 0.5 from
+its neighbours with `eps = 0.6`** — one cluster 1,499 hops across, half again
+Bantu's 1000-deep call cap. It is the input §10.6 names as the reason expansion
+cannot recurse, and it is also the input that makes a non-terminating loop
+obvious rather than slow. Runs in 3.1 s.
+
+**`predict` is refused by name.** DBSCAN labels the rows it was fitted on and
+builds no model to apply to new data; scikit-learn makes the same choice. The
+alternative — nearest-core-point assignment — is a *different algorithm* nobody
+asked for. The protocol asks only that `predict` before `fit` raises, which
+DBSCAN satisfies for a reason `protocol_check` cannot see, so it is listed in
+the tier-3 registry **deliberately**: a conformance suite that accepts an
+estimator for the wrong reason is worth knowing about, and the registry comment
+says which one this is.
+
+**The chunk is a memory knob and is gated as one.** A full pairwise matrix at
+`n = 10,000` is 800 MB; at `n = 4,000` it is 128 MB, where `chunk = 256` peaks
+at 8 MB. So the assertion is not that chunking is fast, it is that it is
+**invisible**: five chunk sizes from 1 to 5,000 give byte-identical labels on
+the same data, and at 4,000 points a quarter of the block size does too.
+
+### K72 — three mutations survived, and all three were a fixture that could not disagree
+
+The battery was 26 mutations: 23 first, of which **20 were caught and 3
+survived**, then 3 more written to pin the replacements. Final: **26 of 26**.
+The three survivors are the entry, because all three are the same mistake in
+different clothes — a fixture on which the right answer and the wrong answer are
+the same number.
+
+| survivor | why the fixture could not tell | the replacement |
+|---|---|---|
+| `_reach` compares `< eps²` instead of `<= eps²` | the border-point fixture has a point at exactly `eps` from one core point **and** at `0.9 eps` from another, so excluding the boundary still left it claimed | `eps = 2`, a core block at `x = 0, 0.5, 1, 1.5, 2`, and a probe at `x = 4` whose nearest core point is at **exactly** 2.0 and whose next-nearest is at 2.5. Every coordinate is dyadic, so `16 − 2·8 + 4 = 4` is exact in binary — "exactly `eps²`" means exactly, and the test asserts the measured value is `4` before relying on it. `_nbrCounts` has its own `<=`, pinned separately at `min_samples = 2`, where the probe's core status rests entirely on counting the neighbour at exactly `eps` |
+| log-sum-exp without the row maximum subtracted | the fixture was two components **60 σ apart in six dimensions**, where the far component's density underflows but each row's *own* component has a log density of about **+8** — so `sum(exp(·))` is around 4,000 and never underflows. log-sum-exp protects the **sum** | the fixture has to be a row far from **every** component, not a component far from every row. A query point 10,000 units out has a log density near **−5.3 × 10⁸** in both components: with the maximum subtracted the sum is `log(1 + tiny)` and the answer is finite (measured: `−5.31059e+08`); without it, `sum(exp(·))` is exactly 0, `log` gives `−inf`, and `exp(lp − (−inf))` is `+inf` — responsibilities of **infinity** from a query the model should merely call unlikely |
+| `n_init` keeps the **lowest** lower bound | three components on three separated blobs: all four restarts return **−2.14426 to every printed digit**, so "highest" and "lowest" are the same number | 200 **uniform** points — no cluster structure at all — asked for four components, where EM genuinely lands in different optima: measured `[−0.114945, −0.114458, −0.114945, −0.114962]`. The best is the **second** restart, so the gate separates "keeps the max" from first, last *and* min, and two further mutations (keeps-first, keeps-last) were written to prove it. The fixture's own precondition — that the four restarts differ at all — is now **asserted rather than assumed**, which is the assertion whose absence let the mutation through |
+
+The third one is [K70]'s survivor arriving again in the same phase: there,
+`n_init` keeping the *last* restart survived because every k-means restart on
+separated blobs finds the same optimum. The lesson did not transfer because the
+estimator changed, and that is the honest reading — **"restarts differ" is a
+property of the fixture, not of the algorithm, so every `n_init` gate in this
+package needs its own awkward data and needs to say so.**
+
+Recorded with them, from the same battery:
+
+- **`G11` — the Cholesky replaced by `Σ` itself — was caught by 7 assertions**,
+  which is the differential test in §10.7 doing exactly the job it was written
+  for. The identity "Cholesky, never `Σ⁻¹`" is an accuracy claim, so it is
+  checked against the route it refuses — `inv` and `slogdet`, the one place in
+  this package where forming an inverse is correct. Worst difference:
+  **5.7 × 10⁻¹⁴**.
+- **`G4` — `reg_covar` dropped from the M step — was caught by only 2
+  assertions**, both on the collapsed-component fixture (three identical points,
+  three components). That is thin for a parameter the design calls mandatory,
+  and it is thin for a structural reason: `reg_covar` is also added at
+  *initialisation*, so dropping it from the M step alone leaves the first
+  iteration well conditioned. The fixture is correct and the count is recorded
+  rather than padded.
+- **numba has no triangular solve.** Its architecture doc listed one; it does
+  not exist (numba N42). The quadratic form therefore goes through `nd_solve` on
+  the triangular factor: more flops than back-substitution, exact to the same
+  precision, and still never forming the inverse — which is the property that
+  matters. A triangular-solve kernel would make this cheaper and change no
+  answer, so it is an optimisation, not a correction.

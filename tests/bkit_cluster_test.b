@@ -1,5 +1,5 @@
 // ════════════════════════════════════════════════════════════════════════
-//  bkit_cluster_test.b — KMeans.
+//  bkit_cluster_test.b — KMeans, DBSCAN and GaussianMixture.
 //
 //  THE FIRST SECTION IS THE ONE THAT MATTERS, and it is first because of how
 //  this file's first bug behaved. `_dist2` computes
@@ -60,7 +60,7 @@ def maxAbsDiff($a, $b) {
 def bits($a) { return nd_tobytes($a, "f64"); }
 
 print("========================================");
-print("  bkit/cluster.b — KMeans");
+print("  bkit/cluster.b — KMeans, DBSCAN, GaussianMixture");
 print("========================================");
 
 print("");
@@ -429,6 +429,395 @@ ok(!$orig.fitted(), "set_params invalidates the fit");
 } catch ($e) { section_threw("clone is independent", $e); }
 
 print("");
+print("== DBSCAN: dense regions, and everything else is noise ==");
+try {
+np.seed(5);
+$dbX = np.concat([np.add(np.random([40, 2], 0.0 - 0.2, 0.2), nd([0.0, 0.0], "f64"), null),
+                  np.add(np.random([40, 2], 0.0 - 0.2, 0.2), nd([3.0, 0.0], "f64"), null),
+                  nd([[9.0, 9.0], [0.0 - 9.0, 9.0], [9.0, 0.0 - 9.0]], "f64")], 0);
+$db = cl.DBSCAN({"eps": 0.3, "min_samples": 4});
+$db.fit($dbX, null);
+eq($db.n_clusters(), 2, "two dense regions become two clusters");
+eq($db.n_noise(), 3, "and the three scattered points are noise");
+eq(np.get($db.labels(), [80]), 0 - 1, "noise is labelled -1, not 0");
+// The two blobs must be ONE cluster each, which the cluster count alone does
+// not say -- it would also hold if the labels were scrambled within a blob.
+$l0 = np.get($db.labels(), [0]);
+$l1 = np.get($db.labels(), [40]);
+ok($l0 != $l1, "the two blobs get different labels");
+$blockA = np.reshape(np.take(np.astype($db.labels(), "f64"),
+                             np.astype(np.arange(0.0, 40.0, 1.0), "i64"), 0), [40]);
+$blockB = np.reshape(np.take(np.astype($db.labels(), "f64"),
+                             np.astype(np.arange(40.0, 80.0, 1.0), "i64"), 0), [40]);
+eq(np.size(np.unique($blockA)), 1, "every point of the first blob shares one label");
+eq(np.size(np.unique($blockB)), 1, "and every point of the second");
+eq(sc(np.sum(np.astype($db.core_mask(), "f64"), null, false)), 80,
+   "all eighty blob points are core, and neither outlier is");
+// min_samples counts the point ITSELF, which is scikit-learn's convention and
+// is why 1 makes everything core.
+$db1 = cl.DBSCAN({"eps": 0.0001, "min_samples": 1});
+$db1.fit($dbX, null);
+eq(sc(np.sum(np.astype($db1.core_mask(), "f64"), null, false)), 83,
+   "min_samples = 1 makes every point core -- the count includes itself");
+eq($db1.n_noise(), 0, "so nothing is noise");
+eq($db1.n_clusters(), 83, "and each isolated point is its own cluster");
+} catch ($e) { section_threw("DBSCAN: dense regions", $e); }
+
+print("");
+print("== DBSCAN: the CHUNK SIZE must not change the answer ==");
+try {
+// The whole implementation is chunked because a full pairwise matrix is 800 MB
+// at n = 10,000. The chunk is therefore a memory knob and must be invisible in
+// the result -- which is exactly the kind of claim an implementation detail
+// quietly breaks. Three sizes, including one row at a time and one larger than
+// the data.
+$chunks = [1, 7, 33, 512, 5000];
+$ref = null;
+$ci = 0;
+while ($ci < len($chunks)) {
+    $m = cl.DBSCAN({"eps": 0.3, "min_samples": 4, "chunk": $chunks[$ci]});
+    $m.fit($dbX, null);
+    if ($ref == null) { $ref = nd_tobytes(np.astype($m.labels(), "f64"), "f64"); }
+    else {
+        ok(nd_tobytes(np.astype($m.labels(), "f64"), "f64") == $ref,
+           "chunk = " + str($chunks[$ci]) + " gives byte-identical labels");
+    }
+    $ci = $ci + 1;
+}
+// DBSCAN draws no randomness at all, so two fits must agree with no seeding.
+$d1 = cl.DBSCAN({"eps": 0.3, "min_samples": 4});  $d1.fit($dbX, null);
+$d2 = cl.DBSCAN({"eps": 0.3, "min_samples": 4});  $d2.fit($dbX, null);
+ok(nd_tobytes(np.astype($d1.labels(), "f64"), "f64")
+   == nd_tobytes(np.astype($d2.labels(), "f64"), "f64"),
+   "and two fits agree without any seeding -- DBSCAN draws nothing");
+} catch ($e) { section_threw("DBSCAN: the chunk size", $e); }
+
+print("");
+print("== DBSCAN: eps at both extremes, and a border point ==");
+try {
+$dbTiny = cl.DBSCAN({"eps": 0.00001, "min_samples": 4});
+$dbTiny.fit($dbX, null);
+eq($dbTiny.n_clusters(), 0, "an eps near zero finds no cluster at all");
+eq($dbTiny.n_noise(), 83, "and calls every point noise");
+$dbHuge = cl.DBSCAN({"eps": 100.0, "min_samples": 4});
+$dbHuge.fit($dbX, null);
+eq($dbHuge.n_clusters(), 1, "an enormous eps finds one cluster");
+eq($dbHuge.n_noise(), 0, "with no noise");
+// A BORDER POINT: within eps of a core point, but with too few neighbours of
+// its own to be core. It must take the cluster's label and must NOT expand it.
+// Built by hand so the roles are not in doubt: four points at the origin make
+// a core region, one at distance 0.9 is a border point, and one at 1.8 is
+// reachable from the border point but NOT from any core point -- so it must
+// stay noise, which is what "a border point does not expand" means.
+// Arithmetic first, because the first version of this fixture got it wrong:
+// with eps = 1 and min_samples = 4, the point at 0.9 had six neighbours and was
+// itself CORE, so it expanded and nothing stayed noise. Counted properly here.
+//
+//   five core points at 0.0, 0.1, 0.2, 0.3, 0.4 -- each within 0.4 of all the
+//   others, so each has 5 neighbours (itself included) and all are core;
+//   the border point at 1.3 reaches only 0.4 (0.9 away) and 0.3 (exactly 1.0),
+//   so 3 neighbours < 5: claimed, but not core;
+//   the point at 2.2 reaches only 1.3 (0.9 away), so 2 neighbours and no CORE
+//   point within eps -- it must stay noise.
+$bX = nd([[0.0, 0.0], [0.1, 0.0], [0.2, 0.0], [0.3, 0.0], [0.4, 0.0],
+          [1.3, 0.0], [2.2, 0.0]], "f64");
+$bd = cl.DBSCAN({"eps": 1.0, "min_samples": 5});
+$bd.fit($bX, null);
+eq($bd.n_clusters(), 1, "the dense corner is one cluster");
+ok(np.get($bd.labels(), [5]) == 0,
+   "the border point at 1.3 joins it");
+eq(np.get(np.astype($bd.core_mask(), "f64"), [5]), 0,
+   "but is NOT core -- three neighbours against a min_samples of five");
+eq(np.get($bd.labels(), [6]), 0 - 1,
+   "and the point beyond it stays NOISE: reachable from a border point is not "
+   + "reachable, which is what stops a chain of border points from merging "
+   + "everything");
+} catch ($e) { section_threw("DBSCAN: eps extremes and a border point", $e); }
+
+print("");
+print("== DBSCAN: eps is INCLUSIVE, at both comparisons ==");
+try {
+// THE FIRST BATTERY'S SURVIVOR. Turning `_reach`'s `<= eps^2` into `< eps^2`
+// changed no assertion in this file: the border fixture above has a point at
+// exactly eps from one core point AND at 0.9 eps from another, so excluding the
+// boundary still left it claimed. A fixture only pins a boundary when the
+// boundary is the ONLY thing holding the answer up.
+//
+// So: eps = 2, a core block at x = 0, 0.5, 1, 1.5, 2 -- each within 2 of all
+// five, so all five are core at min_samples = 5 -- and a probe at x = 4 whose
+// nearest core point is at EXACTLY 2.0 and whose next-nearest is at 2.5. Every
+// coordinate is a dyadic rational and the identity evaluates
+// 16 - 2*8 + 4 = 4 in exact binary, so "exactly eps^2" means exactly, not
+// to-within-rounding (measured: the row is [16, 12.25, 9, 6.25, 4, 0]).
+$eX = nd([[0.0, 0.0], [0.5, 0.0], [1.0, 0.0], [1.5, 0.0], [2.0, 0.0],
+          [4.0, 0.0]], "f64");
+eq(sc(np.take(cl._dist2(nd([[4.0, 0.0]], "f64"), $eX),
+              np.astype(nd([4.0], "f64"), "i64"), 1)), 4,
+   "the probe is at squared distance EXACTLY eps^2 from the nearest core point");
+$e5 = cl.DBSCAN({"eps": 2.0, "min_samples": 5});
+$e5.fit($eX, null);
+eq($e5.n_clusters(), 1, "the block is one cluster");
+eq(np.get($e5.labels(), [5]), 0,
+   "and a point at exactly eps is REACHED -- the comparison in _reach is <=, "
+   + "and a strict < would leave this point noise with nothing else to save it");
+eq(np.get(np.astype($e5.core_mask(), "f64"), [5]), 0,
+   "while the probe itself is not core: two neighbours against five");
+eq($e5.n_noise(), 0, "so nothing is noise");
+// The SAME boundary in the other comparison. _nbrCounts has its own `<=`, and
+// at min_samples = 2 the probe's core status rests entirely on counting the
+// neighbour that sits exactly at eps.
+$e2 = cl.DBSCAN({"eps": 2.0, "min_samples": 2});
+$e2.fit($eX, null);
+eq(sc(np.sum(np.astype($e2.core_mask(), "f64"), null, false)), 6,
+   "all six points are core at min_samples = 2 -- the probe's second neighbour "
+   + "is the one at exactly eps, so _nbrCounts' comparison is <= as well");
+} catch ($e) { section_threw("DBSCAN: eps is inclusive", $e); }
+
+print("");
+print("== DBSCAN: what it refuses ==");
+try {
+raises(def() { return cl.DBSCAN({"eps": 0.0}); },        "eps = 0 is refused");
+raises(def() { return cl.DBSCAN({"eps": 0.0 - 1.0}); },  "a negative eps is refused");
+raises(def() { return cl.DBSCAN({"min_samples": 0}); },  "min_samples 0 is refused");
+raises(def() { return cl.DBSCAN({"chunk": 0}); },        "a chunk of 0 is refused");
+raises(def() { return cl.DBSCAN({"epsilon": 0.5}); },    "a mistyped key is refused");
+raises(def() {
+    $m = cl.DBSCAN(null);
+    return $m.set_params({"eps": 0.0});
+}, "and set_params refuses the value too (K68)");
+raises(def() {
+    $m = cl.DBSCAN(null);
+    $m.fit($dbX, null);
+    return $m.predict($dbX);
+}, "predict is refused BY NAME -- DBSCAN labels the rows it saw and builds no "
+   + "model to apply to new ones");
+raises(def() { return cl.DBSCAN(null).labels(); }, "labels before fit is refused");
+} catch ($e) { section_threw("DBSCAN: what it refuses", $e); }
+
+print("");
+print("== GaussianMixture: three Gaussians, recovered ==");
+try {
+np.seed(11);
+$gX = np.concat([np.add(np.randn([120, 2], 0.0, 0.4), nd([0.0, 0.0], "f64"), null),
+                 np.add(np.randn([120, 2], 0.0, 0.4), nd([4.0, 0.0], "f64"), null),
+                 np.add(np.randn([120, 2], 0.0, 0.4), nd([0.0, 4.0], "f64"), null)], 0);
+$gm = cl.GaussianMixture({"n_components": 3, "max_iter": 200});
+$gm.fit($gX, null);
+ok($gm.converged(), "it converges (" + str($gm.n_iter()) + " iterations)");
+close(sc(np.sum($gm.weights(), null, false)), 1.0, 1.0e-12, "the weights sum to 1");
+$truth = nd([[0.0, 0.0], [4.0, 0.0], [0.0, 4.0]], "f64");
+$pairG = cl._dist2($truth, $gm.means());
+print("        worst squared distance from a true mean: "
+      + str(sc(np.max(np.min($pairG, 1, false), null, false))));
+ok(sc(np.max(np.min($pairG, 1, false), null, false)) < 0.02,
+   "every planted mean is recovered");
+eq(np.to_list(np.bincount(np.astype($gm.predict($gX), "i64"), 3)), [120, 120, 120],
+   "and each component claims exactly its own 120 rows");
+$gP = $gm.predict_proba($gX);
+ok(maxAbsDiff(np.sum($gP, 1, false), np.ones([360], "f64")) < 1.0e-12,
+   "the responsibilities sum to 1 per row");
+ok(sc(np.min($gP, null, false)) >= 0.0, "and none is negative");
+// predict must be the argmax of predict_proba, or the two describe different
+// models.
+ok(bits(np.astype($gm.predict($gX), "f64"))
+   == bits(np.astype(np.reshape(np.argmax($gP, 1, false), [360]), "f64")),
+   "predict IS the argmax of the responsibilities");
+// score is the mean per-row log likelihood, which is what the lower bound
+// averages -- so on the training data they must agree.
+close($gm.score($gX, null), $gm.lower_bound(), 1.0e-9,
+      "score on the training data IS the lower bound");
+close($gm.score($gX, null), sc(np.mean($gm.score_samples($gX), null, false)),
+      1.0e-12, "and score is the mean of score_samples");
+} catch ($e) { section_threw("GaussianMixture: three Gaussians", $e); }
+
+print("");
+print("== GaussianMixture: the Cholesky route EQUALS the forbidden one ==");
+try {
+// The design says the quadratic form and the log-determinant go through the
+// Cholesky and never through Σ⁻¹. That is a claim about EQUALITY, so it is
+// checked against the route it refuses -- computed here with inv() and det(),
+// which is the one place in this package where forming an inverse is correct.
+$gmu  = np.reshape(np.take($gm.means(), np.astype(nd([0.0], "f64"), "i64"), 0), [2]);
+$gcov = $gm.covariances()[0];
+$gd   = np.subtract($gX, $gmu, null);
+$quadRef = np.sum(np.multiply(np.matmul($gd, np.inv($gcov)), $gd, null), 1, false);
+// np.slogdet, NOT log(np.det(...)). np.det returns a 0-D HANDLE, and a handle
+// passed to the SCALAR builtin log() silently coerces to 0, so log(det) came
+// back as -inf from a perfectly well-conditioned covariance. The ndarray
+// operators handle handles correctly -- h + 1 is 8 -- but log, sqrt, abs and
+// floor all read one as zero, which is the N41 trap in a form that returns a
+// plausible number instead of a truthy one (language trap 37).
+$logdetRef = np.get(np.slogdet($gcov), [1]);
+$ref = np.multiply(np.add(np.add($quadRef, $logdetRef, null),
+                          2.0 * log(2.0 * 3.14159265358979323846), null),
+                   0.0 - 0.5, null);
+// The same quantity from the estimator: log N without the mixture weight.
+$lpOwn = np.reshape(np.take($gm._logProb($gX, $gm.means(), $gm.covariances()),
+                            np.astype(nd([0.0], "f64"), "i64"), 1), [360]);
+print("        worst difference, Cholesky vs explicit inverse: "
+      + str(maxAbsDiff($lpOwn, $ref)));
+ok(maxAbsDiff($lpOwn, $ref) < 1.0e-9,
+   "log N through the Cholesky matches the explicit-inverse formula to 1e-9 -- "
+   + "the identity is an accuracy decision, so it is checked against the route "
+   + "it replaces rather than against itself");
+} catch ($e) { section_threw("GaussianMixture: the Cholesky route", $e); }
+
+print("");
+print("== GaussianMixture: reg_covar and log-sum-exp are load-bearing ==");
+try {
+// A COLLAPSED COMPONENT. Three identical points and three components: without
+// reg_covar a component sits on a single point with a singular covariance and
+// a likelihood diverging to +inf, which EM walks straight towards -- the
+// mixture form of K45's +inf gain.
+$col = nd([[1.0, 1.0], [1.0, 1.0], [1.0, 1.0],
+           [5.0, 5.0], [5.1, 5.0], [5.0, 5.1]], "f64");
+$gc = cl.GaussianMixture({"n_components": 3, "max_iter": 50});
+$gc.fit($col, null);
+ok(sc(np.sum(np.astype(np.isnan($gc.means(), null), "f64"), null, false)) == 0.0,
+   "three components over duplicated points give no NaN mean");
+$gcP = $gc.predict_proba($col);
+ok(sc(np.sum(np.astype(np.isnan($gcP, null), "f64"), null, false)) == 0.0,
+   "and no NaN responsibility");
+ok($gc.lower_bound() < 1.0e9,
+   "and the lower bound stays finite (" + str($gc.lower_bound())
+   + ") rather than diverging on a collapsed component");
+// LOG-SUM-EXP. Components placed far enough apart that the raw densities
+// underflow: exp(-800) is zero, so a ratio of exponentials would be 0/0.
+$fx = np.concat([np.randn([40, 6], 0.0, 0.1),
+                 np.add(np.randn([40, 6], 0.0, 0.1), 60.0, null)], 0);
+$gf = cl.GaussianMixture({"n_components": 2, "max_iter": 60});
+$gf.fit($fx, null);
+$fP = $gf.predict_proba($fx);
+ok(sc(np.sum(np.astype(np.isnan($fP, null), "f64"), null, false)) == 0.0,
+   "components 60 sigma apart -- where raw densities underflow to zero -- give "
+   + "no NaN responsibility");
+ok(maxAbsDiff(np.sum($fP, 1, false), np.ones([80], "f64")) < 1.0e-12,
+   "and the rows still sum to 1");
+eq(np.size(np.unique($gf.predict($fx))), 2, "with both components used");
+// THE SECOND SURVIVOR, and the fixture above is why. Removing the row-maximum
+// subtraction from _logSumExpRows changed nothing here: 60 sigma apart in six
+// dimensions, the FAR component's density underflows but each row's OWN
+// component has a log density of about +8, so sum(exp(.)) is around 4000 and
+// never underflows. log-sum-exp protects the SUM, so the fixture that needs it
+// is one where EVERY term underflows -- a row far from every component, not a
+// component far from every row.
+//
+// A point 10,000 units away from a mixture of sigma = 0.4 has a log density of
+// about -5.3e8 in both components. With the maximum subtracted the sum is
+// log(1 + tiny) and the answer is finite; without it, sum(exp(.)) is exactly 0,
+// log gives -inf, and exp(lp - (-inf)) is +inf -- responsibilities of infinity
+// from a query the model should simply call unlikely.
+$far = nd([[0.0, 0.0], [10000.0, 10000.0]], "f64");
+$fS = $gm.score_samples($far);
+print("        log likelihood 10,000 units out: " + str(np.get($fS, [1])));
+ok(sc(np.sum(np.astype(np.isinf($fS, null), "f64"), null, false)) == 0.0,
+   "a row 10,000 units from every component has a FINITE log likelihood -- "
+   + "without the row maximum subtracted, every term underflows and the sum is "
+   + "log(0)");
+ok(np.get($fS, [1]) < 0.0 - 1.0e6,
+   "and it is enormously negative, as it should be (" + str(np.get($fS, [1]))
+   + ")");
+$fQ = $gm.predict_proba($far);
+ok(sc(np.sum(np.astype(np.isnan($fQ, null), "f64"), null, false)) == 0.0
+   && sc(np.sum(np.astype(np.isinf($fQ, null), "f64"), null, false)) == 0.0,
+   "its responsibilities are neither NaN nor infinite");
+ok(maxAbsDiff(np.sum($fQ, 1, false), np.ones([2], "f64")) < 1.0e-12,
+   "and they still sum to 1");
+} catch ($e) { section_threw("GaussianMixture: reg_covar and log-sum-exp", $e); }
+
+print("");
+print("== GaussianMixture: more iterations never lower the bound ==");
+try {
+// EM ascends its lower bound, so a longer run cannot end lower. Checked from
+// the same seed so the two runs start identically.
+np.seed(31);  $gs = cl.GaussianMixture({"n_components": 3, "max_iter": 2});
+$gs.fit($gX, null);
+np.seed(31);  $gl = cl.GaussianMixture({"n_components": 3, "max_iter": 60});
+$gl.fit($gX, null);
+print("        max_iter 2: " + str($gs.lower_bound()) + "   max_iter 60: "
+      + str($gl.lower_bound()));
+ok($gl.lower_bound() >= $gs.lower_bound() - 1.0e-12,
+   "sixty iterations end no lower than two -- EM ascends");
+ok(!$gs.converged(), "two iterations do not claim convergence");
+eq($gs.n_iter(), 2, "and stop at exactly two");
+// n_init keeps the HIGHEST lower bound, the quantity EM ascends. Exact, for
+// the same reason KMeans' is: four sequential n_init = 1 runs consume the same
+// stream as one n_init = 4 run, since nothing carries RNG state.
+//
+// THE THIRD SURVIVOR, and it is [K70]'s own failure mode arriving again. This
+// gate first used three components on the three separated blobs above, where
+// all four restarts return -2.14426 to every digit -- so "keeps the highest"
+// and "keeps the LOWEST" are the same number and the assertion proved nothing.
+// The fixture has to be awkward on purpose: 200 UNIFORM points, which have no
+// cluster structure at all, asked for four components. EM then genuinely lands
+// in different local optima, and the best one is neither the first restart nor
+// the last, so the assertion also distinguishes "keeps the max" from "keeps the
+// first" and "keeps the last".
+np.seed(3);
+$uX = np.random([200, 2], 0.0, 1.0);
+np.seed(9);
+$kept = cl.GaussianMixture({"n_components": 4, "n_init": 4, "max_iter": 40});
+$kept.fit($uX, null);
+np.seed(9);
+$each = [];
+$r = 0;
+while ($r < 4) {
+    $o = cl.GaussianMixture({"n_components": 4, "n_init": 1, "max_iter": 40});
+    $o.fit($uX, null);
+    append($each, $o.lower_bound());
+    $r = $r + 1;
+}
+$hi = $each[0];
+$lo = $each[0];
+$r = 1;
+while ($r < 4) {
+    if ($each[$r] > $hi) { $hi = $each[$r]; }
+    if ($each[$r] < $lo) { $lo = $each[$r]; }
+    $r = $r + 1;
+}
+print("        four restarts: " + str($each));
+// The fixture's own precondition, asserted rather than assumed -- this is the
+// assertion whose absence let the mutation through.
+ok($hi - $lo > 1.0e-6,
+   "the four restarts genuinely DIFFER (spread " + str($hi - $lo)
+   + "), so best, worst, first and last are four different numbers");
+ok($hi != $each[0] && $hi != $each[3],
+   "and the best restart is neither the first nor the last");
+close($kept.lower_bound(), $hi, 1.0e-9,
+      "and the kept bound IS the maximum over the restarts");
+ok(abs($kept.lower_bound() - $lo) > 1.0e-6,
+      "and is NOT the minimum -- which is what the separated-blob fixture could "
+      + "not tell apart");
+} catch ($e) { section_threw("GaussianMixture: EM ascends", $e); }
+
+print("");
+print("== GaussianMixture: what it refuses ==");
+try {
+raises(def() { return cl.GaussianMixture({"n_components": 0}); },
+       "n_components 0 is refused");
+raises(def() { return cl.GaussianMixture({"max_iter": 0}); }, "max_iter 0 is refused");
+raises(def() { return cl.GaussianMixture({"n_init": 0}); },   "n_init 0 is refused");
+raises(def() { return cl.GaussianMixture({"tol": 0.0 - 1.0}); },
+       "a negative tol is refused");
+raises(def() { return cl.GaussianMixture({"reg_covar": 0.0 - 1.0}); },
+       "a negative reg_covar is refused");
+raises(def() { return cl.GaussianMixture({"n_compnents": 2}); },
+       "a mistyped key is refused");
+raises(def() {
+    $m = cl.GaussianMixture({"n_components": 9});
+    return $m.fit(nd([[1.0, 2.0], [3.0, 4.0]], "f64"), null);
+}, "more components than rows is refused");
+raises(def() { return cl.GaussianMixture({"n_components": 2}).predict($gX); },
+       "predict before fit is refused");
+raises(def() {
+    $m = cl.GaussianMixture({"n_components": 2});
+    $m.fit($gX, null);
+    return $m.predict(np.random([4, 7], 0.0, 1.0));
+}, "predict with the wrong feature count is refused");
+} catch ($e) { section_threw("GaussianMixture: what it refuses", $e); }
+
+
+print("");
 print("== tier 4: a real-sized clustering ==");
 try {
 np.seed(23);
@@ -453,6 +842,109 @@ $pairB = cl._dist2($cen, $kb.cluster_centers());
 ok(sc(np.max(np.min($pairB, 1, false), null, false)) < 0.05,
    "and every planted centre is recovered");
 } catch ($e) { section_threw("tier 4", $e); }
+
+print("");
+print("== tier 4: DBSCAN at size, where the memory claim lives ==");
+try {
+// §10.6's claim is about MEMORY, not speed: a full pairwise matrix at n = 4000
+// is 4000^2 x 8 B = 128 MB, and at the n = 10,000 the design names it is
+// 800 MB. With chunk = 256 the largest block ever allocated is 256 x 4000 x 8 B
+// = 8 MB, and with chunk = 64 it is 2 MB. So the gate is that the knob changes
+// the PEAK and nothing else: a quarter of the block size must give
+// byte-identical labels on the same 4000 points.
+$t0 = clock();
+$dBig = cl.DBSCAN({"eps": 0.6, "min_samples": 5, "chunk": 256});
+$dBig.fit($big, null);
+print("        4000x6, chunk 256 (8 MB peak block vs 128 MB for the matrix): "
+      + str(clock() - $t0) + " ms");
+eq($dBig.n_clusters(), 8, "the eight planted blobs come back as eight clusters");
+eq($dBig.n_noise(), 0, "with nothing called noise");
+// Not just eight labels -- the RIGHT eight. Each planted 500-row block must
+// carry exactly one label, which a scrambled labelling with the right count
+// would fail.
+$bi = 0;
+$blocksOK = true;
+while ($bi < 8) {
+    $blk = np.reshape(np.take(np.astype($dBig.labels(), "f64"),
+               np.astype(np.arange(500.0 * $bi, 500.0 * $bi + 500.0, 1.0), "i64"), 0),
+               [500]);
+    if (np.size(np.unique($blk)) != 1) { $blocksOK = false; }
+    $bi = $bi + 1;
+}
+ok($blocksOK, "and every 500-row planted block carries exactly one label");
+$dSmall = cl.DBSCAN({"eps": 0.6, "min_samples": 5, "chunk": 64});
+$dSmall.fit($big, null);
+ok(bits(np.astype($dSmall.labels(), "f64")) == bits(np.astype($dBig.labels(), "f64")),
+   "a quarter of the block size gives BYTE-IDENTICAL labels -- the chunk is a "
+   + "memory knob and nothing else");
+} catch ($e) { section_threw("tier 4: DBSCAN at size", $e); }
+
+print("");
+print("== tier 4: a cluster LONGER than the call-depth cap ==");
+try {
+// This is the input §10.6 names as the reason expansion is iterative: Bantu
+// caps call depth at 1000, so a recursive flood fill would fail on exactly the
+// clusters DBSCAN exists for. 1500 points on a line, each 0.5 from its
+// neighbours with eps = 0.6, form ONE cluster whose hop diameter is 1499 --
+// half again the cap.
+//
+// It is also the gate on the bug this loop actually had. The level-synchronous
+// expansion claimed newly-reached points as "reached AND still unlabelled",
+// and the implementation dropped the second half. _reach reports the frontier's
+// own rows as reached, at a distance of exactly zero, so an unfiltered frontier
+// of core points regenerates itself identically every pass and the fit never
+// returns -- not a wrong answer, a hang, on any input with a single core point.
+// A fixture whose cluster takes 750 passes to cross is the one that notices.
+$chain = np.concat([np.reshape(np.multiply(np.arange(0.0, 1500.0, 1.0), 0.5, null),
+                               [1500, 1]),
+                    np.zeros([1500, 1], "f64")], 1);
+$t1 = clock();
+$cd = cl.DBSCAN({"eps": 0.6, "min_samples": 2, "chunk": 512});
+$cd.fit($chain, null);
+print("        1500-point chain, 1499 hops end to end: " + str(clock() - $t1) + " ms");
+eq($cd.n_clusters(), 1, "a 1500-hop chain is ONE cluster, and the fit RETURNS");
+eq($cd.n_noise(), 0, "with no point left behind");
+eq(np.size(np.unique($cd.labels())), 1, "and one label over all 1500 rows");
+eq(sc(np.sum(np.astype($cd.core_mask(), "f64"), null, false)), 1500,
+   "every point on the chain is core -- two neighbours meets min_samples = 2");
+// The two ends have one neighbour each besides themselves, so min_samples = 3
+// makes them BORDER points: claimed by the chain, not core, and still in it.
+$cd3 = cl.DBSCAN({"eps": 0.6, "min_samples": 3, "chunk": 512});
+$cd3.fit($chain, null);
+eq($cd3.n_clusters(), 1, "min_samples = 3 still finds one cluster");
+eq(sc(np.sum(np.astype($cd3.core_mask(), "f64"), null, false)), 1498,
+   "with the two END points no longer core -- two neighbours against three");
+eq($cd3.n_noise(), 0, "but still claimed, because a core point reaches them");
+} catch ($e) { section_threw("tier 4: a cluster longer than the call stack", $e); }
+
+print("");
+print("== tier 4: GaussianMixture at size, and k = 1 ==");
+try {
+$t2 = clock();
+$gBig = cl.GaussianMixture({"n_components": 8, "max_iter": 50});
+$gBig.fit($big, null);
+print("        4000x6 into 8 components: " + str(clock() - $t2) + " ms, "
+      + str($gBig.n_iter()) + " iterations");
+ok($gBig.converged(), "it converges");
+$pairG2 = cl._dist2($cen, $gBig.means());
+ok(sc(np.max(np.min($pairG2, 1, false), null, false)) < 0.05,
+   "and every planted centre is recovered");
+eq(np.to_list(np.bincount(np.astype($gBig.predict($big), "i64"), 8)),
+   [500, 500, 500, 500, 500, 500, 500, 500],
+   "each component claims exactly its own 500 rows");
+// k = 1 is the degenerate case, and it has a CLOSED FORM: one component is the
+// data's own mean and covariance, so EM must land on them in a single step.
+$g1 = cl.GaussianMixture({"n_components": 1, "max_iter": 20});
+$g1.fit($big, null);
+close(sc($g1.weights()), 1.0, 1.0e-12, "k = 1 puts all the weight on one component");
+ok(maxAbsDiff(np.reshape($g1.means(), [6]), np.mean($big, 0, false)) < 1.0e-12,
+   "and its mean IS the data mean -- the closed form, to 1e-12");
+$ctrB = np.subtract($big, np.reshape(np.mean($big, 0, false), [6]), null);
+$covB = np.add(np.divide(np.matmul(np.transpose($ctrB, null), $ctrB), 4000.0, null),
+               np.multiply(np.identity(6), 0.000001, null), null);
+ok(maxAbsDiff($g1.covariances()[0], $covB) < 1.0e-12,
+   "and its covariance IS the data covariance, reg_covar included");
+} catch ($e) { section_threw("tier 4: GaussianMixture at size", $e); }
 
 print("");
 print("========================================");

@@ -327,8 +327,16 @@ parameter validation (9).
 | singular-vector signs | pinned by scikit-learn's rule with a lowest-index tie-break, so two runs agree; gated through `transform`, since `U` is not exposed | [x] |
 | `n_components` as a fraction | a **variance target**, resolved at fit — so the request and the resolved count are separate fields | [x] |
 | `KMeans` | k-means++ init seeded from `nd_seed` alone; one GEMM per assignment step (4000×6 into 8 clusters, 3 restarts: **69 ms**); empty clusters **relocated**, not dropped | [x] |
-| `DBSCAN` | chunked neighbour search (the constraint is memory, not speed), expansion over an explicit stack | [ ] |
-| `GaussianMixture` | EM through the **Cholesky**, never `Σ⁻¹`; `reg_covar` not optional, because a collapsed component has an unbounded likelihood | [ ] |
+| `DBSCAN` | chunked neighbour search — the constraint is memory, not speed: a full matrix at n = 10,000 is 800 MB, where chunk = 256 peaks at 8 MB. Expansion is **level-synchronous over a frontier**, not over a point-at-a-time stack ([K71]): a whole level's reach is one chunked distance pass, so the interpreter loop runs once per BFS level and not once per edge | [x] |
+| DBSCAN terminates | the newly-claimed set is `reached AND still unlabelled`, and the second half is a **termination** argument, not an optimisation — `reach` reports the frontier's own rows at distance zero ([K71]). Gated on a 1500-point chain whose cluster is 1499 hops across, half again Bantu's call-depth cap | [x] |
+| `GaussianMixture` | EM through the **Cholesky**, never `Σ⁻¹` — checked against the route it refuses, with `inv` and `slogdet`, to **5.7e-14**; `reg_covar` not optional, because a collapsed component has an unbounded likelihood | [x] |
+
+**K9 is complete.** Gated by `tests/bkit_decompose_test.b` (44 assertions) and
+`tests/bkit_cluster_test.b` (**143**), behind three mutation batteries: 12
+decompose (12 caught), 12 KMeans (11 caught, 1 equivalent) and 26 DBSCAN /
+GaussianMixture (26 caught, three of them only after the gates that let them
+through were replaced — [K71], [K72]). `tests/bkit_protocol_test.b` carries **64**
+registry entries.
 
 Design in [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) §10,
 written before any of it.
@@ -363,6 +371,16 @@ Datasets fetched and SHA-256 verified, **never committed** — the method
 
 ## Where to resume
 
+**K0–K9 are done. K10 — `neighbors.b` — is next: kNN classifier and regressor,
+Gaussian / Multinomial / Bernoulli naive Bayes, and a linear SVM.** Two things
+it inherits rather than needing to build: `cluster.b`'s `_dist2` is already the
+one-GEMM squared-distance identity a kNN search wants, gated against a
+brute-force double loop ([K70]), and DBSCAN's chunking ([K71]) is already the
+answer to kNN's identical memory problem — a full pairwise matrix is the same
+800 MB there, so the neighbour search should be the same chunked pass rather
+than a second idea about it. Open item §14.4 (SMO versus a linear-only
+approximation) is still open and is K10's first decision.
+
 **K0–K7 are done, and K8's boosters are done; the forests are what remains of K8.** It inherits
 a split finder that has already been checked against an independent criterion
 ([K42]), so the new work is the boosting loop, histogram subtraction, the four
@@ -382,15 +400,15 @@ objectives and early stopping — not split finding.
    both histograms required to choose an identical split.
 
 `base.b` is 391 lines, `preprocess.b` 1,011, `selection.b` 1,051, `metrics.b` 695,
-`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271 and `cluster.b` 335, over the
+`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271 and `cluster.b` 808, over the
 `tree_` family in `bantu-src/compiler/src/tree_native.hpp`;
 `tests/bkit_base_test.b` is 61 assertions,
 `tests/bkit_preprocess_test.b` 174, `tests/bkit_selection_test.b`
 117, `tests/bkit_metrics_test.b` 123, `tests/bkit_linear_test.b` 135,
 `tests/bkit_compose_test.b` 77, `tests/bkit_tree_test.b` 229,
 `tests/bkit_ensemble_test.b` 210, `tests/bkit_decompose_test.b` 44,
-`tests/bkit_cluster_test.b` 53 and `tests/bkit_protocol_test.b` 61 registry
-entries — **1,298 assertions**, all green. Read
+`tests/bkit_cluster_test.b` 143 and `tests/bkit_protocol_test.b` 64 registry
+entries — **1,391 assertions**, all green. Read
 [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) first, then
 [`DECISIONS.md`](DECISIONS.md).
 
