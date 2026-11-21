@@ -342,9 +342,26 @@ Design in [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) §10,
 written before any of it.
 
 ## Phase K10 — `neighbors.b`
-kNN classifier/regressor, Gaussian/Multinomial/Bernoulli naive Bayes, linear
-SVM. Full SMO is an open item (§14 of the design doc, item 4 — the
-reference used to point at §8.4, which has never existed).
+
+| Item | How | Status |
+|---|---|---|
+| `KNeighborsClassifier` / `Regressor` | the search is a **chunked GEMM, not a tree**: a tree's per-node work is interpreted, and brute force's `fit` is `O(1)` where a tree build is `O(n log n)` *interpreted* operations ([K73]). `uniform` and `distance` weights, `kneighbors()` returning distances and indices | [x] |
+| the measurement, not the estimate | §11.1's own arithmetic was **wrong by 7×** and its conclusion overstated: the **selection is 87%** of a query (848 µs of 961 at `n = 4,000`), not the distance (129 µs), because a `K = 10` GEMM is bandwidth-bound ([K73]). The per-query figure is now printed and bounded *in the test* | [x] |
+| `nd_argpartition`, asked for with a number | ten `nd_argmin` passes cost 145 µs against `argsort`'s 848 — 5.8× on 87% of the work. Numba ask, not a preference | [ ] |
+| the shared numerics move to `base.b` | `sqdist`, `rowsq` and `logsumexp_rows`: `cluster.b` delegates, so [K70]'s brute-force gate covers both callers, and a numerically delicate function stops having two implementations | [x] |
+| `GaussianNB` / `MultinomialNB` / `BernoulliNB` | one log-posterior, never a product of probabilities; `var_smoothing` and `alpha` not optional; Bernoulli's gate is a **disagreement** with Multinomial that equals the absent-feature term exactly | [ ] |
+| `LinearSVC` | the L2-regularised **squared hinge by Newton over the active set**, where a Newton step **is** `_weighted_ridge_solve` ([K32]) — so neither SMO nor hinge-via-SGD, and the design says why ([§11.8]). Gated on stationarity first, a two-point closed form second | [ ] |
+
+**Part 1 (kNN) is done**, gated by `tests/bkit_neighbors_test.b` (**71
+assertions**) behind a battery of **23 mutations, 22 caught, 1 equivalent**
+([K74]) — which found a gate that *could not fail* (its NaN fixture was built
+with scalar `0.0 / 0.0`, and scalar division by zero raises in Bantu), a real
+missing guard on the query side, and that **`inf` is worse than `NaN`** here
+because every `inf` distance ties and a stable `argsort` then returns rows
+`0..k−1`.
+
+Design in [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) §11,
+written before any of it.
 
 ## Phase K11 — `persist.b`
 `.btsd` with `kind: "bkit.estimator"` ([C3]). **A loaded model predicts
@@ -371,15 +388,20 @@ Datasets fetched and SHA-256 verified, **never committed** — the method
 
 ## Where to resume
 
-**K0–K9 are done. K10 — `neighbors.b` — is next: kNN classifier and regressor,
-Gaussian / Multinomial / Bernoulli naive Bayes, and a linear SVM.** Two things
-it inherits rather than needing to build: `cluster.b`'s `_dist2` is already the
-one-GEMM squared-distance identity a kNN search wants, gated against a
-brute-force double loop ([K70]), and DBSCAN's chunking ([K71]) is already the
-answer to kNN's identical memory problem — a full pairwise matrix is the same
-800 MB there, so the neighbour search should be the same chunked pass rather
-than a second idea about it. Open item §14.4 (SMO versus a linear-only
-approximation) is still open and is K10's first decision.
+**K0–K9 are done, and K10's part 1 (kNN) with them. Next is K10 part 2: the
+three naive Bayes models**, then part 3, `LinearSVC`. Both are designed already
+— [§11.7] and [§11.8] — and the decisions that matter are written down: never a
+product of probabilities, `var_smoothing` and `alpha` mandatory for the reason
+`reg_covar` is, Bernoulli gated by a *disagreement* with Multinomial, and the
+SVM as the squared hinge by Newton over the active set, where a Newton step is
+the weighted ridge solve [K32] already gated.
+
+**Two things part 2 should not rediscover.** `base.logsumexp_rows` already
+exists and is gated through `cluster.b`'s Gaussian mixture, so naive Bayes'
+`predict_proba` has nothing to write. And [K74] is three phases' worth of the
+same lesson: check that a fixture can actually fail before trusting what it
+proves — its NaN fixture raised while being *constructed*, so the guard under
+test was never reached.
 
 **K0–K7 are done, and K8's boosters are done; the forests are what remains of K8.** It inherits
 a split finder that has already been checked against an independent criterion
@@ -400,15 +422,16 @@ objectives and early stopping — not split finding.
    both histograms required to choose an identical split.
 
 `base.b` is 391 lines, `preprocess.b` 1,011, `selection.b` 1,051, `metrics.b` 695,
-`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271 and `cluster.b` 808, over the
+`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271, `cluster.b` 779 and `neighbors.b` 353, over the
 `tree_` family in `bantu-src/compiler/src/tree_native.hpp`;
 `tests/bkit_base_test.b` is 61 assertions,
 `tests/bkit_preprocess_test.b` 174, `tests/bkit_selection_test.b`
 117, `tests/bkit_metrics_test.b` 123, `tests/bkit_linear_test.b` 135,
 `tests/bkit_compose_test.b` 77, `tests/bkit_tree_test.b` 229,
 `tests/bkit_ensemble_test.b` 210, `tests/bkit_decompose_test.b` 44,
-`tests/bkit_cluster_test.b` 143 and `tests/bkit_protocol_test.b` 64 registry
-entries — **1,391 assertions**, all green. Read
+`tests/bkit_cluster_test.b` 143, `tests/bkit_neighbors_test.b` 71 and
+`tests/bkit_protocol_test.b` 68 registry entries — **1,466 assertions**, all
+green. Read
 [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) first, then
 [`DECISIONS.md`](DECISIONS.md).
 

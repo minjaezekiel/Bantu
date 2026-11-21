@@ -1322,7 +1322,259 @@ iterations must end no lower than two, from the same seed.
 
 ---
 
-## 11. Persistence
+## 11. K10 — `neighbors.b`
+
+Written before the code, as every section here is. Three families in one file,
+because they are what a user reaches for *after* a linear model and *before* a
+GBDT, and because all three are small once the shared pieces are decided.
+
+### 11.1 The neighbour search is a chunked GEMM, not a tree
+
+The textbook route is a KD-tree or a ball tree. This package refuses both, and
+the reason is the one [§10.6] already settled for DBSCAN: **a tree's per-node
+work is interpreted, while a chunked GEMM's per-element work is native.**
+
+**That argument is right and the arithmetic I first wrote for it was wrong, so
+here is the measurement instead** ([K73]). At `n = 4,000`, `f = 10`, in blocks of
+256 queries:
+
+| stage | per query | share |
+|---|---|---|
+| `base.sqdist` — the GEMM and two broadcasts | **129 µs** | 13% |
+| `nd_argsort` — selecting the `k` smallest | **848 µs** | 87% |
+| whole `predict`, measured end to end | 961 µs | |
+
+The first draft of this section estimated the distances at 17 µs from GEMM peak
+(5.94 GFLOP/s on 80 kFLOP). The real figure is 7× that, because this GEMM is
+`[256, 10] × [10, 4000]`: `K = 10` is thin, so it is **memory-bound rather than
+compute-bound** — the output block alone is 8.2 MB, and the `‖a‖²`/`‖b‖²`
+broadcasts walk it twice more at the 7.9 GB/s elementwise rate measured in
+[generative-architecture.md §3]. Quoting a peak-FLOP number for a
+bandwidth-bound kernel is how an estimate ends up 7× optimistic.
+
+**And the conclusion it was used to support was overstated.** The selection, not
+the distance, is 87% of a kNN query, so "a tree has to be wrong by two orders of
+magnitude" is not what the numbers say. What they say is:
+
+- the **distance** half is unambiguously better as a GEMM — no interpreted
+  alternative comes near 129 µs for 4,000 × 10 distances;
+- the **selection** half is where a tree would genuinely win, because a tree
+  never materialises all `n` distances. A Bantu KD-tree visiting a few hundred
+  leaves at a handful of interpreter operations each lands in the same
+  hundreds-of-µs range. Brute force still wins at these sizes, but by a small
+  factor, not a decisive one;
+- the fit side is what keeps the decision easy. Brute force's `fit` is `O(1)` —
+  keep the matrix — where building a tree is `O(n log n)` **interpreted**
+  operations: for `n = 100,000`, over a million interpreter passes before one
+  query is answered. And above `f ≈ 20` the tree degenerates to brute force
+  anyway, so the build is paid for nothing.
+
+**So the right fix is not a tree, it is `nd_argpartition`**, and the measurement
+sizes it: ten passes of `nd_argmin` over the same block — a crude stand-in for a
+partial selection — cost **145 µs** per query against `argsort`'s 848 µs, a
+5.8× saving on 87% of the work, and a real `O(n + k log k)` partition would beat
+that. That is a numba ask with a number attached, not a preference.
+
+So: no new kernel, no tree, and the search is
+
+> `‖q − x‖² = ‖q‖² − 2 q·x + ‖x‖²` → one matmul per chunk of **query** rows,
+
+reusing the squared-distance identity that `cluster.b` first needed, already
+gated against a brute-force double loop ([K70]). **It moves to `base.b` as
+`sqdist` when this file starts calling it**, with `rowsq` and `logsumexp_rows`
+beside it: a numerically delicate function with two implementations diverges
+silently, and `cluster.b` now delegates so the existing gate covers both
+callers. `base.b` stays cheap for `btext` ([E12]) because all three are pure
+numba with no estimator and no solver in them.
+
+Chunking is over queries for the same reason DBSCAN chunks over rows: an
+`[m, n]` distance block at `m = n = 10,000` is 800 MB, and the peak must be the
+chunk rather than the matrix.
+
+**The honest cost, stated rather than hidden:** selecting the `k` smallest of
+`n` distances is done with `nd_argsort`, which is `O(n log n)` per row where a
+partial selection is `O(n + k log k)`. There is no partition kernel in numba and
+a selection loop written in Bantu would be interpreted, so the full sort is the
+*native* option and therefore the fast one available — and, per the table above,
+**87% of the cost of a query**. This is the call site that wants
+`nd_argpartition`, and it is the only one in this package that would notice.
+
+### 11.2 `kneighbors` returns distances, so [K70]'s clamp is load-bearing again
+
+`_dist2` clamps negatives to zero because the identity cancels: a query and a
+training row that coincide can give a slightly negative "squared distance". For
+k-means that clamp only had to keep an `argmin` sane. Here the distance is
+**returned to the caller and divided by**, and `sqrt` of a negative is `NaN`, so
+the clamp is now on the critical path.
+
+[K70]'s rule applies unchanged: **the gate must not go through the clamp.** So
+`kneighbors()` distances are checked against a brute-force double loop in Bantu
+and against one hand-computable case, not against a rearrangement of the same
+expression.
+
+**The square root is taken on the `k` selected columns, not on the whole
+block.** `sqrt` is monotone, so the selection can run on squared distances; only
+the returned values need the root. That is `m × k` roots instead of `m × n`.
+
+### 11.3 `weights = "distance"` has to special-case a zero distance
+
+`nd_divide` by zero returns `inf` **silently** — measured; it is only *scalar*
+division that raises in Bantu. So `1/d` with `d = 0` gives `inf`, and
+normalising a row that contains one gives `inf/inf = NaN`: a query that happens
+to coincide with a training point would return `NaN` probabilities, from the
+easiest input there is.
+
+The rule is scikit-learn's and is also the only sensible limit of `1/d` as
+`d → 0`: **a row containing any zero distance gives weight 1 to the zeros and 0
+to everything else.** The gate is a closed form rather than a tolerance —
+`predict` on the training data with `weights = "distance"` must return each
+row's **own** label exactly, whatever `k` is, because the point itself is at
+distance zero and takes all the weight.
+
+### 11.4 The vote is one `index_add`, and `index_add` writes through its argument
+
+A weighted vote over `C` classes is an accumulation, not a reduction: for each
+query row, add each neighbour's weight to its class's slot. With a `[m, C]`
+accumulator and a flat index `row·C + class` that is **one** `nd_index_add`
+call, where the loop-over-classes alternative is `C` passes and the one-hot
+alternative materialises `[m, k, C]`.
+
+**`nd_index_add` mutates its first argument in place and also returns it** —
+measured, and not what the name suggests. So the accumulator must be freshly
+allocated at the call site. Binding it from anything a caller can still see
+would corrupt that array, which is the same by-reference hazard the language
+notes record for `append` and for a dict's lists.
+
+### 11.5 Both tie-breaks are total, and both are measured rather than assumed
+
+`nd_argsort` is **stable** — measured: four tied values come back in index
+order. So the `k`-th neighbour under a tie is the **lowest training index**,
+which makes the neighbour set reproducible and matches the lowest-index rule
+[K62] already uses for splits.
+
+A tie in the vote goes to `nd_argmax`, which also takes the lowest index, so it
+resolves to the **lowest class label**. scikit-learn behaves the same way. Both
+are documented because a tie-break nobody wrote down is a difference between
+runs waiting to happen.
+
+### 11.6 `n_neighbors > n_samples` is an error, not a clamp
+
+Clamping `k` to `n` answers a question the caller did not ask and returns an
+answer that looks right — the [K70] shape. scikit-learn raises; so does this.
+
+### 11.7 Naive Bayes: three models, one log-posterior, and never a product
+
+All three predict `argmax_c (log P(c) + log P(x | c))`, computed **in log space
+throughout**. A product of a few hundred probabilities underflows to exactly
+zero, and an `argmax` over zeros returns class 0 for every row — a wrong answer
+that looks like a working model.
+
+`predict_proba` goes through **log-sum-exp with the row maximum subtracted**,
+which is the function [§10.7] already needed for Gaussian mixtures. **It moves
+to `base.b` and both callers use it**: two implementations of a numerically
+delicate three-line function diverge silently, and the one in `cluster.b` is
+already gated, so sharing it means the gate covers both.
+
+| model | likelihood | the term implementations drop |
+|---|---|---|
+| `GaussianNB` | `−½ Σ_f [ (x−μ)²/σ² + log(2πσ²) ]`, per class | — |
+| `MultinomialNB` | `x · log θ_c`, one GEMM for the whole `[n, C]` matrix | — |
+| `BernoulliNB` | `x · log θ_c + (1−x) · log(1−θ_c)` | **the absent-feature term** |
+
+**`var_smoothing` is not optional, for [§10.7]'s reason in a smaller costume.** A
+feature that is constant within a class has zero variance, and a Gaussian with
+zero variance is a division by zero and an unbounded density. scikit-learn adds
+`1e-9 × max_f Var(x_f)` to every variance; so does this, and the fixture is a
+class with a constant column.
+
+**`alpha` smoothing is not optional either.** With `alpha = 0`, a token never
+seen in class `c` makes `log θ = log 0 = −inf`, and that one `−inf` makes the
+entire class impossible for every document containing the token — including
+documents that are otherwise overwhelmingly that class. `alpha = 1` (Laplace) is
+the default; `alpha = 0` is permitted and documented as what it is.
+
+**`MultinomialNB` requires non-negative features**, and negative input is an
+error rather than a silent `log` of a negative count.
+
+**`BernoulliNB`'s gate is a disagreement.** On binary data its likelihood
+differs from `MultinomialNB`'s by exactly the absent-feature term, so the test
+asserts **both** that the two estimators disagree and that the difference *is*
+that term, computed independently. Only the second says the term is really
+there — the same shape as [§10.4]'s `TruncatedSVD` gate, which asserts agreement
+after centring *and* disagreement before.
+
+### 11.8 Linear SVM: the squared hinge, where a Newton step **is** a weighted ridge solve
+
+Open item [§15.4] asked "SMO, or a linear-only approximation?". Both options as
+posed are rejected, and the third is better than either.
+
+**Reject full SMO.** It updates two dual coefficients per step, so one pass is
+`O(n)` *interpreter* iterations and a solve is many passes — [K35]'s objection to
+per-sample SGD, at a larger constant. The only thing SMO buys that the primal
+does not is **kernels**, and `bkit` has no kernel machinery to spend that on.
+Revisit if a kernel SVM is actually asked for; do not pay a week for it now.
+
+**Reject hinge-via-SGD**, which is what "the existing solver may be enough"
+meant. It has no stopping criterion beyond an epoch budget, and [§6.6] already
+documents that the SGD path differs from the closed form. An SVM's answer is a
+*margin*; "approximately the max margin after 200 epochs" cannot be checked
+against anything.
+
+**Choose the L2-regularised squared hinge, minimised by Newton's method over the
+active set** — `LinearSVC`'s default loss and liblinear's `-s 2`, so the answer
+is comparable to a reference rather than invented:
+
+> minimise `½‖w‖² + C Σᵢ max(0, 1 − yᵢ xᵢᵀw)²`
+
+Squared hinge is `C¹` where plain hinge is not, so Newton applies. And the
+Newton step has a form this package already owns. On the active set
+`A = { i : yᵢ zᵢ < 1 }`, the local quadratic model is
+
+> `½‖w‖² + C Σ_{i∈A} (1 − yᵢ xᵢᵀw)²`,
+
+and because `yᵢ ∈ {−1, +1}` makes `(1 − yᵢ z)² = (yᵢ − z)²`, that is
+
+> `C [ Σᵢ aᵢ (yᵢ − xᵢᵀw)² + (1/2C)‖w‖² ]`, with `aᵢ = 1` on the active set,
+
+which is **exactly `_weighted_ridge_solve(Xd, y, a, 1/(2C), skip)`** — the inner
+solve of IRLS, written for [§6.5], already gated by [K32], and going through
+`lstsq` so no Gram matrix is formed ([K31]). One `lstsq` per Newton iteration,
+everything native, and the intercept stays unpenalised by the construction
+[§6.3] already established rather than by a step somebody has to remember.
+
+**The line search is not optional, and the reason is a specific iterate.** If an
+iterate's `w` is large enough that every point clears its margin, the active set
+is **empty**, the model minimises `‖w‖²` alone, and the solve returns `w = 0` —
+whereupon every point is active again and the iteration can cycle. `w = 0` has a
+worse objective than what came before, so **Armijo backtracking on the full
+Newton step rules it out**, and monotone descent is then a property the test can
+assert per iteration rather than a hope.
+
+Convergence is on the **relative gradient norm**, `‖∇f(w)‖ ≤ tol·‖∇f(w₀)‖`,
+which is a real criterion; the active set no longer changing is reported
+alongside it but is not the test, because it can stall one iteration early.
+
+The gates, in order of how much they prove:
+
+1. **Stationarity.** `‖∇f‖` at the returned `w` must be ~0. That is the
+   *definition* of the optimum and needs no reference value at all.
+2. **A closed form.** Two points at `±1` with a large `C`: the max-margin
+   separator is their perpendicular bisector, so `w` and `b` are known exactly.
+3. **Monotone descent**, asserted at every iteration — the line search's job.
+4. **`C` and the margin.** On separable data, raising `C` must not *decrease*
+   the margin, since `C` is the price of violating it.
+5. **Agreement in sign with `LogisticRegression`** on a well-separated problem:
+   weaker, but independent of everything above.
+
+`neighbors.b` therefore includes `linear.b`, which is a new intra-package
+dependency and a deliberate one — `ensemble.b` already includes `tree.b` and
+`selection.b` for the same reason. The alternative, moving the ridge solve into
+`base.b`, is rejected: [§1] keeps `base.b` to the protocol alone so `btext` can
+depend on it ([E12]) without pulling in a solver.
+
+---
+
+## 12. Persistence
 
 `.btsd` with `kind: "bkit.estimator"` ([C3]). One container, one SHA-256, one
 set of twelve load-failure messages — already written for btorch, not rewritten
@@ -1340,7 +1592,7 @@ memory.
 
 ---
 
-## 12. Gates
+## 13. Gates
 
 Six tiers, as every phase in this project. Gradcheck does not apply (no
 autograd here); its slot is taken by **differential testing against published
@@ -1359,7 +1611,7 @@ Tier 3 is new to this project and exists because a protocol with eleven
 implementers fragments silently. It enumerates the estimators and asserts the
 contract on each, so a new estimator that forgets `clone()` fails immediately.
 
-### 10.1 The accuracy gates
+### 13.1 The accuracy gates
 
 Public datasets, fetched and SHA-256 verified, never committed — the method
 btorch's `get_mnist.sh` established (B25).
@@ -1378,7 +1630,7 @@ measured from a reloaded `.btsd` model, not from memory.
 
 ---
 
-## 13. What is deliberately out
+## 14. What is deliberately out
 
 | item | why |
 |---|---|
@@ -1391,11 +1643,12 @@ measured from a reloaded `.btsd` model, not from memory.
 
 ---
 
-## 14. Open items
+## 15. Open items
 
 | # | item | settled by |
 |---|---|---|
 | 1 | leaf-wise vs depth-wise as the default | measured on the adult gate; leaf-wise expected to win, must be shown |
 | 2 | is binning reusable outside trees (own `hist_` family)? | if `bsci.stats` histograms want it in stage 6 |
 | 3 | does `tree_hist` want stage 1's threading? | yes in principle; depends on D3 landing first, and the partition is over samples so it is race-free by construction |
-| 4 | SVM: SMO or a linear-only approximation? | SMO is a week on its own; linear SVM via the existing solver may be enough for K10 |
+| 4 | ~~SVM: SMO or a linear-only approximation?~~ | **Settled in [§11.8], and neither option as posed.** Full SMO is rejected (two dual coefficients per step is [K35]'s objection at a larger constant, and kernels are the only thing it buys), hinge-via-SGD is rejected (no stopping criterion, and an SVM's answer is a margin), and the choice is the **L2-regularised squared hinge by Newton over the active set** — where a Newton step *is* a weighted ridge solve, so [K32]'s gated machinery does the work |
+| 5 | `nd_argpartition` | **Asked for with a number** ([K73]): `nd_argsort` is 87% of a kNN query (848 µs of 961 at `n = 4,000`), and ten `nd_argmin` passes — a crude partial selection — cost 145 µs. The only call site in this package that would notice is `neighbors.b`'s |

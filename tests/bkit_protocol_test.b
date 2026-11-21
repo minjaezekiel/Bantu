@@ -37,6 +37,7 @@ include "../bkit/tree.b"       as tree;
 include "../bkit/ensemble.b"   as ens;
 include "../bkit/decompose.b"  as dec;
 include "../bkit/cluster.b"    as cl;
+include "../bkit/neighbors.b"  as nbr;
 
 $R = {"pass": 0, "fail": 0};
 def ok($c, $n) {
@@ -242,7 +243,21 @@ $registry = [
                                                "max_iter": 20}),      $Xc, null],
     ["GaussianMixture(3)", cl.GaussianMixture({"n_components": 3,
                                                "max_iter": 20,
-                                               "n_init": 2}),         $Xc, null]
+                                               "n_init": 2}),         $Xc, null],
+    // K10. kNN is the first estimator whose `fit` stores the TRAINING DATA
+    // rather than a summary of it, so `clone()` isolation matters here in a way
+    // it does not for a model that keeps only coefficients: a shared X_ would
+    // make a cloned estimator predict from the other fold's rows ([K2]).
+    ["KNeighborsClassifier",  nbr.KNeighborsClassifier({"n_neighbors": 3}),
+                                                                     $Xc, $yb],
+    ["KNeighborsClassifier(3-class, distance)",
+        nbr.KNeighborsClassifier({"n_neighbors": 3,
+                                  "weights": "distance"}),           $Xc, $y3],
+    ["KNeighborsRegressor",   nbr.KNeighborsRegressor({"n_neighbors": 3}),
+                                                                     $Xc, $yc],
+    ["KNeighborsRegressor(distance)",
+        nbr.KNeighborsRegressor({"n_neighbors": 4,
+                                 "weights": "distance"}),            $Xc, $yc]
 ];
 
 print("");
@@ -259,8 +274,8 @@ while ($i < len($registry)) {
     else { ok(false, $nm + " violates the protocol: " + str($bad)); }
     $i = $i + 1;
 }
-eqs(len($registry), 64,
-    "the registry names every estimator K2-K9 added, in every mode");
+eqs(len($registry), 68,
+    "the registry names every estimator K2-K10 added, in every mode");
 
 // ── the check can still fail ────────────────────────────────────────────────
 // A conformance suite that cannot fail proves nothing. `bkit_base_test.b` has

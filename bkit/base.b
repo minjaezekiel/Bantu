@@ -57,6 +57,58 @@ def _asarray($x) {
     throw "bkit: expected an array or a list, got " + type($x);
 }
 
+// ── shared numerics ─────────────────────────────────────────────────────────
+// Two functions live here rather than in the file that first needed them,
+// because BOTH of this package's nearest-neighbour searches use them -- k-means
+// and DBSCAN in `cluster.b`, kNN in `neighbors.b` -- and a numerically delicate
+// function with two implementations diverges silently. `base.b` is otherwise
+// the protocol alone ([§1]); these earn their place by being pure numba with no
+// estimator, no solver and nothing for `btext` to pay for ([E12]).
+
+// Row norms ‖x‖² as a column, so they broadcast against an [n, k] distance
+// matrix without a transpose.
+def rowsq($A) {
+    return np.reshape(np.sum(np.multiply($A, $A, null), 1, false),
+                      [np.shape($A)[0], 1]);
+}
+
+// SQUARED distances from every row of A to every row of B, as [n, k].
+// ‖a‖² − 2a·b + ‖b‖², with the cross term as one matmul -- which is what makes
+// a k-means assignment step, a DBSCAN neighbour pass and a kNN query one GEMM
+// each rather than a loop over points.
+//
+// Clipped at zero: the identity is exact in real arithmetic and can go slightly
+// negative in floating point when two rows coincide, and a negative "squared
+// distance" becomes NaN the moment anyone takes its root -- which `neighbors.b`
+// does, since it returns distances ([§11.2]).
+//
+// THE CLIP ALSO HID A SIGN ERROR, which is worth the warning: the first version
+// SUBTRACTED ‖b‖² instead of adding it, every distance came out negative, the
+// clip turned them all into zeros, and the only visible symptom was an inertia
+// of exactly 0 -- from a fit that otherwise completed and returned plausible
+// centres ([K70]). A defensive clamp makes a wrong answer quiet, so this
+// function is gated against a BRUTE-FORCE double loop rather than against
+// anything downstream of it, in `tests/bkit_cluster_test.b`.
+def sqdist($A, $B) {
+    $cross = np.matmul($A, np.transpose($B, null));
+    $d = np.add(np.add(np.multiply($cross, 0.0 - 2.0, null),
+                       np.reshape(rowsq($B), [1, np.shape($B)[0]]), null),
+                rowsq($A), null);
+    return np.maximum($d, 0.0, null);
+}
+
+// log sum_j exp(v_j) along the rows of an [n, k] matrix, with the row maximum
+// subtracted, returned as [n, 1] so it broadcasts back against the input.
+// Shared for the same reason: Gaussian mixtures ([§10.7]) and all three naive
+// Bayes models ([§11.7]) need it, and `exp(−800)` is zero while `exp(800)` is
+// infinity -- both reachable on ordinary data once the dimension is more than a
+// handful, and both silent.
+def logsumexp_rows($M) {
+    $mx = np.max($M, 1, true);
+    return np.add($mx, np.log(np.sum(np.exp(np.subtract($M, $mx, null), null),
+                                     1, true), null), null);
+}
+
 // ── the contract ────────────────────────────────────────────────────────────
 // Kept bare (not `_Estimator` + factory) because users EXTEND it and never call
 // it, exactly like btorch's `Module`. The concrete estimators in every other

@@ -1215,3 +1215,123 @@ Machine: 12 hardware threads, f64, numba's default 1 thread.
 
 **K9 is complete**, and with it `cluster.b` at 808 lines. The whole bkit suite:
 **1,391 assertions, all green.**
+
+## Phase K10 (part 1) — `neighbors.b`: k-nearest neighbours
+
+Machine: 12 hardware threads, f64, numba's default 1 thread.
+
+- **[design]** `docs/bkit-architecture.md` **§11**, written before any code and
+  covering all three of K10's families: the search, naive Bayes and the linear
+  SVM. Sections 12–15 renumbered to make room.
+- **[feature]** `KNeighborsClassifier` and `KNeighborsRegressor`: `uniform` and
+  `distance` weights, `kneighbors()` returning distances and indices,
+  `predict_proba`, `classes()`, and `score` inherited from the protocol
+  (accuracy / R²).
+- **[design] The search is a chunked GEMM, not a KD-tree.** A tree's per-node
+  work is interpreted where a GEMM's per-element work is native; brute force's
+  `fit` is `O(1)` where a tree build is `O(n log n)` **interpreted** operations
+  — for `n = 100,000`, over a million interpreter passes before one query is
+  answered — and above `f ≈ 20` a KD-tree degenerates to brute force anyway, so
+  the build is paid for nothing.
+- **[docs] §11.1's own arithmetic was wrong by 7×, and its conclusion was
+  overstated** (K73). It estimated the distances at **17 µs** from GEMM peak;
+  measured at `n = 4,000`, `f = 10`, in blocks of 256 queries:
+
+  | stage | per query | share |
+  |---|---|---|
+  | `base.sqdist` | **129 µs** | 13% |
+  | `nd_argsort` | **848 µs** | 87% |
+  | `predict` end to end | 961 µs | |
+
+  The estimate quoted a **peak-FLOP** figure for a **bandwidth-bound** kernel —
+  `[256, 10] × [10, 4000]` has `K = 10`, the output block alone is 8.2 MB, and
+  the two norm broadcasts walk it again. And **the selection, not the distance,
+  is 87% of a query**, so "a tree has to be wrong by two orders of magnitude" is
+  not what the numbers say. The no-tree decision survives on the fit-side
+  argument, which was the part that was right. The per-query figure is now
+  printed and bounded **in the test**, because a design section's numbers are
+  claims.
+- **[perf] `nd_argpartition`, asked for with a number** (K73): ten `nd_argmin`
+  passes over the same block — a crude stand-in for a partial selection — cost
+  **145 µs** per query against `argsort`'s 848. A 5.8× saving on 87% of the
+  work, and `neighbors.b` is the only call site in this package that would
+  notice.
+- **[design] `sqdist`, `rowsq` and `logsumexp_rows` move to `base.b`**, and
+  `cluster.b` delegates to them. A numerically delicate function with two
+  implementations diverges silently, and the one in `cluster.b` is already gated
+  against a brute-force double loop — so sharing it means the gate covers both
+  callers. `base.b` stays cheap for `btext` ([E12]) because all three are pure
+  numba with no estimator and no solver in them.
+- **[design] The vote is one `nd_index_add`** into an `[m, C]` accumulator at a
+  flat `row·C + class` index, where looping over classes is `C` passes and
+  one-hotting materialises `[m, k, C]`. **`nd_index_add` mutates its first
+  argument in place and also returns it** — measured, and not what the name
+  suggests — so the accumulator is allocated at the call site.
+- **[design] Both tie-breaks are measured, not assumed.** `nd_argsort` is
+  **stable** (four tied values come back in index order), so the `k`-th
+  neighbour under a tie is the lowest training index; a tie in the vote goes to
+  `nd_argmax`'s lowest index, so the **lowest class label** wins. Both match
+  scikit-learn, and both are asserted.
+- **[design] `weights = "distance"` special-cases a zero distance**, because
+  `nd_divide` by zero returns `inf` **silently** — only *scalar* division raises
+  in Bantu — and normalising a row containing one gives `inf/inf = NaN`, from a
+  query that merely coincided with a training point. A row containing any zero
+  distance gives weight 1 to the zeros and 0 to everything else, which makes the
+  gate a **closed form**: on the training data every row predicts its own label
+  exactly, for every `k` from 1 to 6.
+- **[design] `n_neighbors > n_samples` is an error, not a clamp** — a clamped
+  `k` answers a different question and returns an answer that looks right.
+- **[bug fix] The finiteness guard existed only in `fit`** (K74). `predict` and
+  `kneighbors` had none, so a non-finite query produced non-finite distances,
+  `nd_argsort` placed them wherever its comparator happened to, and the caller
+  got `k` arbitrary neighbours and a confident answer. **A guard on one side of
+  an estimator is not a guard.**
+- **[bug fix] And `isnan` was the wrong guard: `inf` is worse than `NaN` here.**
+  A `NaN` distance at least sorts unpredictably; **every `inf` distance ties**,
+  so a stable `argsort` returns rows `0..k−1` — `k` arbitrary neighbours, in
+  index order, with nothing to suggest the query was meaningless. Both are now
+  refused by name, through one `_finite` helper, on both sides.
+- **[test] A gate that could not fail** (K74). `a NaN in X is refused` built its
+  NaN as the literal `0.0 / 0.0`, and **scalar division by zero raises in
+  Bantu** — so the fixture threw while being *constructed*, `raises()` caught
+  that and passed, and the guard under test was never reached. Removing the
+  guard entirely changed nothing. The fixture is now built by array division,
+  and the test **asserts it contains exactly one NaN** before relying on it.
+- **[test] 23 mutations, 22 caught, 1 equivalent.** The first 20 caught 17. Two
+  survivors were real gaps (above); the third — the regressor dividing by `k`
+  instead of by the weight sum — survived because **with uniform weights the
+  weight sum *is* `k`**, so every existing assertion agreed with it and the only
+  distance-weighted check was "produces no NaN". That is [K72]'s pattern in a
+  third costume, now replaced with a hand-computed weighted mean on a fixture
+  where the denominators differ by more than 0.5 — **and the test asserts that
+  gap too**, so a future fixture cannot quietly stop distinguishing them.
+- **[test]** `clone()` sharing the live parameter dict is recorded as
+  **equivalent**, with the mechanism rather than a contrived fixture: the
+  constructor does `params_ = _knnDefaults()` then `set_params`, which assigns
+  key by key, so the dict handed to the factory is only ever read. The copy
+  stays — it stops being equivalent the moment a parameter *value* is itself a
+  list or dict.
+- **[test]** `tests/bkit_neighbors_test.b` — **71 assertions**, gated against a
+  brute force that shares nothing with the implementation: distances from an
+  explicit triple loop, and **selection from repeated minimum-scanning with the
+  lowest index winning a tie**. Both halves matter — a reference reusing
+  `nd_argsort` would agree with a broken gather, and one reusing `sqdist` would
+  agree with a sign error. Worst distance difference: **1.3e-15**, with the
+  indices byte-identical.
+- **[test]** `tests/bkit_protocol_test.b` 64 → **68 registry entries**. kNN is
+  the first estimator whose `fit` stores the **training data** rather than a
+  summary of it, so `clone()` isolation matters here in a way it does not for a
+  model that keeps only coefficients: a shared `X_` would make a cloned
+  estimator predict from the other fold's rows.
+- **[design]** Open item §15.4 — "SVM: SMO or a linear-only approximation?" — is
+  **settled in §11.8, and neither option as posed.** Full SMO is rejected (two
+  dual coefficients per step is [K35]'s objection at a larger constant, and
+  kernels are the only thing it buys); hinge-via-SGD is rejected (no stopping
+  criterion, and an SVM's answer is a *margin*). The choice is the
+  L2-regularised **squared hinge by Newton over the active set**, where — because
+  `yᵢ ∈ {−1,+1}` makes `(1 − yᵢz)² = (yᵢ − z)²` — a Newton step **is**
+  `_weighted_ridge_solve(Xd, y, active, 1/(2C), skip)`, already gated by [K32]
+  and going through `lstsq` so no Gram matrix is formed.
+
+**K10 part 1 is complete.** `neighbors.b` is 353 lines. The whole bkit suite:
+**1,466 assertions, all green.**

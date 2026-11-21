@@ -59,36 +59,12 @@ def _whole($v, $lo, $name, $who) {
     return $v;
 }
 
-// Row norms ‖x‖² as a column, so it broadcasts against an [n, k] distance
-// matrix without a transpose.
-def _rowSq($A) {
-    return np.sum(np.multiply($A, $A, null), 1, true);
-}
-
-// SQUARED distances from every row of A to every row of C, as [n, k].
-// ‖a‖² − 2a·c + ‖c‖², with the cross term as one matmul. The result is clipped
-// at zero: the identity is exact in real arithmetic and can go slightly
-// negative in floating point when a row and a centre coincide, and a negative
-// "squared distance" propagates into a NaN the moment anyone takes its root.
-def _dist2($A, $C) {
-    $cross = np.matmul($A, np.transpose($C, null));
-    $d = np.add(np.add(np.multiply($cross, 0.0 - 2.0, null),
-                       np.reshape(_rowSq($C), [1, np.shape($C)[0]]), null),
-                _rowSq($A), null);
-    // Clipped at zero. The identity is exact in real arithmetic and can go
-    // slightly negative in floating point when a row and a centre coincide,
-    // and a negative "squared distance" becomes a NaN the moment anyone takes
-    // its root.
-    //
-    // THE CLIP ALSO HID A SIGN ERROR, which is worth the warning: the first
-    // version of this function SUBTRACTED ‖c‖² instead of adding it, every
-    // distance came out negative, the clip turned them all into zeros, and the
-    // only visible symptom was an inertia of exactly 0 -- from a fit that
-    // otherwise completed and returned plausible-looking centres. A defensive
-    // clamp makes a wrong answer quiet, so this function is now gated against
-    // a brute-force reference rather than against anything downstream of it.
-    return np.maximum($d, 0.0, null);
-}
+// `_dist2` and `_rowSq` moved to `base.b` when `neighbors.b` needed the same
+// squared-distance identity ([§11.1]): one definition, and the brute-force gate
+// below in `tests/bkit_cluster_test.b` now covers both callers. The names stay
+// here because every call site in this file -- and the test -- uses them.
+def _rowSq($A)      { return base.rowsq($A); }
+def _dist2($A, $C)  { return base.sqdist($A, $C); }
 
 // ── k-means++ ───────────────────────────────────────────────────────────────
 // The first centre uniformly at random, each subsequent one with probability
@@ -562,13 +538,10 @@ def _gmmDefaults() {
     };
 }
 
-// log sum_j exp(v_j) along the rows of a [n, k] matrix, with the row maximum
-// subtracted. Returns [n, 1] so it broadcasts back against the input.
-def _logSumExpRows($M) {
-    $mx = np.max($M, 1, true);
-    $sh = np.subtract($M, $mx, null);
-    return np.add($mx, np.log(np.sum(np.exp($sh, null), 1, true), null), null);
-}
+// Moved to `base.b` alongside the distance identity ([§11.7]): the naive Bayes
+// models need the same three lines, and a log-sum-exp with two implementations
+// is a log-sum-exp with one of them missing the row maximum.
+def _logSumExpRows($M) { return base.logsumexp_rows($M); }
 
 class _GaussianMixture extends Estimator {
     def init($params) {

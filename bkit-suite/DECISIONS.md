@@ -2328,3 +2328,112 @@ Recorded with them, from the same battery:
   precision, and still never forming the inverse — which is the property that
   matters. A triangular-solve kernel would make this cheaper and change no
   answer, so it is an optimisation, not a correction.
+
+---
+
+### K73 — the no-tree decision was right and my arithmetic for it was wrong
+
+§11.1 was written before the code, as every section here is, and it justified a
+brute-force kNN search with an estimate: one query against `n = 10,000` rows at
+`f = 10` is 10⁵ multiply-adds, numba's single-threaded GEMM runs at
+5.94 GFLOP/s, so the distances cost **17 µs** — and a KD-tree, visiting hundreds
+of interpreted leaves, "has to be wrong by two orders of magnitude before it
+wins".
+
+Measured, at `n = 4,000`, `f = 10`, in blocks of 256 queries:
+
+| stage | per query | share |
+|---|---|---|
+| `base.sqdist` — GEMM plus two broadcasts | **129 µs** | 13% |
+| `nd_argsort` — selecting the `k` smallest | **848 µs** | 87% |
+| `predict`, end to end | 961 µs | |
+
+**Both halves of the estimate were wrong, in different ways.**
+
+The 17 µs was 7× optimistic because it quoted a **peak-FLOP** number for a
+**bandwidth-bound** kernel. The GEMM here is `[256, 10] × [10, 4000]`: `K = 10`
+is thin, the output block is 8.2 MB on its own, and the `‖a‖²` and `‖b‖²`
+broadcasts walk it twice more at the 7.9 GB/s elementwise rate measured in
+[generative-architecture.md §3]. There is no arithmetic density to reach peak
+with.
+
+And the conclusion was overstated, because **the selection is 87% of a query,
+not the distance.** "A tree has to be wrong by two orders of magnitude" is not
+what the numbers say. What they say is narrower and more useful:
+
+- the **distance** half is unambiguously better as a GEMM — no interpreted
+  alternative comes near 129 µs for 4,000 × 10 distances;
+- the **selection** half is where a tree would really win, since a tree never
+  materialises all `n` distances, and a Bantu KD-tree visiting a few hundred
+  leaves lands in the same hundreds-of-µs range. Brute force still wins at these
+  sizes, by a small factor rather than a decisive one;
+- **the fit side is what keeps the decision easy**, and it is the part the
+  original argument got right. Brute force's `fit` is `O(1)`; a tree build is
+  `O(n log n)` *interpreted* operations — for `n = 100,000`, over a million
+  interpreter passes before one query is answered — and above `f ≈ 20` a KD-tree
+  degenerates to brute force anyway, so the build is paid for nothing.
+
+**So the fix is not a tree, it is `nd_argpartition`, and the measurement sizes
+the ask.** Ten `nd_argmin` passes over the same block — a crude stand-in for a
+partial selection — cost **145 µs** per query against `argsort`'s 848: a 5.8×
+saving on 87% of the work, where a real `O(n + k log k)` partition would do
+better still. `neighbors.b` is the only call site in this package that would
+notice, which is exactly the kind of evidence a new kernel should need.
+
+The lesson is not "estimate better". It is that **a design section's numbers are
+claims and belong in the test**, where this one now is: the tier-4 section
+prints the per-query figure and asserts a bound on it, so the next person to
+read §11.1 is reading something measured rather than something argued.
+
+### K74 — a gate that could not fail, and the inf that was worse than the NaN
+
+The kNN battery was 23 mutations. The first 20 caught **17**; three survived,
+and three more were then written to pin the replacements. Final: **23 run, 22
+caught, 1 equivalent.** The survivors, in order of how much they say:
+
+**1. `a NaN in X is refused` was a gate that could not fail.** The fixture built
+its NaN as the literal `0.0 / 0.0` — and **scalar division by zero RAISES in
+Bantu**. So the fixture threw while being constructed, `raises()` caught that
+and passed, and the guard it was supposed to be testing was never reached.
+Removing the guard entirely changed nothing. Array division is the one that
+yields `NaN` quietly, which is both how the fixture has to be built and the
+reason the guard exists at all. The test now **asserts that the fixture contains
+exactly one NaN** before relying on it.
+
+**2. Writing that gate properly found a real defect, and then a second one.**
+The guard existed only in `fit`. `predict` and `kneighbors` had none, so a
+non-finite *query* produced non-finite distances, `nd_argsort` placed them
+wherever its comparator happened to, and the caller got `k` arbitrary neighbours
+and a confident answer. **A guard on one side of an estimator is not a guard.**
+
+Then the second: the replacement fixture was `1/0`, which is **`inf`, not
+`NaN`** — so an `isnan` guard let it straight through. And `inf` is the *worse*
+of the two. A `NaN` distance at least sorts unpredictably; **every `inf`
+distance ties**, and a stable `argsort` therefore returns rows `0..k−1` — `k`
+arbitrary neighbours, in index order, with nothing at all to suggest the query
+was meaningless. Both guards are now finiteness guards, and both halves are
+gated separately, with the fixtures' own NaN and inf counts asserted.
+
+**3. The regressor divided by `k` instead of by the sum of the weights, and
+every existing assertion agreed with it** — because with **uniform** weights the
+sum of the weights *is* `k`. The only distance-weighted check was "produces no
+NaN". This is [K72]'s pattern in a third costume: a fixture on which the right
+answer and the wrong answer are the same number. Replaced with a hand-computed
+weighted mean on a fixture where the two denominators differ by more than 0.5 —
+3 against 4.667 — and the test asserts *that gap* as well, so a future fixture
+cannot quietly stop distinguishing them.
+
+**4. `clone()` sharing the live parameter dict is equivalent, and the evidence is
+structural rather than statistical.** `_paramsCopy()` returning `this.params_`
+itself survives every assertion, including the one written for it. The reason is
+that the constructor does `this.params_ = _knnDefaults()` and then `set_params`,
+which assigns **key by key** into that fresh dict — so the dict handed to the
+factory is only ever read, and nothing aliases. It is unobservable through the
+public API because `_paramsCopy()` has exactly one caller and hands its result
+straight to the factory.
+
+The copy stays, for the reason K7's unreachable empty-child assertion stays: it
+would stop being equivalent the moment a parameter *value* were itself a list or
+a dict, and it costs one dict walk per clone. Recorded as equivalent with the
+mechanism, rather than papered over with a contrived fixture — claiming a gate
+that does not exist is worse than recording its absence ([K70]).
