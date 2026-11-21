@@ -1591,21 +1591,150 @@ depend on it ([E12]) without pulling in a solver.
 
 ---
 
-## 12. Persistence
+## 12. K11 — `persist.b`
 
-`.btsd` with `kind: "bkit.estimator"` ([C3]). One container, one SHA-256, one
-set of twelve load-failure messages — already written for btorch, not rewritten
-here.
+Written before the code. `.btsd` with `kind: "bkit.estimator"` ([C3]).
 
-A GBDT's payload is the node array (feature, bin, threshold, left, right, leaf
-value, default direction) plus bin edges plus the objective name. A fitted
-scaler's payload is two vectors. Both go in the same container with different
-header bodies.
+### 12.1 The container is btorch's, extended — not a second one
 
-**A loaded model must predict bit-identically to the model that was saved**, on
-the same input — the same gate btorch's checkpoint already meets, and the
-reason the MNIST numbers are quoted from a reloaded checkpoint rather than from
-memory.
+[C3] is explicit: "twelve distinct load-failure messages already exist; they
+should not be written thrice." `btorch/serialize.b` has them, plus the magic,
+the version gate, the length check and the SHA-256 — and it already accepts **a
+dict of arrays**, not only a `Module`, which is exactly the shape an estimator's
+state reduces to.
+
+What it does **not** have is `kind`. Its header is
+`{version, entries, payload_bytes, payload_sha256}`, so saving through it as-is
+would produce a file that violates the contract it is supposed to satisfy. So
+`btorch/serialize.b` gains an optional `kind` and an optional `spec` object
+merged into the header, and its loader returns both. **A file written without
+`kind` reads as `"btorch.module"`**, which keeps every existing checkpoint
+loadable — the format version does not move, because adding a header field that
+old readers ignore and new readers default is not a breaking change.
+
+**`persist.b` is the only file in `bkit` that knows `btorch` exists**, and
+`btorch` therefore goes in `optionalDependencies`. That is not a new idea here:
+[§7] already makes `compose.b` the only file that knows `arctic` exists, for the
+same reason and with the same manifest treatment ([K37]). Includes are per-file,
+so a user who never imports `persist.b` never loads an autograd engine — the
+argument [§1] makes for keeping `base.b` tiny, applied one level out.
+
+Rejected: a `bkit`-local copy of the codec. It is ~270 lines of careful,
+already-gated byte handling, and two implementations of a container format is
+one more than can stay in agreement — the same call [§11.1] makes for `sqdist`
+and [§11.7] for `logsumexp_rows`.
+
+### 12.2 There is no reflection, so each estimator declares its own state
+
+A generic dump — walk the instance's fields, write them all — is not merely
+unwise here, it is **impossible**, and that is measured rather than assumed:
+`keys(obj)` on a class instance returns `[]`, and `str(obj)` is `<instance>`.
+Bantu exposes no field enumeration.
+
+That is the better outcome anyway. A reflective dump persists internal scratch
+along with real state, and breaks silently on a refactor that renames a field.
+So the contract is explicit:
+
+> `_state()` returns `{"arrays": {name → ndarray}, "spec": {JSON-able}}`
+> `_restore($arrays, $spec)` puts a freshly constructed estimator back into that
+> state and marks it fitted.
+
+**Parameters are not part of it.** Every estimator already exposes
+`get_params()` and accepts `set_params()` ([§2]), so the parameter dict comes
+free and uniformly; `_state()` carries only *fitted* state. That is what keeps
+each implementation to a few lines, and it is why the per-estimator cost of this
+phase is small even at thirty-eight classes.
+
+**The reconstruction goes through a registry of factories**, name → `def`,
+because `load` has only a string from the header. A name the registry does not
+know is refused with the name it read and the list it knows, not with a null
+dereference three frames later.
+
+### 12.3 The header holds the spec, the payload holds the arrays — and the header was lossy
+
+Arrays go through `nd_tobytes`/`nd_frombytes`, which is exact by construction.
+Everything else — the estimator's name, its parameters, resolved counts, an
+objective string, a boolean — goes in the JSON header.
+
+**Which turned out not to be exact, and the first act of this phase was fixing
+it.** `json.stringify` serialized non-integral doubles through `ostringstream`
+at its default **six significant digits**, so `1/3` became `0.333333`; integral
+doubles above 2^63 took a `(long long)` cast that is undefined behaviour, so
+`DBL_MAX` became `-9223372036854775808`; `NaN` and `inf` were emitted as the
+platform's `nan`/`inf`, which is not JSON at all and made the whole document
+unparseable; and on the way back, `std::stod` throws `out_of_range` whenever
+`strtod` sets `ERANGE` — which it does for a **subnormal** result — so
+`2.2250738585072014e-308` parsed as `null`.
+
+A `var_smoothing` of `1e-9`, a `tol` of `1e-9`, an `alpha` of `1/3`: all of them
+would have come back as different numbers, and `predict` would then have been
+bit-identical to nothing. Serialization now uses the shortest-round-trip search
+and parsing uses `strtod` directly; the regression gate is
+`tests/lang_json_test.b`. **The lesson for this section is that "the header is
+JSON" was an assumption about exactness, and it was false** — so the round-trip
+gate below is on the *values*, never on the text.
+
+### 12.4 The gate is bit-identity, and it is the only gate worth having
+
+> **A loaded model must predict bit-identically to the model that was saved**,
+> on the same input.
+
+Not "to a tolerance". A tolerance would pass a model that reloaded a parameter
+to six digits, which is exactly the failure [§12.3] describes. `nd_tobytes` of
+both prediction arrays, compared as bytes — the same gate btorch's checkpoint
+already meets, and the reason its MNIST numbers are quoted from a **reloaded**
+checkpoint rather than from memory ([B25]).
+
+**The round-trip test is table-driven over `bkit_protocol_test.b`'s registry**,
+not over a hand-written list. The protocol has thirty-eight implementing classes
+and seventy-eight registry entries counting modes; a second list would drift
+from the first, and the whole reason tier 3 exists is that a protocol with many
+implementers fragments silently. An estimator that forgets `_state()` therefore
+fails the moment it is added to the registry, which is where it has to be
+anyway.
+
+### 12.5 A loaded model is fitted, and the order that makes it so is asserted
+
+`set_params` **invalidates the fit** ([K68], and [§2] before it). This section
+first concluded from that "so do not use `set_params`: have the factory take the
+parameter dict directly". **That was the wrong call, and the registry is why.**
+
+The thirty-seven constructors in this package disagree about their shape — some
+take a dict, some take eight positional arguments, some take none. A registry
+that matched each signature would be thirty-seven chances to transpose two
+parameters, silently, in the one code path whose entire job is fidelity. It does
+not need to: missing arguments arrive as `null` in Bantu, so a bare call gives
+defaults, and **the protocol already guarantees that every key `set_params`
+accepts comes back from `get_params`** ([§2], asserted by `protocol_check`). So
+`load` builds a default estimator and replays the saved dict through
+`set_params` — one uniform path, resting on a property that is already gated.
+
+It also **re-validates**: a value a constructor would refuse is refused here
+too, so a hand-edited or corrupted header cannot produce an estimator no
+constructor could have made.
+
+What remains true is that `_restore` must run **after** `set_params`, because
+`set_params` clears `fitted_` and `_restore` sets it. So the order *is*
+load-bearing — and a correctness that depends on statement order needs an
+assertion, not a comment. `load` asserts it: if an edit reorders those two lines,
+or an estimator's `_restore` forgets the flag, the load **fails there** instead
+of returning a model that silently refuses to predict.
+
+The general lesson, which this phase keeps re-learning in other forms: the fix
+for order-dependence is rarely to design it away at the cost of thirty-seven
+hand-written signatures. It is to make the dependence *checked*.
+
+### 12.6 What the payloads actually differ in
+
+| estimator | payload | the awkward part |
+|---|---|---|
+| a scaler | two vectors | — |
+| `PCA` | components, mean, explained variance | `n_components_` is **resolved**, not requested ([§10.3]), so both go in the spec |
+| a GBDT / forest | the node array, bin edges, the objective name | many trees: a list of arrays, so the spec carries the count and the names are indexed |
+| `GaussianMixture` | weights, means, and a **list** of covariance matrices | same shape as the forests — a list, not an array |
+| `kNN` | **the training data itself** | the first payload whose size is the dataset's rather than the model's, which is a property worth stating rather than discovering |
+| `LinearSVC` | coefficients and intercept | one-vs-rest makes `coef_` 2-D and `intercept_` a vector; binary makes them 1-D and a scalar |
+| `Pipeline` / `ColumnTransformer` | its steps' states, recursively | the only **composite**: its spec holds its children's specs, and its arrays are namespaced by step |
 
 ---
 

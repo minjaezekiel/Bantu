@@ -2596,3 +2596,100 @@ forbids.
   is not a Newton step for the gradient being measured, and the line search is
   then backtracking against a direction that is not a descent direction for the
   function it is evaluating.
+
+### K77 — the header was JSON, and JSON was lossy
+
+Persistence is a JSON header over a binary payload ([§12.1]). The arrays go
+through `nd_tobytes`, which is exact by construction; everything else — the
+estimator's name, its parameters, a resolved count, an objective string — goes
+in the header. **So the first question of this phase was whether a double
+survives `json.stringify` → `json.parse`. It did not, in four separate ways.**
+
+| | before | after |
+|---|---|---|
+| `1/3` | `0.333333` — **six significant digits** | `0.3333333333333333` |
+| `DBL_MAX` | `-9223372036854775808` | `1.7976931348623157e+308` |
+| `1e19` | `-9223372036854775808` | `1e+19` |
+| `2.2250738585072014e-308` | parsed back as **`null`** | exact |
+| `inf` | `inf` — not JSON; the document would not reparse | `null` |
+
+Non-integral doubles went through `ostringstream <<` at its default precision.
+Integral doubles took a `(long long)` cast guarded only by `floor(x) == x`,
+which every integral double above 2^63 satisfies — undefined behaviour, giving
+`INT64_MIN`. `NaN`/`inf` were emitted as platform text. And `std::stod` throws
+`out_of_range` whenever `strtod` sets `ERANGE`, which it does for a **subnormal**
+result, so an ordinary small double came back as nothing at all.
+
+**A `var_smoothing` of 1e-9, a `tol` of 1e-9, an `alpha` of 1/3: every one would
+have reloaded as a different number, and `predict` would then have been
+bit-identical to nothing.** Fixed at the root — shortest-round-trip
+serialization, `strtod` parsing — with `tests/lang_json_test.b` as the gate, and
+the whole language benefits: the ORM, the HTTP layer and the PWA payloads were
+all paying the six-digit cost.
+
+**The lesson for the design is the shape of the mistake, not the bug.** §12.3
+said "the header holds the spec" as though that settled exactness. It was an
+assumption about a serializer, written down as a fact, in the one phase whose
+entire gate is bit-identity. The design now states the assumption and names the
+test that holds it.
+
+**And one name collision cost an hour of the same kind.** Extending
+`btorch/serialize.b` with a `kind` parameter put it in a function whose entry
+loop already did `$kind = $entries[$i][2]`. One namespace, no shadowing warning:
+every file written claimed to be a `"param"` — the last entry's kind. The gate
+caught it on the first round trip, which is the argument for having the gate be
+bit-identity against a real load rather than an inspection of the bytes.
+
+### K78 — `raises()` checks that something threw, not which guard fired
+
+23 mutations over `persist.b`, the two state-bearing shared bases, `base.b`'s
+stub and the container. **16 of the first 23 caught, 7 survived.** Six of the
+seven had one cause, and it is a cause worth naming because it is about the test
+*helper* rather than about any fixture:
+
+> `raises($fn, $name)` passes when `$fn` throws **anything**.
+
+So every refusal in the file was satisfied by the wrong error:
+
+| mutation | what threw instead |
+|---|---|
+| the unfitted-save check removed | `_state()` blew up reading a null coefficient array |
+| the payload **length** check removed | the **digest** caught the truncation and called it corruption |
+| the `kind` check removed | the "not a .btsd" fixture was a path that did not exist |
+| the registry check removed | nothing — the negative case called itself `"Ridge"`, which *is* registered |
+| the spec-version gate removed | nothing tested it at all |
+| `OneHotEncoder`'s learned width not saved | nothing — `transform` never reads `nout_` |
+
+This is [K74]'s lesson one level up. There, a *fixture* could not fail because
+scalar `0/0` raised while it was being built. Here, an *assertion* could not
+discriminate because it asked a question with only one possible answer. The fix
+is `raisesWith($fn, $needle, $name)`, which asserts **which** refusal fired —
+and with it, five of the six are caught by one assertion each.
+
+The sixth needed a different fix, and it is the more interesting one: **a round
+trip has to cover the estimator's whole surface, not the method you think of
+first.** `OneHotEncoder.nout_` is a width learned at fit and read only by
+`inverse_transform`, so a `transform`-only gate could never see it. The test
+now round-trips the inverse as well, *and* asserts that the reloaded encoder
+still refuses the wrong width — because "the inverse agrees" would also hold if
+the width had reloaded as zero and stopped guarding anything.
+
+Two smaller findings recorded with it:
+
+**A learned quantity that could be recomputed is saved anyway.** `nout_` is the
+sum of the per-column category counts minus the drops, and `combos_` is
+determined by `(nfeat, degree, interaction_only, include_bias)`. Both could be
+rebuilt at load. Both are saved, because rebuilding is a *second implementation*
+of the rule that produced them — the drop rule and the enumeration order — and
+the two diverge the first time either rule changes. [K6] makes the same call for
+`ColumnTransformer`'s learned output widths.
+
+**The post-load `fitted()` assertion is equivalent, and is kept.** `load`
+asserts that `_restore` left the estimator fitted; removing that assertion
+changes nothing, because every `_restore` in the package sets the flag — and the
+mutation that makes one *forget* it (P10) is caught anyway, by `transform`'s own
+`_check_fitted`. So the assertion's only effect is **which message the caller
+sees and when**: a load-time refusal naming the cause, rather than a
+"not fitted" from `transform` three calls later. Recorded as equivalent with the
+mechanism, and kept for that reason — the same shape as [K74]'s `clone()` dict
+copy and [K70]'s empty-cluster relocation.

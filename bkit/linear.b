@@ -176,6 +176,27 @@ class _LinearModel extends Estimator {
         return $A;
     }
 
+    // ONE PAIR FOR SIX MODELS. LinearRegression, Ridge, ElasticNet, Lasso and
+    // both SGD models all reduce to coef_, intercept_ and the feature count;
+    // n_iter_ and converged_ are not needed to PREDICT, and are saved anyway
+    // because they are what a reader inspects to decide whether to trust the
+    // model -- a reloaded ElasticNet that had not converged should still say so
+    // ([K33]'s warning is about exactly that).
+    def _state() {
+        return {"arrays": {"coef": this.coef_},
+                "spec":   {"intercept": this.intercept_, "nfeat": this.nfeat_,
+                           "n_iter": this.n_iter_, "converged": this.converged_}};
+    }
+    def _restore($arrays, $spec) {
+        this.coef_      = $arrays["coef"];
+        this.intercept_ = $spec.intercept;
+        this.nfeat_     = $spec.nfeat;
+        this.n_iter_    = $spec.n_iter;
+        this.converged_ = $spec.converged;
+        this.fitted_    = true;
+        return this;
+    }
+
     def predict($X) {
         $A = this._prep_predict($X, this.name_ + ".predict");
         return nd_add(nd_matmul($A, this.coef_), this.intercept_, null);
@@ -557,6 +578,24 @@ class _LogisticRegression extends Estimator {
     }
 
     // (n, rows) raw decision values -- one column per binary fit.
+    // W_ is (k, p[+1]) -- ONE ROW PER BINARY FIT, so a multiclass model's
+    // intercept lives inside it rather than beside it. Saving the matrix whole
+    // keeps the one-vs-rest layout the loader's problem for exactly zero lines.
+    def _state() {
+        return {"arrays": {"W": this.W_, "classes": this.classes_},
+                "spec":   {"nfeat": this.nfeat_, "n_iter": this.n_iter_,
+                           "converged": this.converged_}};
+    }
+    def _restore($arrays, $spec) {
+        this.W_         = $arrays["W"];
+        this.classes_   = $arrays["classes"];
+        this.nfeat_     = $spec.nfeat;
+        this.n_iter_    = $spec.n_iter;
+        this.converged_ = $spec.converged;
+        this.fitted_    = true;
+        return this;
+    }
+
     def decision_function($X) {
         $Xd = this._design($X, "LogisticRegression.decision_function");
         return nd_matmul($Xd, nd_T(this.W_));
@@ -826,6 +865,28 @@ class _SGDClassifier extends _SGDBase {
         // fit against 0/1, so the loss above is the logistic one
         $z = nd_astype(nd_equal($v, nd_get($classes, 1), null), "f64");
         return this._run($X, $z, $who, false);
+    }
+
+    // SGDClassifier adds the class labels to what _LinearModel saves, and
+    // overriding is better than widening the shared pair: the regressor has no
+    // classes_, so a shared implementation would have to write a null and the
+    // loader would have to tell "a classifier with no classes" apart from "a
+    // regressor" -- which is the kind of distinction that stops being made.
+    def _state() {
+        $st = {"arrays": {"coef": this.coef_, "classes": this.classes_},
+               "spec":   {"intercept": this.intercept_, "nfeat": this.nfeat_,
+                          "n_iter": this.n_iter_, "converged": this.converged_}};
+        return $st;
+    }
+    def _restore($arrays, $spec) {
+        this.coef_      = $arrays["coef"];
+        this.classes_   = $arrays["classes"];
+        this.intercept_ = $spec.intercept;
+        this.nfeat_     = $spec.nfeat;
+        this.n_iter_    = $spec.n_iter;
+        this.converged_ = $spec.converged;
+        this.fitted_    = true;
+        return this;
     }
 
     def decision_function($X) {

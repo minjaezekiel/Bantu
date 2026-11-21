@@ -153,6 +153,33 @@ def _copy_list($l) {
     return $out;
 }
 
+// ── packing a LIST of arrays ────────────────────────────────────────────────
+// The container holds NAMED arrays, so a list of them -- the encoders' per
+// column category arrays -- is written as "<prefix>0".."<prefix>N" with its
+// length in the spec. The length has to be in the spec rather than inferred
+// from which keys happen to exist, because inferring it would silently accept
+// a file with a gap in the middle.
+def _packList($prefix, $lst) {
+    $d = {};
+    $i = 0;
+    while ($i < len($lst)) { $d[$prefix + str($i)] = $lst[$i]; $i = $i + 1; }
+    return $d;
+}
+def _unpackList($arrays, $prefix, $n, $who) {
+    $out = [];
+    $i = 0;
+    while ($i < $n) {
+        $k = $prefix + str($i);
+        if ($arrays[$k] == null) {
+            throw $who + ": the file is missing array '" + $k + "', one of "
+                  + str($n) + " its header says it has";
+        }
+        append($out, $arrays[$k]);
+        $i = $i + 1;
+    }
+    return $out;
+}
+
 // ── _ScalerBase ─────────────────────────────────────────────────────────────
 // transform, inverse_transform, the guard and the NaN rule, written ONCE for
 // four scalers (K11). Each subclass computes `center_` and `scale_` in `fit`
@@ -174,6 +201,21 @@ class _ScalerBase extends Estimator {
         this.center_ = $center;
         this.scale_  = _safe_scale($scale);
         this.nfeat_  = $nfeat;
+        this.fitted_ = true;
+        return this;
+    }
+
+    // ONE PAIR FOR FOUR SCALERS, for the same reason `transform` is shared
+    // ([K11]): every one of them is exactly `center_`, `scale_` and a feature
+    // count, and the subclass differs only in how `fit` computes the first two.
+    def _state() {
+        return {"arrays": {"center": this.center_, "scale": this.scale_},
+                "spec":   {"nfeat": this.nfeat_}};
+    }
+    def _restore($arrays, $spec) {
+        this.center_ = $arrays["center"];
+        this.scale_  = $arrays["scale"];
+        this.nfeat_  = $spec.nfeat;
         this.fitted_ = true;
         return this;
     }
@@ -354,6 +396,17 @@ class _Normalizer extends Estimator {
         this.fitted_ = true;
         return this;
     }
+    // Nothing is learned here -- `norm` / `threshold` are parameters, and
+    // get_params carries them -- so the only fitted state is the feature count
+    // the transform guard checks against. Which still has to be saved: without
+    // it a reloaded transformer would accept any width ([K12]).
+    def _state() { return {"arrays": {}, "spec": {"nfeat": this.nfeat_}}; }
+    def _restore($arrays, $spec) {
+        this.nfeat_  = $spec.nfeat;
+        this.fitted_ = true;
+        return this;
+    }
+
     def transform($X) {
         $who = "Normalizer.transform";
         this._check_fitted($who);
@@ -392,6 +445,17 @@ class _Binarizer extends Estimator {
         this.fitted_ = true;
         return this;
     }
+    // Nothing is learned here -- `norm` / `threshold` are parameters, and
+    // get_params carries them -- so the only fitted state is the feature count
+    // the transform guard checks against. Which still has to be saved: without
+    // it a reloaded transformer would accept any width ([K12]).
+    def _state() { return {"arrays": {}, "spec": {"nfeat": this.nfeat_}}; }
+    def _restore($arrays, $spec) {
+        this.nfeat_  = $spec.nfeat;
+        this.fitted_ = true;
+        return this;
+    }
+
     def transform($X) {
         $who = "Binarizer.transform";
         this._check_fitted($who);
@@ -477,6 +541,18 @@ class _OrdinalEncoder extends Estimator {
         this.fitted_ = true;
         return this;
     }
+    def _state() {
+        return {"arrays": _packList("cat", this.cats_),
+                "spec":   {"nfeat": this.nfeat_, "ncats": len(this.cats_)}};
+    }
+    def _restore($arrays, $spec) {
+        this.cats_   = _unpackList($arrays, "cat", $spec.ncats,
+                                   "OrdinalEncoder._restore");
+        this.nfeat_  = $spec.nfeat;
+        this.fitted_ = true;
+        return this;
+    }
+
     def transform($X) {
         $who = "OrdinalEncoder.transform";
         this._check_fitted($who);
@@ -589,6 +665,26 @@ class _OneHotEncoder extends Estimator {
         this.fitted_ = true;
         return this;
     }
+    def _state() {
+        // nout_ is a LEARNED output width, not a parameter -- it is the sum of
+        // the per-column category counts, minus the drops. It could be
+        // recomputed from cats_, and is saved instead: a recomputation is a
+        // second implementation of the drop rule, and the two would disagree
+        // the first time that rule changed ([K6] makes the same call for
+        // ColumnTransformer's learned widths).
+        return {"arrays": _packList("cat", this.cats_),
+                "spec":   {"nfeat": this.nfeat_, "ncats": len(this.cats_),
+                           "nout": this.nout_}};
+    }
+    def _restore($arrays, $spec) {
+        this.cats_   = _unpackList($arrays, "cat", $spec.ncats,
+                                   "OneHotEncoder._restore");
+        this.nfeat_  = $spec.nfeat;
+        this.nout_   = $spec.nout;
+        this.fitted_ = true;
+        return this;
+    }
+
     def transform($X) {
         $who = "OneHotEncoder.transform";
         this._check_fitted($who);
@@ -674,6 +770,15 @@ class _LabelEncoder extends Estimator {
         this.fitted_  = true;
         return this;
     }
+    def _state() {
+        return {"arrays": {"classes": this.classes_}, "spec": {}};
+    }
+    def _restore($arrays, $spec) {
+        this.classes_ = $arrays["classes"];
+        this.fitted_  = true;
+        return this;
+    }
+
     def transform($y) {
         $who = "LabelEncoder.transform";
         this._check_fitted($who);
@@ -794,6 +899,17 @@ class _SimpleImputer extends Estimator {
         return this;
     }
 
+    def _state() {
+        return {"arrays": {"stats": this.stats_},
+                "spec":   {"nfeat": this.nfeat_}};
+    }
+    def _restore($arrays, $spec) {
+        this.stats_  = $arrays["stats"];
+        this.nfeat_  = $spec.nfeat;
+        this.fitted_ = true;
+        return this;
+    }
+
     def transform($X) {
         $who = "SimpleImputer.transform";
         this._check_fitted($who);
@@ -849,6 +965,23 @@ class _PolynomialFeatures extends Estimator {
                                      this.params_.interaction_only,
                                      this.params_.include_bias);
         this.nfeat_  = $d;
+        this.fitted_ = true;
+        return this;
+    }
+
+    def _state() {
+        // combos_ is a list of lists of column indices -- integers, so it goes
+        // in the JSON spec rather than the payload. It is deterministic from
+        // (nfeat, degree, interaction_only, include_bias) and could be rebuilt,
+        // and is saved anyway for the same reason nout_ above is: rebuilding it
+        // is a second implementation of the enumeration ORDER, which is the one
+        // thing about this transformer that callers depend on ([§3.8]).
+        return {"arrays": {},
+                "spec":   {"nfeat": this.nfeat_, "combos": this.combos_}};
+    }
+    def _restore($arrays, $spec) {
+        this.nfeat_  = $spec.nfeat;
+        this.combos_ = $spec.combos;
         this.fitted_ = true;
         return this;
     }

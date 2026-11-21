@@ -387,8 +387,33 @@ Design in [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) §11,
 written before any of it.
 
 ## Phase K11 — `persist.b`
+
 `.btsd` with `kind: "bkit.estimator"` ([C3]). **A loaded model predicts
 bit-identically to the model that was saved.**
+
+| Item | How | Status |
+|---|---|---|
+| the container is **btorch's, extended** | [C3] says the twelve load-failure messages should not be written thrice, so `btorch/serialize.b` gains an optional `kind` and `spec` and `bkit` reuses it. A file written without `kind` reads as `"btorch.module"`, so every checkpoint predating the field stays loadable and the format version does not move | [x] |
+| `persist.b` is the only file that knows `btorch` exists | so `btorch` is an **optionalDependency**, exactly as `arctic` is for `compose.b` ([K37]). Includes are per-file, so a user who never imports `persist.b` never loads an autograd engine | [x] |
+| the state contract | `_state()` / `_restore()` per estimator, because Bantu has **no field enumeration** — measured, `keys(obj)` returns `[]` — so a reflective dump is impossible, not merely unwise. Parameters are *not* in it: `get_params`/`set_params` already carry them uniformly | [x] |
+| the registry is the **coverage list** | 37 zero-argument factories, and the test asserts every registered name has a round-trip case. Zero-argument because the 37 constructors disagree about their shape, and a signature-matched table would be 37 chances to transpose two parameters in the one path whose job is fidelity | [x] |
+| **the JSON header was lossy, and fixing it came first** | `json.stringify` wrote non-integral doubles at **six significant digits**, integral doubles above 2^63 through an undefined `(long long)` cast, and `NaN`/`inf` as text JSON has no syntax for — while `json.parse` returned `null` for any subnormal. A `tol` of 1e-9 would have come back a different number ([K77]) | [x] |
+| part 1: preprocess + linear | 18 estimators, 19 round trips, all **bit-identical**. One pair on `_ScalerBase` covers four scalers; one on `_LinearModel` covers six models | [x] |
+| part 2: trees, ensembles | the node array, bin edges and the objective name; many trees means a list of arrays, so the spec carries the count | [ ] |
+| part 3: decompose, cluster, neighbours | `PCA`'s **resolved** `n_components_` ([§10.3]), `GaussianMixture`'s list of covariances, and kNN — the first payload whose size is the **dataset's** rather than the model's | [ ] |
+| the composites | `Pipeline` and `ColumnTransformer` save their children's states recursively: spec-within-spec, arrays namespaced by step | [ ] |
+
+**Part 1 is done**, gated by `tests/bkit_persist_test.b` (**55 assertions**)
+behind a battery of **23 mutations, 22 caught, 1 equivalent** ([K77]) — where
+**six of the first seven survivors shared one cause**: `raises()` checks that
+something threw, not *which* guard fired. Removing the unfitted-save check left
+`_state` to blow up on a null array; removing the length check left the digest
+to catch the truncation and call it corruption; removing the kind check left a
+missing file to be missing. Every one of those assertions passed for the wrong
+reason, which is [K74]'s lesson applied to the test *helper* rather than to a
+fixture.
+
+Design in [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) §12.
 
 ## Phase K12 — The package, docs, samples, gates
 `package.json` (with the `bantu` engine floor), `docs/bkit.md`,
@@ -411,30 +436,24 @@ Datasets fetched and SHA-256 verified, **never committed** — the method
 
 ## Where to resume
 
-**K0–K10 are done. Next is K11 — `persist.b`:** `.btsd` with
-`kind: "bkit.estimator"` ([C3]), reusing btorch's container, its single SHA-256
-and its twelve load-failure messages rather than writing a second idea of them.
-**The gate is bit-identity**: a loaded model must predict *bit-identically* to
-the model that was saved, on the same input — the same gate btorch's checkpoint
-already meets, and the reason its MNIST numbers are quoted from a reloaded
-checkpoint rather than from memory.
+**K0–K10 are done, and K11's part 1 (preprocess + linear) with them. Next is
+K11 part 2: trees and ensembles**, then part 3 (decompose, cluster, neighbours)
+and the composites. Each part adds its `_state`/`_restore` pairs *and* its
+registry entries in the same commit, because `persist.b`'s registry is the
+coverage list that `tests/bkit_persist_test.b` asserts against — a registered
+estimator with no round-trip case fails, which is the point.
 
-**What K11 has to cover, and where the payloads differ.** The protocol now has
-**eighteen** estimator families, and their state is not one shape: a GBDT or
-forest is a node array plus bin edges plus an objective name; a scaler is two
-vectors; PCA is a component matrix with a resolved `n_components_` that is *not*
-the requested one ([§10.3]); kNN stores **the training data itself**, which is
-the first payload whose size is the dataset's rather than the model's; naive
-Bayes is per-class parameter matrices plus a prior; `LinearSVC` is coefficients
-plus an intercept. One container, one header `kind`, different bodies.
-
-**Two things K11 should not rediscover.** `tests/bkit_protocol_test.b`'s 78
-registry entries already enumerate every estimator in every mode, so the
-round-trip gate should be **table-driven over that same list** rather than a
-hand-written set that will drift from it — a protocol with eighteen implementers
-fragments silently, which is why tier 3 exists. And `set_params` invalidates the
-fit ([K68]), so a loaded model must come back **fitted** without having gone
-through `set_params` — the one path in `base.b` that would quietly undo a load.
+**Three things the later parts should not rediscover.** A list of arrays is
+written as `<prefix>0..<prefix>N` with its **length in the spec**, via
+`preprocess.b`'s `_packList`/`_unpackList`: inferring the length from which keys
+happen to exist would silently accept a file with a gap in the middle. A
+*learned* quantity that could be recomputed is **saved anyway** — `nout_`,
+`combos_` — because recomputing it is a second implementation of the rule that
+produced it, and the two diverge the first time that rule changes ([K6] makes
+the same call for `ColumnTransformer`'s widths). And the round trip must cover
+the **whole surface**, not just `transform`: a mutation that stopped saving
+`OneHotEncoder`'s learned output width survived every `transform` assertion,
+because only `inverse_transform` reads it.
 
 **K0–K7 are done, and K8's boosters are done; the forests are what remains of K8.** It inherits
 a split finder that has already been checked against an independent criterion
@@ -455,15 +474,15 @@ objectives and early stopping — not split finding.
    both histograms required to choose an identical split.
 
 `base.b` is 391 lines, `preprocess.b` 1,011, `selection.b` 1,051, `metrics.b` 695,
-`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271, `cluster.b` 779 and `neighbors.b` 1,140, over the
+`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271, `cluster.b` 779, `neighbors.b` 1,140 and `persist.b` 240, over the
 `tree_` family in `bantu-src/compiler/src/tree_native.hpp`;
 `tests/bkit_base_test.b` is 61 assertions,
 `tests/bkit_preprocess_test.b` 174, `tests/bkit_selection_test.b`
 117, `tests/bkit_metrics_test.b` 123, `tests/bkit_linear_test.b` 135,
 `tests/bkit_compose_test.b` 77, `tests/bkit_tree_test.b` 229,
 `tests/bkit_ensemble_test.b` 210, `tests/bkit_decompose_test.b` 44,
-`tests/bkit_cluster_test.b` 143, `tests/bkit_neighbors_test.b` 192 and
-`tests/bkit_protocol_test.b` 78 registry entries — **1,597 assertions**, all
+`tests/bkit_cluster_test.b` 143, `tests/bkit_neighbors_test.b` 192, `tests/bkit_persist_test.b` 55 and
+`tests/bkit_protocol_test.b` 78 registry entries — **1,652 assertions**, all
 green. Read
 [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) first, then
 [`DECISIONS.md`](DECISIONS.md).

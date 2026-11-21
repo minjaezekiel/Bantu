@@ -1521,3 +1521,107 @@ was the same mistake, a fixture on which the right answer and the wrong answer
 are the same number, and two of §11's own numeric claims were corrected against
 measurement rather than left standing. The whole bkit suite: **1,597 assertions,
 all green.**
+
+## Phase K11 (part 1) — `persist.b`: `.btsd`, and a JSON header that was lossy
+
+Machine: 12 hardware threads, f64, numba's default 1 thread.
+
+- **[design]** `docs/bkit-architecture.md` **§12**, written before the code and
+  covering all of K11: the container, the state contract, the header, the gate,
+  and what each family's payload differs in.
+- **[feature]** `persist.save($est, $path)`, `persist.load($path)`,
+  `persist.peek($path)` and `persist.known()`. `.btsd` with
+  `kind: "bkit.estimator"`.
+- **[design] The container is btorch's, extended — not a second one.** [C3] is
+  explicit that the twelve load-failure messages should not be written thrice,
+  and `btorch/serialize.b` has them plus the magic, the version gate, the length
+  check and the SHA-256 — and already accepts a **dict of arrays**, which is
+  what an estimator's state reduces to. It gains an optional `kind` and `spec`;
+  **a file written without `kind` reads as `"btorch.module"`**, so every
+  checkpoint predating the field stays loadable and the format version does not
+  move.
+- **[design]** `persist.b` is the **only file in `bkit` that knows `btorch`
+  exists**, so `btorch` is an `optionalDependency` — exactly the treatment
+  `arctic` gets for `compose.b` ([K37]). Includes are per-file, so a user who
+  never imports `persist.b` never loads an autograd engine.
+- **[design] There is no reflection in Bantu, so each estimator declares its own
+  state** — measured, not assumed: `keys(obj)` on an instance returns `[]` and
+  `str(obj)` is `<instance>`. `_state()` / `_restore()`, with **parameters
+  excluded**: `get_params`/`set_params` already carry them uniformly, so
+  `_state` holds only *fitted* state. One pair on `_ScalerBase` covers all four
+  scalers; one on `_LinearModel` covers six models.
+- **[design] The registry is 37 ZERO-ARGUMENT factories**, because the
+  constructors in this package disagree about their shape — some take a dict,
+  some eight positional arguments, some none — and a signature-matched table
+  would be 37 chances to transpose two parameters in the one code path whose job
+  is fidelity. Missing arguments arrive as `null`, so a bare call gives
+  defaults, and `load` replays the saved dict through `set_params` — which also
+  **re-validates** every value ([K68]), so a hand-edited header cannot produce
+  an estimator no constructor could have made.
+- **[docs] §12.5 first said the opposite, and the registry is why.** It
+  concluded from "`set_params` invalidates the fit" that the factory should take
+  the parameter dict directly. The better answer is to use `set_params` and
+  **assert the order**: `_restore` must run after it, so `load` checks
+  `fitted()` and fails there rather than returning a model that silently
+  refuses to predict. The fix for order-dependence is to make the dependence
+  *checked*, not to design it away at the cost of 37 hand-written signatures.
+- **[bug fix] THE JSON HEADER WAS LOSSY, and fixing it was the first act of this
+  phase** (K77). `json.stringify` wrote non-integral doubles at **six
+  significant digits** (`1/3` → `0.333333`), integral doubles above 2^63 through
+  an **undefined** `(long long)` cast (`DBL_MAX` → `-9223372036854775808`), and
+  `NaN`/`inf` as platform text that is not JSON at all; `json.parse` returned
+  **`null`** for any subnormal, because `std::stod` throws on `strtod`'s
+  `ERANGE`. A `var_smoothing` of 1e-9, a `tol` of 1e-9, an `alpha` of 1/3 would
+  each have reloaded as a **different number**, and `predict` would then have
+  been bit-identical to nothing. Fixed at the root in the interpreter, with
+  `tests/lang_json_test.b` (34 assertions) as the gate — and the whole language
+  benefits, since the ORM, the HTTP layer and the PWA payloads were all paying
+  it.
+- **[bug fix] A name collision made every file claim to be a `"param"`** (K77).
+  The new `kind` parameter landed in a function whose entry loop already did
+  `$kind = $entries[$i][2]`. One namespace, no shadowing warning. The
+  bit-identity gate caught it on the first round trip, which is the argument for
+  gating against a real *load* rather than an inspection of the bytes.
+- **[bug fix] `tests/btorch_data_test.b` wrote to a session-specific scratchpad
+  path** — `/private/tmp/claude-501/.../8c425240-.../scratchpad`, a directory
+  belonging to one machine and one session. A committed test that writes to a
+  path only its author has is a test that passes for its author alone. Now
+  `/tmp` with a distinct prefix, as `bkit_persist_test.b` is.
+- **[test] 23 mutations, 22 caught, 1 equivalent** — but **16 of the first 23**,
+  and **six of the seven survivors had one cause** (K78): `raises()` passes when
+  the function throws *anything*. Removing the unfitted-save check left `_state`
+  to blow up on a null array; removing the length check left the **digest** to
+  catch the truncation and call it corruption; removing the `kind` check left a
+  missing file to be missing; removing the registry check changed nothing,
+  because the negative case called itself `"Ridge"`, which *is* registered. The
+  fix is `raisesWith($fn, $needle, $name)`, asserting **which** refusal fired —
+  [K74]'s lesson applied to the test *helper* rather than to a fixture.
+- **[test] The seventh survivor needed the other half of the lesson: a round
+  trip has to cover the whole surface.** `OneHotEncoder.nout_` is a width
+  learned at fit and read **only by `inverse_transform`**, so a
+  `transform`-only gate could never see it. The test now round-trips the
+  inverse *and* asserts the reloaded encoder still refuses the wrong width —
+  because "the inverse agrees" would also hold if the width had reloaded as zero
+  and stopped guarding anything.
+- **[design] A learned quantity that could be recomputed is saved anyway.**
+  `nout_` and `combos_` are both derivable at load; rebuilding them is a
+  *second implementation* of the drop rule and the enumeration order, and the
+  two diverge the first time either changes ([K6] made the same call for
+  `ColumnTransformer`'s widths).
+- **[test]** The post-load `fitted()` assertion is recorded as **equivalent**
+  with the mechanism rather than defended: every `_restore` sets the flag, and
+  the mutation that makes one forget is caught anyway by `transform`'s own
+  `_check_fitted`. Its only effect is *which* message the caller sees and
+  *when* — a load-time refusal naming the cause. Kept for that, like [K74]'s
+  `clone()` copy and [K70]'s relocation.
+- **[test]** `tests/bkit_persist_test.b` — **55 assertions**: 19 round trips all
+  **bit-identical** (`nd_tobytes` compared as bytes, never a tolerance), float
+  parameters exact to the bit, `peek` without reconstructing, truncation and
+  corruption distinguished *by message*, a spec version from the future refused
+  on a fixture that is byte-for-byte the same length so neither the header
+  length nor the digest can be what rejects it, a `btorch.module` file refused
+  by kind, and **the registry asserted to be the coverage list** — a registered
+  estimator with no round-trip case fails.
+
+**K11 part 1 is complete.** `persist.b` is 240 lines, 18 estimators registered.
+The whole bkit suite: **1,652 assertions, all green.**

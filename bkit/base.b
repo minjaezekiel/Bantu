@@ -134,6 +134,33 @@ class Estimator {
     def clone()        { throw this.name_ + ".clone is not implemented -- every "
                                + "estimator writes its own (DECISIONS K3)"; }
 
+    // ── the persistence contract ([§12.2]) ──────────────────────────────────
+    // `_state()` returns {"arrays": {name -> ndarray}, "spec": {JSON-able}} and
+    // `_restore($arrays, $spec)` puts a freshly constructed estimator back into
+    // that state AND sets fitted_.
+    //
+    // PARAMETERS ARE NOT PART OF IT: get_params()/set_params() already carry
+    // them, uniformly, for every estimator -- so `_state` holds only FITTED
+    // state, which is what keeps each implementation to a few lines.
+    //
+    // These raise BY NAME rather than returning empty, for the reason every
+    // other unimplemented method here does: an estimator that silently saved
+    // nothing would reload as a model that predicts from uninitialised state,
+    // which is the one failure mode persistence exists to prevent.
+    //
+    // A reflective default is not an option: Bantu exposes no field
+    // enumeration on an instance -- measured, keys(obj) returns [] and
+    // str(obj) is "<instance>" -- so there is nothing for a generic
+    // implementation to walk.
+    def _state()       { throw this.name_ + "._state is not implemented, so it "
+                               + "cannot be saved -- every estimator declares "
+                               + "its own fitted state ([§12.2])"; }
+    def _restore($arrays, $spec) {
+        throw this.name_ + "._restore is not implemented, so it cannot be "
+              + "loaded -- it is the method that must set fitted_, and it must "
+              + "run after set_params, which clears it ([K68])";
+    }
+
     // ── provided, in terms of `this` ────────────────────────────────────────
     // A COPY, not the live dict. It used to return `this.params_` itself, and
     // Bantu hands dicts over by reference, so the estimator's own parameters

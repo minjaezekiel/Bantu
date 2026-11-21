@@ -102,9 +102,31 @@ def _entriesOf($obj) {
 }
 
 // ── save ───────────────────────────────────────────────────────────────────
-def save($obj, $path) {
+// `kind` and `spec` are optional and exist for the ecosystem's one-container
+// contract ([C3]): one `.btsd`, one integrity story, one set of load-failure
+// messages, with a `kind` field saying which package wrote the file and a
+// per-kind `spec` object for whatever that package's state needs that is not an
+// array. `bkit`'s estimators are the first caller ([bkit §12.1]); they pass
+// "bkit.estimator" and a spec holding each estimator's name, parameters and
+// resolved counts.
+//
+// BOTH DEFAULT TO ABSENT, and a file written without `kind` LOADS AS
+// "btorch.module". That is what keeps every checkpoint written before this
+// change readable, and it is why the format version does not move: a header
+// field that old readers ignore and new readers default is not a breaking
+// change, and bumping the version would make this reader refuse its own
+// predecessor's files for no reason.
+def save($obj, $path, $kind, $spec) {
     _need();
     if (type($path) != "string") { throw "btorch.serialize.save(obj, path): path must be a string"; }
+    if ($kind != null && type($kind) != "string") {
+        throw "btorch.serialize.save: kind must be a string or null, got "
+            + type($kind);
+    }
+    if ($spec != null && type($spec) != "dict") {
+        throw "btorch.serialize.save: spec must be a dict or null, got "
+            + type($spec);
+    }
     $entries = _entriesOf($obj);
 
     $meta = [];
@@ -113,12 +135,16 @@ def save($obj, $path) {
     while ($i < len($entries)) {
         $name = $entries[$i][0];
         $arr = $entries[$i][1];
-        $kind = $entries[$i][2];
+        // NOT `$kind`: that is this function's parameter, holding the FILE's
+        // kind, and reusing the name here silently overwrote it with the last
+        // entry's -- so every file claimed to be a "param". One namespace, and
+        // a loop variable will take a parameter's name without complaint.
+        $entryKind = $entries[$i][2];
         $dt = nd_dtype($arr);
         $bytes = nd_tobytes($arr, _elemFor($dt));
         push($meta, {
             "name": $name,
-            "kind": $kind,
+            "kind": $entryKind,
             "dtype": $dt,
             "shape": nd_shape($arr),
             "nbytes": len($bytes)
@@ -127,12 +153,16 @@ def save($obj, $path) {
         $i = $i + 1;
     }
 
-    $header = json.stringify({
+    $hdr = {
         "version": $_BTSD.version,
+        "kind": "btorch.module",
         "entries": $meta,
         "payload_bytes": len($payload),
         "payload_sha256": native_sha256($payload)
-    });
+    };
+    if ($kind != null) { $hdr["kind"] = $kind; }
+    if ($spec != null) { $hdr["spec"] = $spec; }
+    $header = json.stringify($hdr);
 
     $blob = $_BTSD.magic + _u32($_BTSD.version) + _u32(len($header)) + $header + $payload;
     writefile($path, $blob, "wb");
@@ -255,11 +285,20 @@ def load($path) {
             + " payload bytes that no entry accounts for -- the header and the "
             + "payload disagree";
     }
-    return {"entries": $out, "kinds": $kinds, "version": $ver, "order": $order};
+    // `kind` and `spec` come back for [C3]'s sake. A file older than that field
+    // reports "btorch.module", which is what it was, rather than null -- a
+    // caller checking the kind should not have to know which release wrote the
+    // file it is reading.
+    $kindRead = $header.kind;
+    if (type($kindRead) != "string") { $kindRead = "btorch.module"; }
+    $specRead = $header.spec;
+    if (type($specRead) != "dict") { $specRead = null; }
+    return {"entries": $out, "kinds": $kinds, "version": $ver, "order": $order,
+            "kind": $kindRead, "spec": $specRead};
 }
 
 // ── the convenience pair ───────────────────────────────────────────────────
-def save_model($module, $path) { return save($module, $path); }
+def save_model($module, $path) { return save($module, $path, null, null); }
 
 // Loads parameters AND buffers into an existing module, in place, so an
 // optimizer already holding those tensors keeps pointing at the right ones.

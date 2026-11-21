@@ -61,7 +61,12 @@ def saysThat($fn, $needle, $name) {
 }
 def sc($x) { return nd_get(nd_reshape($x, [1]), [0]); }
 
-$TMP = "/private/tmp/claude-501/-Users-kodeuni-Desktop-projects-2026-2027-Bantu/8c425240-6e69-48b2-897f-bf5b99d23526/scratchpad";
+// /tmp, not a session-specific scratchpad. This used to point at
+// /private/tmp/claude-501/.../8c425240-.../scratchpad -- a directory belonging
+// to one machine and one session, which existed when the test was written and
+// exists nowhere else. A committed test that writes to a path only its author
+// has is a test that passes for its author alone.
+$TMP = "/tmp";
 
 print("========================================");
 print("  PHASE 6 — TensorDataset");
@@ -262,7 +267,7 @@ print("========================================");
 print("  PHASE 7 — save / load");
 print("========================================");
 
-$P = $TMP + "/sd_test.btsd";
+$P = $TMP + "/btorch_data_sd_test.btsd";
 bt.manual_seed(3);
 $m = nn.Sequential([nn.Linear(4, 3, null), nn.BatchNorm1d(3, null, null),
                     nn.ReLU(), nn.Linear(3, 2, null)]);
@@ -293,15 +298,15 @@ ok($allexact, "every saved array comes back bit-identical (not merely close)");
 // The hard case: a value that only survives if the encoding is binary. str()
 // gives six significant digits, so a text format loses this at the 7th.
 $fussy = {"a": nd([0.1234567890123456789, 1e-300, 1e300, 0.0 - 0.0], "f64")};
-ser.save($fussy, $TMP + "/fussy.btsd");
-ok(nd_array_equal(ser.load($TMP + "/fussy.btsd").entries["a"], $fussy.a),
+ser.save($fussy, $TMP + "/btorch_data_fussy.btsd");
+ok(nd_array_equal(ser.load($TMP + "/btorch_data_fussy.btsd").entries["a"], $fussy.a),
    "a 17-digit double, 1e-300, 1e300 and -0.0 all survive exactly");
 // Every dtype numba has.
 $dts = {"f": nd([1.5, 0 - 2.5], "f64"),
         "i": nd([1, 0 - 7, 9007199254740993], "i64"),
         "b": nd([true, false, true], "bool")};
-ser.save($dts, $TMP + "/dts.btsd");
-$back = ser.load($TMP + "/dts.btsd").entries;
+ser.save($dts, $TMP + "/btorch_data_dts.btsd");
+$back = ser.load($TMP + "/btorch_data_dts.btsd").entries;
 ok(nd_array_equal($back.f, $dts.f) && nd_dtype($back.f) == "f64", "f64 round-trips, dtype included");
 ok(nd_array_equal($back.i, $dts.i) && nd_dtype($back.i) == "i64",
    "i64 round-trips exactly, INCLUDING a value above 2^53");
@@ -309,15 +314,15 @@ ok(nd_array_equal($back.b, $dts.b) && nd_dtype($back.b) == "bool", "bool round-t
 // Shapes, including the awkward ones.
 $shapes = {"s0": nd_zeros([0], "f64"), "s1": nd_zeros([1], "f64"),
            "s3": nd_random_normal([2, 3, 4]), "s4": nd_zeros([1, 1, 1, 1], "f64")};
-ser.save($shapes, $TMP + "/shapes.btsd");
-$sback = ser.load($TMP + "/shapes.btsd").entries;
+ser.save($shapes, $TMP + "/btorch_data_shapes.btsd");
+$sback = ser.load($TMP + "/btorch_data_shapes.btsd").entries;
 ok(nd_shape($sback.s0) == [0], "a length-0 array keeps its shape");
 ok(nd_shape($sback.s3) == [2, 3, 4] && nd_array_equal($sback.s3, $shapes.s3), "a 3-d array round-trips");
 ok(nd_shape($sback.s4) == [1, 1, 1, 1], "and a 4-d one of all-1s");
 // A strided view is written in LOGICAL order, so it comes back as it looked.
 $strided = {"v": nd_slice(nd_reshape(nd_astype(nd_arange(0.0, 12.0, null), "f64"), [6, 2]), [[0, 6, 2]])};
-ser.save($strided, $TMP + "/strided.btsd");
-ok(nd_array_equal(ser.load($TMP + "/strided.btsd").entries["v"], $strided.v),
+ser.save($strided, $TMP + "/btorch_data_strided.btsd");
+ok(nd_array_equal(ser.load($TMP + "/btorch_data_strided.btsd").entries["v"], $strided.v),
    "a strided view saves what it LOOKS like, not its buffer");
 
 print("");
@@ -366,8 +371,8 @@ while ($step < 3) {
     $opt.step();
     $step = $step + 1;
 }
-ser.save($om, $TMP + "/opt.btsd");
-ser.load_model($om, $TMP + "/opt.btsd");
+ser.save($om, $TMP + "/btorch_data_opt.btsd");
+ser.load_model($om, $TMP + "/btorch_data_opt.btsd");
 $opt.zero_grad();
 nn.mse_loss($om.forward($ox), $oy, null).backward(null);
 $opt.step();
@@ -376,14 +381,14 @@ ok(true, "a step after a load does not throw -- the optimizer's state still matc
 print("");
 print("== a dict of tensors, not just a Module ==");
 $d = {"w": bt.tensor([[1.0, 2.0]], false), "b": nd([3.0], "f64"), "l": [4.0, 5.0]};
-ser.save($d, $TMP + "/dict.btsd");
-$dback = ser.load($TMP + "/dict.btsd").entries;
+ser.save($d, $TMP + "/btorch_data_dict.btsd");
+$dback = ser.load($TMP + "/btorch_data_dict.btsd").entries;
 eqL(nd_to_list($dback.w), [[1.0, 2.0]], "a Tensor in a dict saves");
 eqL(nd_to_list($dback.b), [3.0], "a raw array too");
 eqL(nd_to_list($dback.l), [4.0, 5.0], "and a plain list is wrapped");
-raises(def() { return ser.save({"bad": "a string"}, $TMP + "/x.btsd"); },
+raises(def() { return ser.save({"bad": "a string"}, $TMP + "/btorch_data_x.btsd"); },
        "a dict holding something that is not a tensor raises");
-raises(def() { return ser.save(42, $TMP + "/x.btsd"); }, "saving a number raises");
+raises(def() { return ser.save(42, $TMP + "/btorch_data_x.btsd"); }, "saving a number raises");
 raises(def() { return ser.save($d, 42); },               "a non-string path raises");
 
 print("");
@@ -397,20 +402,20 @@ $good = readfile($P, "rb");
 def byteAt($v) { return nd_tobytes(nd([$v], "i64"), "u8"); }
 def writeRaw($path, $s) { writefile($path, $s, "wb"); return $path; }
 
-saysThat(def() { return ser.load($TMP + "/does_not_exist.btsd"); }, "no such file",
+saysThat(def() { return ser.load($TMP + "/btorch_data_does_not_exist.btsd"); }, "no such file",
          "a missing file raises and names the path");
-saysThat(def() { return ser.load(writeRaw($TMP + "/short.btsd", "BTSD")); }, "too short",
+saysThat(def() { return ser.load(writeRaw($TMP + "/btorch_data_short.btsd", "BTSD")); }, "too short",
          "a file shorter than the header raises");
-saysThat(def() { return ser.load(writeRaw($TMP + "/empty.btsd", "")); }, "too short",
+saysThat(def() { return ser.load(writeRaw($TMP + "/btorch_data_empty.btsd", "")); }, "too short",
          "an empty file raises");
-saysThat(def() { return ser.load(writeRaw($TMP + "/magic.btsd", "XXXX" + substr($good, 4, len($good) - 4))); },
+saysThat(def() { return ser.load(writeRaw($TMP + "/btorch_data_magic.btsd", "XXXX" + substr($good, 4, len($good) - 4))); },
          "not a btorch state file", "a bad magic raises and says what it expected");
 // A version from the future must be refused, not read best-effort.
-saysThat(def() { return ser.load(writeRaw($TMP + "/newer.btsd",
+saysThat(def() { return ser.load(writeRaw($TMP + "/btorch_data_newer.btsd",
              substr($good, 0, 4) + nd_tobytes(nd([99], "i64"), "u32") + substr($good, 8, len($good) - 8))); },
          "newer btorch", "a newer format version raises rather than guessing");
 // headerLen longer than the file.
-saysThat(def() { return ser.load(writeRaw($TMP + "/hdrlen.btsd",
+saysThat(def() { return ser.load(writeRaw($TMP + "/btorch_data_hdrlen.btsd",
              substr($good, 0, 8) + nd_tobytes(nd([999999], "i64"), "u32") + substr($good, 12, len($good) - 12))); },
          "TRUNCATED", "a header length past the end of the file raises as truncated");
 // A header that is not JSON at all. Its LENGTH must stay right, or the
@@ -420,15 +425,15 @@ $hl = nd_get(nd_frombytes(substr($good, 8, 4), "u32", [1]), [0]);
 $junkHdr = substr($good, 0, 12) + "x" + substr($good, 13, $hl - 1)
          + substr($good, 12 + $hl, len($good) - 12 - $hl);
 ok(len($junkHdr) == len($good), "the junk-header file is exactly as long as the good one");
-saysThat(def() { return ser.load(writeRaw($TMP + "/hdrjunk.btsd", $junkHdr)); },
+saysThat(def() { return ser.load(writeRaw($TMP + "/btorch_data_hdrjunk.btsd", $junkHdr)); },
          "corrupt header", "a header that is not a JSON object raises as corrupt");
 
 print("");
 print("== truncated vs corrupt: different accidents, different messages ==");
 // TRUNCATED: bytes cut off the end. The length check catches it.
-saysThat(def() { return ser.load(writeRaw($TMP + "/trunc.btsd", substr($good, 0, len($good) - 40))); },
+saysThat(def() { return ser.load(writeRaw($TMP + "/btorch_data_trunc.btsd", substr($good, 0, len($good) - 40))); },
          "TRUNCATED", "a payload cut short raises as TRUNCATED");
-try { ser.load(writeRaw($TMP + "/trunc.btsd", substr($good, 0, len($good) - 40))); }
+try { ser.load(writeRaw($TMP + "/btorch_data_trunc.btsd", substr($good, 0, len($good) - 40))); }
 catch ($e) { ok(contains(errText($e), "40"), "...and says how many bytes are missing"); }
 // CORRUPT: the right length, a changed byte. ONLY the digest catches this --
 // which is the entire reason the digest is in the header.
@@ -436,12 +441,12 @@ $mid = len($good) - 20;
 $flipped = substr($good, 0, $mid) + byteAt((nd_get(nd_frombytes(substr($good, $mid, 1), "u8", [1]), [0]) + 1) % 256)
          + substr($good, $mid + 1, len($good) - $mid - 1);
 ok(len($flipped) == len($good), "the corrupted file is exactly as long as the good one");
-saysThat(def() { return ser.load(writeRaw($TMP + "/corrupt.btsd", $flipped)); },
+saysThat(def() { return ser.load(writeRaw($TMP + "/btorch_data_corrupt.btsd", $flipped)); },
          "CORRUPT", "one flipped byte, same length, raises as CORRUPT -- caught only by the digest");
-try { ser.load(writeRaw($TMP + "/corrupt.btsd", $flipped)); }
+try { ser.load(writeRaw($TMP + "/btorch_data_corrupt.btsd", $flipped)); }
 catch ($e) { ok(contains(errText($e), "SHA-256"), "...and names the digest that disagreed"); }
 // Extra bytes appended: not truncation either.
-saysThat(def() { return ser.load(writeRaw($TMP + "/long.btsd", $good + "EXTRA")); },
+saysThat(def() { return ser.load(writeRaw($TMP + "/btorch_data_long.btsd", $good + "EXTRA")); },
          "MORE than its header claims", "extra trailing bytes raise, and are not called truncation");
 // A good file still loads after all that, so the suite has not corrupted $P.
 ok(len(ser.load($P).order) == 8, "the original file still loads -- nothing above mutated it");
@@ -498,9 +503,9 @@ ok(nd_allclose($noGrad.data, $withGrad.data, 1e-15, 1e-15),
    "...and changes nothing about the numbers");
 ok(bt.is_grad_enabled(), "and grad is back on afterwards");
 // Saving and loading inside inference_mode must work and must not tape.
-$saved = bt.inference_mode(def() { return ser.save($im, $TMP + "/im.btsd"); });
+$saved = bt.inference_mode(def() { return ser.save($im, $TMP + "/btorch_data_im.btsd"); });
 ok($saved.entries == 6, "save works under inference_mode");
-$lm = bt.inference_mode(def() { return ser.load_model($im, $TMP + "/im.btsd"); });
+$lm = bt.inference_mode(def() { return ser.load_model($im, $TMP + "/btorch_data_im.btsd"); });
 ok($lm.params == 4 && $lm.buffers == 2, "and so does load_model");
 
 print("");
@@ -564,7 +569,7 @@ $lenet = nn.Sequential([
     nn.Linear(120, 84, null),         nn.ReLU(),
     nn.Linear(84, 10, null)
 ]);
-$LP = $TMP + "/lenet.btsd";
+$LP = $TMP + "/btorch_data_lenet.btsd";
 $t4 = clock();
 $li = ser.save($lenet, $LP);
 $t5 = clock();
