@@ -1730,11 +1730,42 @@ hand-written signatures. It is to make the dependence *checked*.
 |---|---|---|
 | a scaler | two vectors | — |
 | `PCA` | components, mean, explained variance | `n_components_` is **resolved**, not requested ([§10.3]), so both go in the spec |
-| a GBDT / forest | the node array, bin edges, the objective name | many trees: a list of arrays, so the spec carries the count and the names are indexed |
+| a GBDT / forest | the node arrays — **and not the bin edges** | many trees: a list of **lists** of arrays, so the spec carries both counts |
 | `GaussianMixture` | weights, means, and a **list** of covariance matrices | same shape as the forests — a list, not an array |
 | `kNN` | **the training data itself** | the first payload whose size is the dataset's rather than the model's, which is a property worth stating rather than discovering |
 | `LinearSVC` | coefficients and intercept | one-vs-rest makes `coef_` 2-D and `intercept_` a vector; binary makes them 1-D and a scalar |
 | `Pipeline` / `ColumnTransformer` | its steps' states, recursively | the only **composite**: its spec holds its children's specs, and its arrays are namespaced by step |
+
+**The bin edges are not part of the state, and this table said they were.**
+`predict` is `tree_predict(nodes_, X)` and the booster's is `_rawCols`, which is
+the same call per round — and a node array's threshold column holds **real
+feature values**, not bin indices. So a saved tree scores raw data without the
+binning it was grown from, and the edges are a fit-time structure only.
+
+Which is just as well, because the binned matrix is deliberately **not an
+`NdArray`** ([§8.3]): it is an opaque native handle owning a `uint8_t` buffer,
+so it could not have gone through an array container even if prediction had
+wanted it. Measured: a 200-round booster at depth 6 writes **203 arrays** — 200
+node arrays plus `gains`, `splits` and `nbins` — for **1.19 MB**, saving in
+25 ms and loading in 36 ms; a 60-tree forest at depth 8 is 63 arrays and
+1.51 MB.
+
+**Three shapes recur, so they are one implementation in `base.b`**, beside
+`sqdist` and `logsumexp_rows` and for the same reason:
+
+- `pack_list` / `unpack_list` — a list of arrays (an encoder's per-column
+  categories, a multiclass tree's one-vs-rest nodes);
+- `pack_nested` / `unpack_nested` — a list of lists (a booster's rounds, a
+  forest's trees: each is `n_out_` node arrays);
+- `pack_opt` — an array that may legitimately be null (a forest's out-of-bag
+  rows when `bootstrap` is false), **omitted** rather than written empty,
+  because "absent" and "empty" are different states and a zero-length array
+  would reload as the wrong one.
+
+**Every length is in the spec, never inferred from which keys exist.** Inferring
+would silently accept a file with a gap in the middle: it would load the first
+`n` entries it found and report a model with fewer trees than it was saved with
+— which predicts, scores and is wrong.
 
 ---
 

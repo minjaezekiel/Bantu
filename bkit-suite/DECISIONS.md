@@ -2693,3 +2693,53 @@ sees and when**: a load-time refusal naming the cause, rather than a
 "not fitted" from `transform` three calls later. Recorded as equivalent with the
 mechanism, and kept for that reason — the same shape as [K74]'s `clone()` dict
 copy and [K70]'s empty-cluster relocation.
+
+### K79 — the bin edges are not state, and four survivors were state nobody predicts with
+
+16 mutations over the tree and ensemble state pairs and the shared packing
+helpers. **11 of the first 16 caught, 5 survived**, all five fixed and pinned.
+Final: **16 run, 16 caught.**
+
+**The bin edges are not part of a tree's state, and §12.6 said they were.** A
+decision tree's `predict` is `tree_predict(nodes_, X)` and nothing else; the
+booster's is the same call per round. A node array's threshold column holds
+**real feature values**, not bin indices — so a saved tree scores raw data
+without the binning it grew from, and the edges are a fit-time structure only.
+
+Which is just as well, because the binned matrix is deliberately **not an
+`NdArray`** ([§8.3]): it is an opaque native handle over a `uint8_t` buffer, so
+it could not have gone through an array container even if prediction had wanted
+it. The design table was written from the shape of the *algorithm* rather than
+from what the prediction path reads, which is the same mistake [K73] made about
+where a kNN query spends its time — **a design claim about internals needs the
+measurement, not the mental model.**
+
+Measured: 200 rounds at depth 6 over 2000 × 12 writes **203 arrays** — 200 node
+arrays plus `gains`, `splits` and `nbins` — for **1.19 MB**, saving in 25 ms and
+loading in 36 ms; a 60-tree forest at depth 8 is 63 arrays and 1.51 MB.
+
+**Four of the five survivors were one gap: state that `predict` never reads is
+still state.** A round trip that compares predictions cannot see any of it.
+
+| survivor | why no prediction changed | the replacement |
+|---|---|---|
+| a tree's `gains_` / `splits_` not saved | importances are a side output of the grower ([K57]), not a column of the node array | `feature_importances_("gain")` and `("split")` compared bit-for-bit across a file |
+| a forest's `oob_` written as an **empty array** instead of omitted | nothing read it after a reload, and both shapes predict identically | `oob_` asserted **non-null** after a bootstrapped fit and **null** after `bootstrap: false` — the only assertion that can tell "absent" from "empty" |
+| `GradientBoostingClassifier.explicitObj_` not saved | it is read by `_prepareTarget`, at **fit** time — not by predict, which my own code comment claimed | a loaded booster whose objective was *named* must still refuse a three-class **refit**; one whose objective was *inferred* must still adapt. Both directions gated |
+| `unpack_list` / `unpack_nested`'s missing-key checks removed | no fixture produced a file with a **gap** | a header edited to claim nine trees over a five-tree payload — and `"5"` → `"9"` is the same number of bytes, so the header length stays right and the payload digest stays valid. The gap is the only thing wrong with it |
+
+The fifth was the one real defect: `pack_nested` with its two indices
+transposed, caught by three assertions.
+
+**A reloaded model has to *report* the same things, not merely predict the
+same.** That is the sentence this entry exists for, and it generalises past
+persistence: every gate in this package that compares only the headline output
+is blind to whatever the estimator also exposes.
+
+**And the same-byte-length header edit is now this file's standard tamper
+fixture.** It isolates exactly one field: `"spec_version":1` → `2`,
+`"n_trees":5` → `9`. Any edit that changes the header's *length* would be caught
+by the length check, and any edit to the *payload* by the SHA-256 — so an
+assertion about a header field needs an edit that neither of those can see,
+which is what makes these three fixtures the only ones that test what they
+claim to.

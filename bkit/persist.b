@@ -104,7 +104,17 @@ def _registry() {
         "ElasticNet":               def() { return lin.ElasticNet(); },
         "LogisticRegression":       def() { return lin.LogisticRegression(); },
         "SGDRegressor":             def() { return lin.SGDRegressor(); },
-        "SGDClassifier":            def() { return lin.SGDClassifier(); }
+        "SGDClassifier":            def() { return lin.SGDClassifier(); },
+        // tree.b
+        "DecisionTreeRegressor":  def() { return tree.DecisionTreeRegressor(); },
+        "DecisionTreeClassifier": def() { return tree.DecisionTreeClassifier(); },
+        // ensemble.b
+        "GradientBoostingRegressor":  def() { return ens.GradientBoostingRegressor(); },
+        "GradientBoostingClassifier": def() { return ens.GradientBoostingClassifier(); },
+        "RandomForestRegressor":      def() { return ens.RandomForestRegressor(); },
+        "RandomForestClassifier":     def() { return ens.RandomForestClassifier(); },
+        "ExtraTreesRegressor":        def() { return ens.ExtraTreesRegressor(); },
+        "ExtraTreesClassifier":       def() { return ens.ExtraTreesClassifier(); }
     };
 }
 

@@ -109,6 +109,103 @@ def logsumexp_rows($M) {
                                      1, true), null), null);
 }
 
+// ── packing structured state for persistence ([§12]) ───────────────────────
+// The container holds NAMED arrays, and three of this package's estimators hold
+// something else: a LIST of arrays (an encoder's per-column categories, a
+// multiclass tree's one-vs-rest node arrays) or a LIST OF LISTS of them (a
+// booster's rounds, a forest's trees -- each is K node arrays, one per output
+// column). So they are flattened into names, and the shape goes in the spec.
+//
+// THE LENGTHS ARE IN THE SPEC, NOT INFERRED from which keys happen to exist.
+// Inferring them would silently accept a file with a gap in the middle -- it
+// would load the first n entries it found and report a model with fewer trees
+// than it was saved with, which predicts, converges and is wrong.
+//
+// These live here rather than in whichever file needed them first, for the
+// reason `sqdist` and `logsumexp_rows` do: `preprocess.b`, `tree.b` and
+// `ensemble.b` all need the same flattening, and three implementations of an
+// indexing scheme is two more than can stay in agreement.
+def pack_list($prefix, $lst) {
+    $d = {};
+    $i = 0;
+    while ($i < len($lst)) { $d[$prefix + str($i)] = $lst[$i]; $i = $i + 1; }
+    return $d;
+}
+def unpack_list($arrays, $prefix, $n, $who) {
+    $out = [];
+    $i = 0;
+    while ($i < $n) {
+        $k = $prefix + str($i);
+        if ($arrays[$k] == null) {
+            throw $who + ": the file is missing array '" + $k + "', one of "
+                  + str($n) + " its header says it holds";
+        }
+        append($out, $arrays[$k]);
+        $i = $i + 1;
+    }
+    return $out;
+}
+
+// Two levels: "<prefix>i_j". The inner length is fixed (it is the output
+// column count), so one number describes every row.
+def pack_nested($prefix, $lst) {
+    $d = {};
+    $i = 0;
+    while ($i < len($lst)) {
+        $j = 0;
+        while ($j < len($lst[$i])) {
+            $d[$prefix + str($i) + "_" + str($j)] = $lst[$i][$j];
+            $j = $j + 1;
+        }
+        $i = $i + 1;
+    }
+    return $d;
+}
+def unpack_nested($arrays, $prefix, $outer, $inner, $who) {
+    $out = [];
+    $i = 0;
+    while ($i < $outer) {
+        $row = [];
+        $j = 0;
+        while ($j < $inner) {
+            $k = $prefix + str($i) + "_" + str($j);
+            if ($arrays[$k] == null) {
+                throw $who + ": the file is missing array '" + $k + "' -- its "
+                      + "header says " + str($outer) + " x " + str($inner);
+            }
+            append($row, $arrays[$k]);
+            $j = $j + 1;
+        }
+        append($out, $row);
+        $i = $i + 1;
+    }
+    return $out;
+}
+
+// An array that may legitimately be null -- a forest's out-of-bag index array
+// when `bootstrap` is false, a tree's importances before `_accImportance` runs.
+// Omitted from the payload entirely rather than written as an empty array,
+// because "absent" and "empty" are different states and a zero-length array
+// would reload as the wrong one.
+def pack_opt($name, $arr) {
+    if ($arr == null) { return {}; }
+    $d = {};
+    $d[$name] = $arr;
+    return $d;
+}
+
+// Merge, so a `_state` can assemble its arrays from several packs. Later keys
+// win, which never happens here because every prefix is distinct.
+def merge_arrays($parts) {
+    $out = {};
+    $i = 0;
+    while ($i < len($parts)) {
+        for $k, $v in $parts[$i].items() { $out[$k] = $v; }
+        $i = $i + 1;
+    }
+    return $out;
+}
+
 // ── the contract ────────────────────────────────────────────────────────────
 // Kept bare (not `_Estimator` + factory) because users EXTEND it and never call
 // it, exactly like btorch's `Module`. The concrete estimators in every other

@@ -1625,3 +1625,69 @@ Machine: 12 hardware threads, f64, numba's default 1 thread.
 
 **K11 part 1 is complete.** `persist.b` is 240 lines, 18 estimators registered.
 The whole bkit suite: **1,652 assertions, all green.**
+
+## Phase K11 (part 2) — `persist.b`: trees and ensembles
+
+Machine: 12 hardware threads, f64, numba's default 1 thread.
+
+- **[feature]** `_state`/`_restore` for the trees and the ensembles — eight more
+  estimators registered, 26 of the package's 37 now saving and loading. One pair
+  on `_TreeBase` covers both decision trees; one shared body covers both
+  boosters and all four forests.
+- **[docs] The bin edges are NOT part of a tree's state, and §12.6 said they
+  were** (K79). `predict` is `tree_predict(nodes_, X)` and nothing else, and a
+  node array's threshold column holds **real feature values** — so a saved tree
+  scores raw data without the binning it grew from. Just as well: the binned
+  matrix is deliberately not an `NdArray` ([§8.3]) but an opaque native handle
+  over a `uint8_t` buffer, so it could not have gone through an array container
+  even if prediction had wanted it. The table was written from the shape of the
+  *algorithm* rather than from what the prediction path reads — [K73]'s mistake
+  about kNN's cost, in a second place.
+- **[design] The three packing shapes live in `base.b`**, beside `sqdist` and
+  `logsumexp_rows` and for the same reason: `preprocess.b`, `tree.b` and
+  `ensemble.b` all need the same flattening. `pack_list` for a list of arrays,
+  `pack_nested` for a list of **lists** of them (a booster's rounds, a forest's
+  trees — each is `n_out_` node arrays), and `pack_opt` for an array that may
+  legitimately be null, **omitted** rather than written empty because "absent"
+  and "empty" are different states.
+- **[design] Every length is in the spec, never inferred** from which keys
+  happen to exist. Inferring would load the first `n` entries it found and
+  report a model with fewer trees than it was saved with — which predicts,
+  scores and is wrong.
+- **[design]** `super.method()` does not exist in Bantu, so
+  `GradientBoostingClassifier` cannot extend its parent's `_state`. The shared
+  body is a module-level function both call, which is the shape every other
+  piece of sharing in this package takes.
+- **[bug fix] A code comment of mine was wrong about `explicitObj_`**: it said
+  `predict_proba` branches on it. It is read by `_prepareTarget`, at **fit**
+  time. Which changes what the gate has to be — see below.
+- **[test] 16 mutations, 16 caught** — 11 of the first 16, and **four of the five
+  survivors were one gap: state that `predict` never reads is still state.**
+  - a tree's **importances** are a side output of the grower ([K57]), so
+    dropping them changes no prediction. Now `feature_importances_("gain")` and
+    `("split")` are compared bit-for-bit across a file.
+  - a forest's **`oob_`** written as an *empty array* instead of omitted
+    predicts identically either way. Now asserted non-null after a bootstrapped
+    fit and **null** after `bootstrap: false` — the only assertion that can tell
+    absent from empty.
+  - **`explicitObj_`** matters only when a loaded model is **refitted**: an
+    objective that was *named* must still refuse a three-class refit, and one
+    that was *inferred* must still adapt. Both directions gated.
+  - the **missing-key checks** in `unpack_list`/`unpack_nested` had no fixture,
+    because nothing produced a file with a gap.
+- **[test] The same-byte-length header edit is now the standard tamper fixture.**
+  `"n_trees":5` → `"n_trees":9` is the same number of bytes, so the header
+  length stays right and the payload SHA-256 stays valid: the gap is the only
+  thing wrong with the file. Any edit that changed the header's *length* would
+  be caught by the length check and any edit to the *payload* by the digest, so
+  an assertion about a header field needs an edit neither of those can see.
+- **[test]** **A reloaded model has to *report* the same things, not merely
+  predict the same.** That generalises past persistence: any gate comparing only
+  the headline output is blind to whatever else the estimator exposes.
+- **[test]** `tests/bkit_persist_test.b` 55 → **82 assertions**; 35 round trips,
+  all bit-identical. Tier 4: **200 rounds at depth 6 over 2000 × 12 — 203
+  arrays, 1.19 MB, save 25 ms, load 36 ms**; a 60-tree forest at depth 8, 63
+  arrays and 1.51 MB.
+
+**K11 part 2 is complete.** `persist.b` is 250 lines, 26 estimators registered.
+The whole bkit suite: **1,679 assertions, all green.**

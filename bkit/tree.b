@@ -161,6 +161,58 @@ class _TreeBase extends Estimator {
     // Only the values that arrive through set_params are re-checked here; the
     // constructor's own coercion of nulls to defaults happens before this runs,
     // so by the time it is called every entry is a concrete value.
+    // ── persistence ([§12]) ─────────────────────────────────────────────────
+    // ONE PAIR FOR BOTH DECISION TREES. `predict` is `tree_predict(nodes_, X)`
+    // and nothing else, so THE BIN EDGES ARE NOT PART OF THE STATE -- the node
+    // array's threshold column holds real feature values, not bin indices, so a
+    // saved tree scores raw data without the binning it was grown from. §12.6
+    // listed the edges as part of the payload; measuring what `predict` reads
+    // says otherwise, and the file is smaller for it.
+    //
+    // `trees_` is the one-vs-rest list a multiclass classifier grows, and is
+    // null for a regressor and for a binary classifier -- so its length goes in
+    // the spec and zero means "there is only `nodes_`".
+    def _state() {
+        $ntrees = 0;
+        if (this.trees_ != null) { $ntrees = len(this.trees_); }
+        $arrays = base.merge_arrays([
+            {"nodes": this.nodes_},
+            base.pack_opt("classes", this.classes_),
+            // The importances are a side output of the grower ([K57]) and are
+            // null until `_accImportance` runs. A reloaded model must report
+            // the same `feature_importances_` as the one that was saved, so
+            // they are state, not diagnostics.
+            base.pack_opt("gains", this.gains_),
+            base.pack_opt("splits", this.splits_)
+        ]);
+        if ($ntrees > 0) {
+            $arrays = base.merge_arrays([$arrays,
+                                         base.pack_list("tree", this.trees_)]);
+        }
+        return {"arrays": $arrays,
+                "spec":   {"n_feat": this.n_feat_, "depth": this.depth_,
+                           "leaves": this.leaves_, "n_trees": $ntrees}};
+    }
+    def _restore($arrays, $spec) {
+        $who = this.name_ + "._restore";
+        this.nodes_   = $arrays["nodes"];
+        if (this.nodes_ == null) {
+            throw $who + ": the file has no node array, so there is no tree";
+        }
+        this.classes_ = $arrays["classes"];
+        this.gains_   = $arrays["gains"];
+        this.splits_  = $arrays["splits"];
+        this.trees_   = null;
+        if ($spec.n_trees > 0) {
+            this.trees_ = base.unpack_list($arrays, "tree", $spec.n_trees, $who);
+        }
+        this.n_feat_  = $spec.n_feat;
+        this.depth_   = $spec.depth;
+        this.leaves_  = $spec.leaves;
+        this.fitted_  = true;
+        return this;
+    }
+
     def _validateParams() {
         $p = this.params_;
         if (type($p.max_depth) != "number" || $p.max_depth != floor($p.max_depth)

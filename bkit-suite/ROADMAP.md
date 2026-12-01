@@ -399,19 +399,31 @@ bit-identically to the model that was saved.**
 | the registry is the **coverage list** | 37 zero-argument factories, and the test asserts every registered name has a round-trip case. Zero-argument because the 37 constructors disagree about their shape, and a signature-matched table would be 37 chances to transpose two parameters in the one path whose job is fidelity | [x] |
 | **the JSON header was lossy, and fixing it came first** | `json.stringify` wrote non-integral doubles at **six significant digits**, integral doubles above 2^63 through an undefined `(long long)` cast, and `NaN`/`inf` as text JSON has no syntax for — while `json.parse` returned `null` for any subnormal. A `tol` of 1e-9 would have come back a different number ([K77]) | [x] |
 | part 1: preprocess + linear | 18 estimators, 19 round trips, all **bit-identical**. One pair on `_ScalerBase` covers four scalers; one on `_LinearModel` covers six models | [x] |
-| part 2: trees, ensembles | the node array, bin edges and the objective name; many trees means a list of arrays, so the spec carries the count | [ ] |
+| part 2: trees, ensembles | the node arrays — **and not the bin edges**: `predict` is `tree_predict(nodes_, X)` and a node's threshold column holds **real feature values**, so a saved tree scores raw data without the binning it grew from. Just as well, since the binned matrix is deliberately not an `NdArray` ([§8.3]) and could not have been saved anyway ([K79]) | [x] |
+| the three packing shapes, once | `pack_list` / `pack_nested` / `pack_opt` in `base.b`, beside `sqdist` and `logsumexp_rows`: a list of arrays, a list of **lists** of them (a booster's rounds, a forest's trees), and an array that may legitimately be null — **omitted** rather than written empty, because absent and empty are different states | [x] |
+| every length in the spec | never inferred from which keys exist: inferring would load the first `n` entries it found and report a model with fewer trees than it was saved with, which predicts, scores and is wrong. Gated on a header edited to claim nine trees over a five-tree payload — same byte length, so neither the length check nor the SHA-256 is what rejects it | [x] |
+| measured | 200 rounds at depth 6: **203 arrays, 1.19 MB**, save 25 ms, load 36 ms. 60 trees at depth 8: 63 arrays, 1.51 MB | [x] |
 | part 3: decompose, cluster, neighbours | `PCA`'s **resolved** `n_components_` ([§10.3]), `GaussianMixture`'s list of covariances, and kNN — the first payload whose size is the **dataset's** rather than the model's | [ ] |
 | the composites | `Pipeline` and `ColumnTransformer` save their children's states recursively: spec-within-spec, arrays namespaced by step | [ ] |
 
-**Part 1 is done**, gated by `tests/bkit_persist_test.b` (**55 assertions**)
-behind a battery of **23 mutations, 22 caught, 1 equivalent** ([K77]) — where
-**six of the first seven survivors shared one cause**: `raises()` checks that
-something threw, not *which* guard fired. Removing the unfitted-save check left
-`_state` to blow up on a null array; removing the length check left the digest
-to catch the truncation and call it corruption; removing the kind check left a
-missing file to be missing. Every one of those assertions passed for the wrong
-reason, which is [K74]'s lesson applied to the test *helper* rather than to a
-fixture.
+**Parts 1 and 2 are done** — 26 estimators registered, 35 round trips all
+bit-identical — gated by `tests/bkit_persist_test.b` (**82 assertions**)
+behind two batteries: **23 mutations for part 1** (22 caught, 1 equivalent,
+[K78]) and **16 for part 2** (16 caught, [K79]).
+
+**Part 1's lesson was about the test helper**: `raises()` checks that something
+threw, not *which* guard fired, so six of its seven survivors passed for the
+wrong reason — the unfitted-save check removed left `_state` to blow up on a
+null array, the length check removed left the digest to catch the truncation and
+call it corruption, the kind check removed left a missing file to be missing.
+`raisesWith` asserts which refusal fired.
+
+**Part 2's was about what a round trip compares**: four of its five survivors
+were **state that `predict` never reads** — a tree's importances, a forest's
+out-of-bag rows, the booster's `explicitObj_` — so comparing predictions could
+not see any of it. A reloaded model has to *report* the same things, not merely
+predict the same; and `explicitObj_` matters only when a loaded model is
+**refitted**, which is now gated in both directions.
 
 Design in [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) §12.
 
@@ -436,24 +448,26 @@ Datasets fetched and SHA-256 verified, **never committed** — the method
 
 ## Where to resume
 
-**K0–K10 are done, and K11's part 1 (preprocess + linear) with them. Next is
-K11 part 2: trees and ensembles**, then part 3 (decompose, cluster, neighbours)
-and the composites. Each part adds its `_state`/`_restore` pairs *and* its
-registry entries in the same commit, because `persist.b`'s registry is the
-coverage list that `tests/bkit_persist_test.b` asserts against — a registered
-estimator with no round-trip case fails, which is the point.
+**K0–K10 are done, and K11's parts 1 and 2 with them — 26 of the package's 37
+estimators now save and load bit-identically. Next is K11 part 3: `decompose.b`,
+`cluster.b` and `neighbors.b`**, then the composites.
 
-**Three things the later parts should not rediscover.** A list of arrays is
-written as `<prefix>0..<prefix>N` with its **length in the spec**, via
-`preprocess.b`'s `_packList`/`_unpackList`: inferring the length from which keys
-happen to exist would silently accept a file with a gap in the middle. A
-*learned* quantity that could be recomputed is **saved anyway** — `nout_`,
-`combos_` — because recomputing it is a second implementation of the rule that
-produced it, and the two diverge the first time that rule changes ([K6] makes
-the same call for `ColumnTransformer`'s widths). And the round trip must cover
-the **whole surface**, not just `transform`: a mutation that stopped saving
-`OneHotEncoder`'s learned output width survived every `transform` assertion,
-because only `inverse_transform` reads it.
+**What part 3 has to handle that parts 1 and 2 did not.** `PCA`'s
+`n_components_` is **resolved** at fit and is not the requested value
+([§10.3]), so both belong in the spec. `GaussianMixture` holds a **list** of
+covariance matrices — `pack_list` already covers it. `DBSCAN` has no `predict`
+at all ([§11.5]), so its round-trip case has to compare `labels()` and
+`core_mask()` rather than a prediction. And **kNN stores the training data
+itself**, which makes it the first payload whose size is the dataset's rather
+than the model's — worth measuring in tier 4 rather than discovering.
+
+**Three things part 3 should not rediscover.** `base.pack_list` /
+`pack_nested` / `pack_opt` already exist and are gated. State that `predict`
+never reads still has to survive ([K79]) — for part 3 that means `PCA`'s
+`explained_variance_`, `GaussianMixture`'s `lower_bound_` and `n_iter_`, and
+`DBSCAN`'s `core_mask()`. And a learned quantity that *could* be recomputed is
+saved anyway, because recomputing it is a second implementation of the rule
+that produced it ([K78]).
 
 **K0–K7 are done, and K8's boosters are done; the forests are what remains of K8.** It inherits
 a split finder that has already been checked against an independent criterion
@@ -474,15 +488,15 @@ objectives and early stopping — not split finding.
    both histograms required to choose an identical split.
 
 `base.b` is 391 lines, `preprocess.b` 1,011, `selection.b` 1,051, `metrics.b` 695,
-`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271, `cluster.b` 779, `neighbors.b` 1,140 and `persist.b` 240, over the
+`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271, `cluster.b` 779, `neighbors.b` 1,140 and `persist.b` 250, over the
 `tree_` family in `bantu-src/compiler/src/tree_native.hpp`;
 `tests/bkit_base_test.b` is 61 assertions,
 `tests/bkit_preprocess_test.b` 174, `tests/bkit_selection_test.b`
 117, `tests/bkit_metrics_test.b` 123, `tests/bkit_linear_test.b` 135,
 `tests/bkit_compose_test.b` 77, `tests/bkit_tree_test.b` 229,
 `tests/bkit_ensemble_test.b` 210, `tests/bkit_decompose_test.b` 44,
-`tests/bkit_cluster_test.b` 143, `tests/bkit_neighbors_test.b` 192, `tests/bkit_persist_test.b` 55 and
-`tests/bkit_protocol_test.b` 78 registry entries — **1,652 assertions**, all
+`tests/bkit_cluster_test.b` 143, `tests/bkit_neighbors_test.b` 192, `tests/bkit_persist_test.b` 82 and
+`tests/bkit_protocol_test.b` 78 registry entries — **1,679 assertions**, all
 green. Read
 [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) first, then
 [`DECISIONS.md`](DECISIONS.md).

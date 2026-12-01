@@ -153,31 +153,12 @@ def _copy_list($l) {
     return $out;
 }
 
-// ── packing a LIST of arrays ────────────────────────────────────────────────
-// The container holds NAMED arrays, so a list of them -- the encoders' per
-// column category arrays -- is written as "<prefix>0".."<prefix>N" with its
-// length in the spec. The length has to be in the spec rather than inferred
-// from which keys happen to exist, because inferring it would silently accept
-// a file with a gap in the middle.
-def _packList($prefix, $lst) {
-    $d = {};
-    $i = 0;
-    while ($i < len($lst)) { $d[$prefix + str($i)] = $lst[$i]; $i = $i + 1; }
-    return $d;
-}
+// Moved to `base.b` when `tree.b` and `ensemble.b` needed the same flattening
+// ([§12]): one definition of the indexing scheme, and the gate on it is every
+// encoder round trip in `tests/bkit_persist_test.b`.
+def _packList($prefix, $lst) { return base.pack_list($prefix, $lst); }
 def _unpackList($arrays, $prefix, $n, $who) {
-    $out = [];
-    $i = 0;
-    while ($i < $n) {
-        $k = $prefix + str($i);
-        if ($arrays[$k] == null) {
-            throw $who + ": the file is missing array '" + $k + "', one of "
-                  + str($n) + " its header says it has";
-        }
-        append($out, $arrays[$k]);
-        $i = $i + 1;
-    }
-    return $out;
+    return base.unpack_list($arrays, $prefix, $n, $who);
 }
 
 // ── _ScalerBase ─────────────────────────────────────────────────────────────

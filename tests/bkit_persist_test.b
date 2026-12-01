@@ -26,6 +26,8 @@ include "../numba/numba.b" as np;
 include "../bkit/base.b"       as base;
 include "../bkit/preprocess.b" as pre;
 include "../bkit/linear.b"     as lin;
+include "../bkit/tree.b"       as tree;
+include "../bkit/ensemble.b"   as ens;
 include "../bkit/persist.b"    as ps;
 // The container itself, to write a btorch-kind file that ps.load must refuse.
 include "../btorch/serialize.b" as btsd;
@@ -147,7 +149,42 @@ $cases = [
     tcase("SGDRegressor",     lin.SGDRegressor(0.0001, 0.01, 40, 8, true, 0.000001, null, null),
                                                                $Xc, $yc,  $Xc),
     tcase("SGDClassifier",    lin.SGDClassifier(0.0001, 0.01, 40, 8, true, 0.000001, null, null),
-                                                               $Xc, $yb,  $Xc)
+                                                               $Xc, $yb,  $Xc),
+    // The trees and the ensembles. Small on purpose: the payload is one node
+    // array per tree per output column, so a default 100-round booster writes a
+    // hundred of them, and the point of this section is fidelity rather than
+    // size -- tier 4 below takes the size.
+    tcase("DecisionTreeRegressor",  tree.DecisionTreeRegressor(4, 2, 32, null, null, null),
+                                                               $Xc, $yc,  $Xc),
+    tcase("DecisionTreeClassifier", tree.DecisionTreeClassifier(4, 2, 32, null, null, null),
+                                                               $Xc, $yb,  $Xc),
+    // A MULTICLASS tree, which is the case holding a `trees_` LIST rather than a
+    // single `nodes_` -- with non-contiguous labels, so a model that saved codes
+    // instead of labels fails.
+    tcase("DecisionTreeClassifier(3-class)",
+          tree.DecisionTreeClassifier(4, 2, 32, null, null, null), $Xc, $y3, $Xc),
+    tcase("GradientBoostingRegressor",
+          ens.GradientBoostingRegressor({"n_estimators": 8, "max_depth": 3}), $Xc, $yc, $Xc),
+    tcase("GradientBoostingClassifier",
+          ens.GradientBoostingClassifier({"n_estimators": 8, "max_depth": 3}), $Xc, $yb, $Xc),
+    // softmax is the only objective with n_out_ > 1, so it is the only one whose
+    // rounds are a list of K node arrays rather than of one.
+    tcase("GradientBoostingClassifier(softmax)",
+          ens.GradientBoostingClassifier({"n_estimators": 8, "max_depth": 3}), $Xc, $y3, $Xc),
+    tcase("RandomForestRegressor",
+          ens.RandomForestRegressor({"n_estimators": 5, "max_depth": 4}), $Xc, $yc, $Xc),
+    tcase("RandomForestClassifier",
+          ens.RandomForestClassifier({"n_estimators": 5, "max_depth": 4}), $Xc, $yb, $Xc),
+    // bootstrap = false leaves `oob_` NULL, which is what the optional pack
+    // exists for: absent and empty are different states.
+    tcase("RandomForestRegressor(no bootstrap)",
+          ens.RandomForestRegressor({"n_estimators": 5, "max_depth": 4,
+                                     "bootstrap": false, "max_features": "all"}),
+                                                               $Xc, $yc,  $Xc),
+    tcase("ExtraTreesRegressor",
+          ens.ExtraTreesRegressor({"n_estimators": 5, "max_depth": 4}), $Xc, $yc, $Xc),
+    tcase("ExtraTreesClassifier",
+          ens.ExtraTreesClassifier({"n_estimators": 5, "max_depth": 4}), $Xc, $y3, $Xc)
 ];
 
 // What an estimator actually emits, so the comparison is on its real output
@@ -372,6 +409,148 @@ raisesWith(def() { return ps.load(pathFor("future")); }, "spec v",
 } catch ($e) { section_threw("corruption", $e); }
 
 print("");
+print("== the state nothing PREDICTS with, and still has to survive ==");
+try {
+// Five mutations survived this file's first tree/ensemble pass, and four of
+// them were the same gap: state that `predict` never reads is still state. A
+// round trip that only compares predictions cannot see any of it.
+
+// 1. A TREE'S IMPORTANCES. They are a side output of the grower ([K57]), not a
+// column of the node array, so dropping them changes no prediction at all.
+$ti = tree.DecisionTreeRegressor(5, 2, 32, null, null, null);
+$ti.fit($Xc, $yc);
+ps.save($ti, pathFor("treeimp"));
+$tiBack = ps.load(pathFor("treeimp"));
+ok(bits($ti.feature_importances_("gain")) == bits($tiBack.feature_importances_("gain")),
+   "a decision tree's gain importances are bit-identical after a round trip");
+ok(bits($ti.feature_importances_("split")) == bits($tiBack.feature_importances_("split")),
+   "and so are its split counts -- a reloaded model has to REPORT the same "
+   + "things, not merely predict the same");
+
+// 2. A FOREST'S OUT-OF-BAG ROWS, which are NULL when bootstrap is false. The
+// optional pack omits them rather than writing an empty array, and only this
+// assertion can tell those two apart: "absent" and "empty" both predict fine.
+$fb = ens.RandomForestRegressor({"n_estimators": 4, "max_depth": 3});
+$fb.fit($Xc, $yc);
+ps.save($fb, pathFor("oob_yes"));
+ok(ps.load(pathFor("oob_yes")).oob_ != null,
+   "a bootstrapped forest reloads WITH its out-of-bag rows");
+ok(np.size(ps.load(pathFor("oob_yes")).oob_) == np.size($fb.oob_),
+   "and the same number of them");
+$fn = ens.RandomForestRegressor({"n_estimators": 4, "max_depth": 3,
+                                 "bootstrap": false, "max_features": "all"});
+$fn.fit($Xc, $yc);
+ps.save($fn, pathFor("oob_no"));
+ok(ps.load(pathFor("oob_no")).oob_ == null,
+   "and a forest fitted WITHOUT bootstrap reloads with oob_ still NULL, not an "
+   + "empty array -- which is the whole reason pack_opt omits rather than "
+   + "writes");
+
+// 3. THE BOOSTER'S explicitObj_, which predict never touches: it is read at FIT
+// time ([K43]). So the case that needs it is REFITTING a loaded model -- an
+// explicit `logistic` must stay explicit, and refuse a three-class target
+// rather than silently becoming softmax.
+$eo = ens.GradientBoostingClassifier({"n_estimators": 4, "max_depth": 2,
+                                      "objective": "logistic"});
+$eo.fit($Xc, $yb);
+ps.save($eo, pathFor("explicitobj"));
+$eoBack = ps.load(pathFor("explicitobj"));
+raisesWith(def() { return $eoBack.fit($Xc, $y3); }, "exactly two classes",
+   "a loaded booster whose objective was NAMED still refuses a three-class "
+   + "refit -- with the flag lost it would quietly switch to softmax, which is "
+   + "the substitution K43 exists to prevent");
+// And the other direction: an INFERRED objective must stay inferred, so the
+// same refit is accepted.
+$io = ens.GradientBoostingClassifier({"n_estimators": 4, "max_depth": 2});
+$io.fit($Xc, $yb);
+ps.save($io, pathFor("inferredobj"));
+$ioBack = ps.load(pathFor("inferredobj"));
+$ioBack.fit($Xc, $y3);
+eq($ioBack.get_params().objective, "softmax",
+   "while one whose objective was INFERRED adapts to the new class count, as "
+   + "it did before being saved");
+} catch ($e) { section_threw("state nothing predicts with", $e); }
+
+print("");
+print("== a file with a GAP is refused, not quietly short ==");
+try {
+// unpack_list and unpack_nested check every key they expect, and nothing in
+// this file produced a gap, so removing those checks changed nothing. The
+// fixture edits the header to claim MORE arrays than the payload holds -- and
+// "5" -> "9" is the same number of BYTES, so the header length stays right and
+// the payload digest stays valid. The gap is the only thing wrong with it.
+$f4 = ens.RandomForestRegressor({"n_estimators": 5, "max_depth": 3});
+$f4.fit($Xc, $yc);
+ps.save($f4, pathFor("gap_src"));
+$raw = readfile(pathFor("gap_src"), "rb");
+$at = indexOf($raw, "\"n_trees\":5");
+ok($at > 0, "the tree count is in the header at byte " + str($at));
+writefile(pathFor("gap"),
+          substr($raw, 0, $at) + "\"n_trees\":9"
+          + substr($raw, $at + 11, len($raw) - $at - 11), "wb");
+eq(len(readfile(pathFor("gap"), "rb")), len($raw),
+   "and the edited file is byte-for-byte the same length, so neither the "
+   + "header length nor the SHA-256 is what rejects it");
+raisesWith(def() { return ps.load(pathFor("gap")); }, "missing array",
+   "a header claiming nine trees over a five-tree payload is refused by NAME "
+   + "of the array it could not find -- inferring the count from whichever keys "
+   + "happened to exist would have loaded five, reported nine, and predicted");
+// The same for the one-level list: a multiclass tree's one-vs-rest nodes.
+$t3 = tree.DecisionTreeClassifier(4, 2, 32, null, null, null);
+$t3.fit($Xc, $y3);
+ps.save($t3, pathFor("gap3_src"));
+$raw3 = readfile(pathFor("gap3_src"), "rb");
+$at3 = indexOf($raw3, "\"n_trees\":3");
+ok($at3 > 0, "a 3-class tree's list length is in its header too");
+writefile(pathFor("gap3"),
+          substr($raw3, 0, $at3) + "\"n_trees\":7"
+          + substr($raw3, $at3 + 11, len($raw3) - $at3 - 11), "wb");
+raisesWith(def() { return ps.load(pathFor("gap3")); }, "missing array",
+   "and so is a one-vs-rest list claiming seven arrays over three");
+} catch ($e) { section_threw("a file with a gap", $e); }
+
+print("");
+print("== tier 4: what a real model costs on disk ==");
+try {
+// The payload is one node array per tree per output column, so an ensemble's
+// file size is a property worth measuring rather than guessing. 200 rounds at
+// depth 6 over 2000 x 12.
+np.seed(61);
+$bX = np.random([2000, 12], 0.0 - 3.0, 3.0);
+$by = np.add(np.sum($bX, 1, false), np.multiply(np.randn([2000], 0.0, 0.3), 1.0, null), null);
+$big = ens.GradientBoostingRegressor({"n_estimators": 200, "max_depth": 6});
+$big.fit($bX, $by);
+$t0 = clock();
+$inf = ps.save($big, pathFor("big"));
+$tSave = clock() - $t0;
+$t0 = clock();
+$bigBack = ps.load(pathFor("big"));
+$tLoad = clock() - $t0;
+print("        200 rounds, depth 6, 2000x12: " + str($inf.bytes) + " bytes in "
+      + str($inf.entries) + " arrays, save " + str($tSave) + " ms, load "
+      + str($tLoad) + " ms");
+ok(bits($big.predict($bX)) == bits($bigBack.predict($bX)),
+   "2000 predictions from a 200-round booster are BIT-IDENTICAL after a round "
+   + "trip");
+eq($inf.entries, 203,
+   "the payload is 200 node arrays plus gains, splits and nbins -- and NO BIN "
+   + "EDGES, because every threshold in a node array is a real feature value "
+   + "([§12.6] listed the edges and was wrong)");
+// The importances are state, not diagnostics: a reloaded model has to report
+// the same ones.
+ok(bits($big.feature_importances_("gain")) == bits($bigBack.feature_importances_("gain")),
+   "and feature_importances_ comes back bit-identical too");
+// A forest at size, which is the same shape with the trees independent.
+$bf = ens.RandomForestRegressor({"n_estimators": 60, "max_depth": 8});
+$bf.fit($bX, $by);
+$infF = ps.save($bf, pathFor("bigforest"));
+print("        60 trees, depth 8: " + str($infF.bytes) + " bytes in "
+      + str($infF.entries) + " arrays");
+ok(bits($bf.predict($bX)) == bits(ps.load(pathFor("bigforest")).predict($bX)),
+   "and a 60-tree forest round-trips bit-identically");
+} catch ($e) { section_threw("tier 4: size", $e); }
+
+print("");
 print("== the registry is the coverage list ==");
 try {
 // THE ASSERTION THAT KEEPS THIS FILE HONEST. `known()` is exactly the set of
@@ -394,7 +573,7 @@ while ($i < len(ps.known())) {
 eq($missing, [],
    "every one of the " + str(len(ps.known())) + " registered estimators has a "
    + "round-trip case above");
-ok(len(ps.known()) >= 18,
+ok(len(ps.known()) >= 26,
    "and the registry holds " + str(len(ps.known())) + " of them");
 } catch ($e) { section_threw("coverage", $e); }
 

@@ -314,6 +314,46 @@ def _colSample($f, $frac) {
 }
 
 // ── the booster ─────────────────────────────────────────────────────────────
+// ── the booster's state, as module-level functions ──────────────────────────
+// `super.method()` DOES NOT EXIST IN BANTU (it lexes, it parses, and then it
+// fails with "Undefined variable: super" -- the constraint base.b's header
+// records), so a subclass cannot extend its parent's `_state`. The shared body
+// therefore lives in a function both call, which is the same shape every other
+// piece of sharing in this package takes.
+def _boostState($e) {
+    $nr = 0;
+    if ($e.rounds_ != null) { $nr = len($e.rounds_); }
+    $arrays = base.merge_arrays([
+        base.pack_opt("classes", $e.classes_),
+        base.pack_opt("gains", $e.gains_),
+        base.pack_opt("splits", $e.splits_),
+        base.pack_opt("nbins", $e.nbins_),
+        base.pack_nested("round", $e.rounds_)
+    ]);
+    return {"arrays": $arrays,
+            "spec": {"n_feat": $e.n_feat_, "n_out": $e.n_out_,
+                     "n_rounds": $nr, "init": $e.init_,
+                     "best_round": $e.best_round_,
+                     "val_scores": $e.val_scores_,
+                     "n_train": $e.n_train_}};
+}
+def _boostRestore($e, $arrays, $spec, $who) {
+    $e.classes_    = $arrays["classes"];
+    $e.gains_      = $arrays["gains"];
+    $e.splits_     = $arrays["splits"];
+    $e.nbins_      = $arrays["nbins"];
+    $e.rounds_     = base.unpack_nested($arrays, "round", $spec.n_rounds,
+                                        $spec.n_out, $who);
+    $e.n_feat_     = $spec.n_feat;
+    $e.n_out_      = $spec.n_out;
+    $e.init_       = $spec.init;
+    $e.best_round_ = $spec.best_round;
+    $e.val_scores_ = $spec.val_scores;
+    $e.n_train_    = $spec.n_train;
+    $e.fitted_     = true;
+    return $e;
+}
+
 class _BoostBase extends Estimator {
     def init($params, $objective, $name, $task) {
         super();
@@ -365,6 +405,27 @@ class _BoostBase extends Estimator {
     // [K68]: set_params validated the KEY and never the VALUE, so every check
     // in _checkParams was bypassable through the method GridSearchCV drives
     // estimators with. base.b calls this after applying a dict.
+    // ── persistence ([§12]) ─────────────────────────────────────────────────
+    // `rounds_` is a list of ROUNDS, each a list of K node arrays -- two levels,
+    // so it flattens to "round<i>_<j>" with both counts in the spec. The inner
+    // count is `n_out_`, which is 1 for every objective but softmax.
+    //
+    // No bin edges, for the reason the trees have none: every node array's
+    // threshold column holds real feature values, so `_rawCols` scores raw
+    // data. The binned matrix is a FIT-time structure and the one thing in this
+    // estimator that is deliberately not an `NdArray` ([§8.3]) -- it could not
+    // be saved through an array container even if prediction wanted it.
+    //
+    // `init_` and `val_scores_` are plain Bantu lists of numbers, so they ride
+    // in the JSON spec rather than the payload. Which is only safe because
+    // json.stringify now round-trips a double exactly ([K77]): at six
+    // significant digits the starting score alone would have shifted every
+    // prediction in the third decimal.
+    def _state() { return _boostState(this); }
+    def _restore($arrays, $spec) {
+        return _boostRestore(this, $arrays, $spec, this.name_ + "._restore");
+    }
+
     def _validateParams() { return _checkParams(this.params_, this.name_); }
 
     // ── fit ────────────────────────────────────────────────────────────────
@@ -794,6 +855,29 @@ class _GradientBoostingClassifier extends _BoostBase {
         return $out;
     }
 
+    // explicitObj_ records whether the caller NAMED the objective or let it be
+    // inferred from the class count ([K43]). It is read by `_prepareTarget`, at
+    // FIT time -- NOT by predict, which an earlier version of this comment
+    // claimed. So it has no effect on a loaded model's predictions, and it is
+    // saved for the case that does depend on it: REFITTING a loaded model. With
+    // the flag lost, an explicit `logistic` fitted on two classes would
+    // silently become `softmax` on a three-class refit instead of refusing,
+    // which is exactly the substitution [K43] exists to prevent.
+    //
+    // It cannot be inferred again at load, because inferring it needs the
+    // parameter dict the CALLER passed -- and by then the dict is whatever the
+    // fit resolved it to.
+    def _state() {
+        $st = _boostState(this);
+        $st.spec["explicit_obj"] = this.explicitObj_;
+        return $st;
+    }
+    def _restore($arrays, $spec) {
+        _boostRestore(this, $arrays, $spec, "GradientBoostingClassifier._restore");
+        this.explicitObj_ = $spec.explicit_obj;
+        return this;
+    }
+
     def predict_proba($X) {
         $who = "GradientBoostingClassifier.predict_proba";
         $F = this._rawCols($X, null, $who);
@@ -955,6 +1039,40 @@ class _ForestBase extends Estimator {
     // [K68]: set_params validated the KEY and never the VALUE, so every check
     // here was bypassable through the method GridSearchCV drives estimators
     // with. base.b calls this after applying a dict.
+    // ── persistence ([§12]) ─────────────────────────────────────────────────
+    // `trees_` has the booster's shape -- a list of trees, each a list of K node
+    // arrays -- so it uses the same two-level packing. `oob_` is the rows absent
+    // from every bootstrap sample and is NULL when `bootstrap` is false, which
+    // is why it is packed as optional rather than written as an empty array:
+    // "no out-of-bag rows" and "bootstrap was off" are different states.
+    def _state() {
+        $nt = 0;
+        if (this.trees_ != null) { $nt = len(this.trees_); }
+        $arrays = base.merge_arrays([
+            base.pack_opt("classes", this.classes_),
+            base.pack_opt("gains", this.gains_),
+            base.pack_opt("splits", this.splits_),
+            base.pack_opt("oob", this.oob_),
+            base.pack_nested("tree", this.trees_)
+        ]);
+        return {"arrays": $arrays,
+                "spec": {"n_feat": this.n_feat_, "n_out": this.n_out_,
+                         "n_trees": $nt}};
+    }
+    def _restore($arrays, $spec) {
+        $who = this.name_ + "._restore";
+        this.classes_ = $arrays["classes"];
+        this.gains_   = $arrays["gains"];
+        this.splits_  = $arrays["splits"];
+        this.oob_     = $arrays["oob"];
+        this.trees_   = base.unpack_nested($arrays, "tree", $spec.n_trees,
+                                           $spec.n_out, $who);
+        this.n_feat_  = $spec.n_feat;
+        this.n_out_   = $spec.n_out;
+        this.fitted_  = true;
+        return this;
+    }
+
     def _validateParams() { return this._checkForest(); }
 
     def fit($X, $y) {
