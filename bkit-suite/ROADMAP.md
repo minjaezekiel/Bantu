@@ -403,13 +403,18 @@ bit-identically to the model that was saved.**
 | the three packing shapes, once | `pack_list` / `pack_nested` / `pack_opt` in `base.b`, beside `sqdist` and `logsumexp_rows`: a list of arrays, a list of **lists** of them (a booster's rounds, a forest's trees), and an array that may legitimately be null — **omitted** rather than written empty, because absent and empty are different states | [x] |
 | every length in the spec | never inferred from which keys exist: inferring would load the first `n` entries it found and report a model with fewer trees than it was saved with, which predicts, scores and is wrong. Gated on a header edited to claim nine trees over a five-tree payload — same byte length, so neither the length check nor the SHA-256 is what rejects it | [x] |
 | measured | 200 rounds at depth 6: **203 arrays, 1.19 MB**, save 25 ms, load 36 ms. 60 trees at depth 8: 63 arrays, 1.51 MB | [x] |
-| part 3: decompose, cluster, neighbours | `PCA`'s **resolved** `n_components_` ([§10.3]), `GaussianMixture`'s list of covariances, and kNN — the first payload whose size is the **dataset's** rather than the model's | [ ] |
+| part 3: decompose, cluster, neighbours | all eleven. `PCA`'s **resolved** `n_components` and its requested fraction kept separate ([§10.3]); `GaussianMixture`'s list of covariances through `pack_list`; `LinearSVC`'s intercept, which is a **scalar** binary and an array one-vs-rest, so the loader branches on a saved class count rather than normalising the type away | [x] |
+| `DBSCAN`, the one with no prediction to compare | `predict` refuses by name ([§11.5]), so its round trip is gated on `labels()`, `core_mask()`, `n_clusters()` and `n_noise()` — and on the reloaded model **still refusing** `predict`, because persistence must not hand it a capability it never had | [x] |
+| **a reloaded PCA that lost its mean silently becomes a TruncatedSVD** | `transform` skips centring when `mean_` is null, which is how TruncatedSVD works ([§10.4]) — so the failure is a plausible transform of the wrong thing, with no error and no NaN. Gated by [§10.4]'s own disagreement test, across a file ([K80]) | [x] |
+| measured | kNN over 2000 × 12 writes **224,653 bytes** against 192,000 for the raw f64 matrix alone — the only estimator whose payload scales with the **data** rather than the model | [x] |
 | the composites | `Pipeline` and `ColumnTransformer` save their children's states recursively: spec-within-spec, arrays namespaced by step | [ ] |
 
-**Parts 1 and 2 are done** — 26 estimators registered, 35 round trips all
-bit-identical — gated by `tests/bkit_persist_test.b` (**82 assertions**)
-behind two batteries: **23 mutations for part 1** (22 caught, 1 equivalent,
-[K78]) and **16 for part 2** (16 caught, [K79]).
+**Parts 1, 2 and 3 are done** — **all 37 estimators** registered, 52 round
+trips all bit-identical — gated by `tests/bkit_persist_test.b` (**128
+assertions**)
+behind three batteries: **23 mutations for part 1** (22 caught, 1 equivalent,
+[K78]), **16 for part 2** (16 caught, [K79]) and **22 for part 3** (22 caught,
+[K80]). **61 mutations, 60 caught, 1 equivalent.**
 
 **Part 1's lesson was about the test helper**: `raises()` checks that something
 threw, not *which* guard fired, so six of its seven survivors passed for the
@@ -424,6 +429,22 @@ out-of-bag rows, the booster's `explicitObj_` — so comparing predictions could
 not see any of it. A reloaded model has to *report* the same things, not merely
 predict the same; and `explicitObj_` matters only when a loaded model is
 **refitted**, which is now gated in both directions.
+
+**Part 3 found the same gap a third time, and in the worst place.** All seven of
+its survivors were unread-by-`predict` state, and one of them was not a
+reporting nicety: a PCA that lost its `mean_` **silently becomes a
+TruncatedSVD**, because `transform` skips centring when the mean is null. No
+error, no NaN, a plausible transform of the wrong thing. The others were
+KMeans' inertia and labelling, GaussianMixture's lower bound, naive Bayes' prior
+(invisible to `predict`, because an equal prior shifts every class alike and the
+argmax does not move — so the fixture now has **unequal** priors and the gate is
+the posterior), GaussianNB's reported epsilon, and the kNN classifier's label
+codes coming back `f64` where the fit produced `i64`.
+
+**Three batteries, three times the same lesson.** A round trip that compares
+predictions is the cheap gate and it is blind to most of an estimator — so the
+standing rule for part 4 and for K12: **gate every accessor the estimator
+exposes, not the headline output.**
 
 Design in [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) §12.
 
@@ -448,26 +469,25 @@ Datasets fetched and SHA-256 verified, **never committed** — the method
 
 ## Where to resume
 
-**K0–K10 are done, and K11's parts 1 and 2 with them — 26 of the package's 37
-estimators now save and load bit-identically. Next is K11 part 3: `decompose.b`,
-`cluster.b` and `neighbors.b`**, then the composites.
+**K0–K10 are done, and K11's parts 1, 2 and 3 with them — all 37 of the
+package's estimators save and load bit-identically. What remains of K11 is the
+composites: `Pipeline` and `ColumnTransformer`.**
 
-**What part 3 has to handle that parts 1 and 2 did not.** `PCA`'s
-`n_components_` is **resolved** at fit and is not the requested value
-([§10.3]), so both belong in the spec. `GaussianMixture` holds a **list** of
-covariance matrices — `pack_list` already covers it. `DBSCAN` has no `predict`
-at all ([§11.5]), so its round-trip case has to compare `labels()` and
-`core_mask()` rather than a prediction. And **kNN stores the training data
-itself**, which makes it the first payload whose size is the dataset's rather
-than the model's — worth measuring in tier 4 rather than discovering.
+They are a different shape from everything done so far, and the design says how
+([§12.6]): their state *is* their children's, recursively. So a composite's spec
+holds its children's specs and its arrays are namespaced by step — which means
+`persist.b` needs a recursive `_state` rather than a flat one, and the registry
+needs an entry that can rebuild a `Pipeline`'s step list before restoring into
+it. `Pipeline.clone()` is already **deep** ([K2]), so the pattern for walking
+children exists; what is new is that the parameter dict alone does not describe
+the structure — a `Pipeline` with two steps and one with three take the same
+constructor.
 
-**Three things part 3 should not rediscover.** `base.pack_list` /
-`pack_nested` / `pack_opt` already exist and are gated. State that `predict`
-never reads still has to survive ([K79]) — for part 3 that means `PCA`'s
-`explained_variance_`, `GaussianMixture`'s `lower_bound_` and `n_iter_`, and
-`DBSCAN`'s `core_mask()`. And a learned quantity that *could* be recomputed is
-saved anyway, because recomputing it is a second implementation of the rule
-that produced it ([K78]).
+**Then K12** — the package docs, samples and the accuracy gates — is the last
+phase, and its gates are the ones `persist.b` was built for: every number is to
+be measured from a **reloaded** `.btsd` model rather than from memory, which is
+the method `get_mnist.sh` established ([B25]) and the reason btorch quotes its
+MNIST figures from a reloaded checkpoint.
 
 **K0–K7 are done, and K8's boosters are done; the forests are what remains of K8.** It inherits
 a split finder that has already been checked against an independent criterion
@@ -488,15 +508,15 @@ objectives and early stopping — not split finding.
    both histograms required to choose an identical split.
 
 `base.b` is 391 lines, `preprocess.b` 1,011, `selection.b` 1,051, `metrics.b` 695,
-`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271, `cluster.b` 779, `neighbors.b` 1,140 and `persist.b` 250, over the
+`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271, `cluster.b` 779, `neighbors.b` 1,140 and `persist.b` 268, over the
 `tree_` family in `bantu-src/compiler/src/tree_native.hpp`;
 `tests/bkit_base_test.b` is 61 assertions,
 `tests/bkit_preprocess_test.b` 174, `tests/bkit_selection_test.b`
 117, `tests/bkit_metrics_test.b` 123, `tests/bkit_linear_test.b` 135,
 `tests/bkit_compose_test.b` 77, `tests/bkit_tree_test.b` 229,
 `tests/bkit_ensemble_test.b` 210, `tests/bkit_decompose_test.b` 44,
-`tests/bkit_cluster_test.b` 143, `tests/bkit_neighbors_test.b` 192, `tests/bkit_persist_test.b` 82 and
-`tests/bkit_protocol_test.b` 78 registry entries — **1,679 assertions**, all
+`tests/bkit_cluster_test.b` 143, `tests/bkit_neighbors_test.b` 192, `tests/bkit_persist_test.b` 128 and
+`tests/bkit_protocol_test.b` 78 registry entries — **1,725 assertions**, all
 green. Read
 [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) first, then
 [`DECISIONS.md`](DECISIONS.md).

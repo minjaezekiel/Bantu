@@ -2743,3 +2743,65 @@ by the length check, and any edit to the *payload* by the SHA-256 — so an
 assertion about a header field needs an edit that neither of those can see,
 which is what makes these three fixtures the only ones that test what they
 claim to.
+
+### K80 — the same gap a third time, and the one place it was not cosmetic
+
+22 mutations over the decomposition, clustering and neighbours state pairs.
+**15 of the first 22 caught, 7 survived**, all seven fixed and pinned. Final:
+**22 run, 22 caught.** With [K78] and [K79]: **61 mutations across K11, 60
+caught, 1 equivalent.**
+
+**Every one of the seven survivors was state that `predict` never reads** — the
+third battery in a row to find that, which stops being a coincidence and starts
+being a property of how these tests get written. A round trip comparing
+predictions is the cheap gate, it is the obvious one, and it is blind to most of
+an estimator.
+
+**And one of the seven was not a reporting nicety.** `_DecompBase.transform`
+skips centring when `mean_` is null, **because that is how `TruncatedSVD`
+works** ([§10.4]). So a reloaded `PCA` that lost its mean does not fail — it
+**silently becomes a TruncatedSVD**: no error, no `NaN`, a plausible transform
+of the wrong thing. This is [K70]'s shape in a new costume, where a branch that
+exists for a legitimate second behaviour turns a missing field into a different
+model rather than into an error.
+
+The generic round-trip table could not see it, and the reason is worth naming:
+it compares a reloaded PCA against **the PCA it was saved from**, and both lost
+the mean. So the gate is [§10.4]'s own disagreement test, run across a file —
+on uncentred data a PCA must still disagree with a TruncatedSVD, measured at
+more than 1.0 — plus `mean()` asserted non-null and bit-identical, plus a
+reloaded `TruncatedSVD`'s mean asserted **still null** rather than a zero vector.
+
+The other six:
+
+| survivor | why `predict` could not see it | the gate now |
+|---|---|---|
+| KMeans' `inertia_` | `predict` needs only the centres | the reported inertia and iteration count, on a fixture whose inertia is printed so the assertion is about a real number |
+| KMeans' `labels_` | same | the labelling, bit for bit |
+| `GaussianMixture`'s `lower_bound_` | same | the bound, the iteration count and the convergence flag |
+| naive Bayes' **prior** | an equal prior shifts every class **alike**, so the argmax does not move — and the fixture's priors were 8/8/8 | an **unequal** 16/6/2 fixture, gated on `joint_log_likelihood` and `predict_proba` rather than on `predict` |
+| `GaussianNB`'s `epsilon_` | `var_smoothing × max variance`, computed at fit and folded into `vars_`, which *is* saved — so it is reported and never read again | the reported epsilon |
+| the kNN classifier's `ycode_` dtype | every reader casts it, so `f64` and `i64` give identical answers | `np.dtype` asserted equal — a reloaded model whose fields have different **types** is not the same model |
+
+That last one is recorded as a *type* claim rather than a value claim on purpose.
+It would have been fair to call it equivalent and drop the `astype`; the reason
+not to is that "the reload is indistinguishable from the original" is the
+property this whole phase sells, and a dtype is distinguishable.
+
+**The standing rule that comes out of three batteries: gate every accessor the
+estimator exposes, not the headline output.** It is now written into the roadmap
+for part 4 and K12, because the next person to add an estimator will write the
+cheap gate first too.
+
+Two smaller decisions recorded with it:
+
+**`LinearSVC`'s intercept changes shape with the mode** — a scalar for two
+classes, a `[C]` array for one-vs-rest — so it goes to the payload only when it
+is an array, and the loader branches on the saved class count. Writing a
+one-element array for the binary case would have been simpler and would have
+made `intercept()` return an array where it used to return a number.
+
+**`logprior_` is derived at load rather than stored.** It is `log(prior_)` and
+nothing else, so storing it would be storing the same numbers twice and giving
+them two chances to disagree. The mutation that derives it from a zero prior is
+caught by the posterior gate above, which is the right place for it.

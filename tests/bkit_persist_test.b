@@ -28,6 +28,9 @@ include "../bkit/preprocess.b" as pre;
 include "../bkit/linear.b"     as lin;
 include "../bkit/tree.b"       as tree;
 include "../bkit/ensemble.b"   as ens;
+include "../bkit/decompose.b"  as dec;
+include "../bkit/cluster.b"    as cl;
+include "../bkit/neighbors.b"  as nbr;
 include "../bkit/persist.b"    as ps;
 // The container itself, to write a btorch-kind file that ps.load must refuse.
 include "../btorch/serialize.b" as btsd;
@@ -184,7 +187,38 @@ $cases = [
     tcase("ExtraTreesRegressor",
           ens.ExtraTreesRegressor({"n_estimators": 5, "max_depth": 4}), $Xc, $yc, $Xc),
     tcase("ExtraTreesClassifier",
-          ens.ExtraTreesClassifier({"n_estimators": 5, "max_depth": 4}), $Xc, $y3, $Xc)
+          ens.ExtraTreesClassifier({"n_estimators": 5, "max_depth": 4}), $Xc, $y3, $Xc),
+    // decompose.b. PCA(0.9) is the case §10.3 is about: the request is a
+    // FRACTION and the resolved count is a fit-time quantity, so both have to
+    // survive separately.
+    tcase("PCA",              dec.PCA(2),        $Xc, null, $Xc),
+    tcase("PCA(variance target)", dec.PCA(0.9),  $Xc, null, $Xc),
+    tcase("PCA(all)",         dec.PCA(null),     $Xc, null, $Xc),
+    tcase("TruncatedSVD",     dec.TruncatedSVD(2), $Xc, null, $Xc),
+    // cluster.b. KMeans predicts; GaussianMixture predicts; DBSCAN does NOT --
+    // it is handled in its own section below, because `predict` refuses by name
+    // and the generic case here would be asserting on a refusal.
+    tcase("KMeans",           cl.KMeans({"n_clusters": 3, "n_init": 2}), $Xc, null, $Xc),
+    tcase("GaussianMixture",  cl.GaussianMixture({"n_components": 2, "max_iter": 20}),
+                                                               $Xc, null, $Xc),
+    tcase("GaussianMixture(3)", cl.GaussianMixture({"n_components": 3, "max_iter": 20}),
+                                                               $Xc, null, $Xc),
+    // neighbors.b. kNN's payload is the TRAINING DATA, which tier 4 measures.
+    tcase("KNeighborsClassifier",
+          nbr.KNeighborsClassifier({"n_neighbors": 3}),         $Xc, $yb,  $Xc),
+    tcase("KNeighborsClassifier(3-class, distance)",
+          nbr.KNeighborsClassifier({"n_neighbors": 3, "weights": "distance"}),
+                                                               $Xc, $y3,  $Xc),
+    tcase("KNeighborsRegressor",
+          nbr.KNeighborsRegressor({"n_neighbors": 4}),          $Xc, $yc,  $Xc),
+    tcase("GaussianNB",       nbr.GaussianNB(null),             $Xc, $y3,  $Xc),
+    tcase("MultinomialNB",    nbr.MultinomialNB(null),          $Xk, $y3,  $Xk),
+    tcase("BernoulliNB",      nbr.BernoulliNB({"binarize": 1.5}), $Xk, $y3, $Xk),
+    tcase("LinearSVC",        nbr.LinearSVC({"C": 1.0}),        $Xc, $yb,  $Xc),
+    // One-vs-rest, which is the mode where `intercept_` is an ARRAY rather than
+    // a scalar -- a reloaded model whose accessor changed type is not the same
+    // model.
+    tcase("LinearSVC(3-class)", nbr.LinearSVC({"C": 0.5}),      $Xc, $y3,  $Xc)
 ];
 
 // What an estimator actually emits, so the comparison is on its real output
@@ -409,6 +443,75 @@ raisesWith(def() { return ps.load(pathFor("future")); }, "spec v",
 } catch ($e) { section_threw("corruption", $e); }
 
 print("");
+print("== DBSCAN, which has no prediction to compare ==");
+try {
+// DBSCAN builds NO MODEL to apply to new data -- `predict` refuses by name
+// ([§11.5]) -- so it is the one estimator whose round trip cannot be gated on a
+// prediction. Its entire state is what it reported, which makes every accessor
+// the gate.
+$dX = np.concat([np.add(np.random([20, 2], 0.0 - 0.2, 0.2), nd([0.0, 0.0], "f64"), null),
+                 np.add(np.random([20, 2], 0.0 - 0.2, 0.2), nd([4.0, 0.0], "f64"), null),
+                 nd([[9.0, 9.0]], "f64")], 0);
+$db = cl.DBSCAN({"eps": 0.35, "min_samples": 4});
+$db.fit($dX, null);
+ok($db.n_clusters() == 2 && $db.n_noise() == 1,
+   "the fixture really has two clusters and one noise point, so the assertions "
+   + "below are about values that vary");
+ps.save($db, pathFor("dbscan"));
+$dbBack = ps.load(pathFor("dbscan"));
+ok(bits(np.astype($dbBack.labels(), "f64")) == bits(np.astype($db.labels(), "f64")),
+   "the labelling is bit-identical after a round trip");
+ok(bits(np.astype($dbBack.core_mask(), "f64"))
+   == bits(np.astype($db.core_mask(), "f64")),
+   "and so is the core mask -- a BOOLEAN array, which the payload codec writes "
+   + "as u8, so it is stored as f64 and compared back rather than trusted "
+   + "through a dtype the codec treats specially");
+eq($dbBack.n_clusters(), $db.n_clusters(), "the cluster count comes back");
+eq($dbBack.n_noise(), $db.n_noise(), "and the noise count");
+raises(def() { return $dbBack.predict($dX); },
+       "and the reloaded DBSCAN still REFUSES predict, as the original does -- "
+       + "persistence does not quietly give it a capability it never had");
+// Counted toward the coverage assertion from here, because the generic table
+// above cannot hold an estimator with no prediction to compare.
+append($covered, "DBSCAN");
+} catch ($e) { section_threw("DBSCAN", $e); }
+
+print("");
+print("== PCA: the REQUEST and the RESOLUTION are different numbers ==");
+try {
+// §10.3: `n_components` may be a fraction meaning "enough for this much
+// variance", which cannot be resolved before seeing the data. So the request
+// lives in the parameter dict and the resolution in the spec, and a reloaded
+// model must report BOTH as it did -- re-deriving the resolution is impossible,
+// since the data is gone.
+// The fixture needs LOW-RANK structure, or there is nothing for a variance
+// target to economise on: PCA(0.9) over uniform random columns resolves to all
+// three of them, and the assertion below would be asserting 3 < 3. The third
+// column here is the first plus a whisker, so two components carry almost
+// everything.
+$Xp = np.concat([np.slice($Xc, [[0, 24, 1], [0, 2, 1]]),
+                 np.add(np.slice($Xc, [[0, 24, 1], [0, 1, 1]]),
+                        np.multiply(np.slice($Xc, [[0, 24, 1], [2, 3, 1]]),
+                                    0.01, null), null)], 1);
+$pv = dec.PCA(0.9);
+$pv.fit($Xp, null);
+ok($pv.n_components() < 3,
+   "PCA(0.9) resolved to " + str($pv.n_components()) + " of 3 components, so "
+   + "the request and the resolution really do differ here");
+ps.save($pv, pathFor("pca09"));
+$pvBack = ps.load(pathFor("pca09"));
+eq($pvBack.get_params().n_components, 0.9,
+   "the REQUEST comes back as the fraction that was asked for");
+eq($pvBack.n_components(), $pv.n_components(),
+   "and the RESOLVED count comes back as what the fit decided");
+ok(bits($pvBack.transform($Xp)) == bits($pv.transform($Xp)),
+   "with a bit-identical transform");
+ok(bits($pvBack.explained_variance_ratio()) == bits($pv.explained_variance_ratio()),
+   "and bit-identical explained-variance ratios, which transform never reads "
+   + "([K79])");
+} catch ($e) { section_threw("PCA's resolved count", $e); }
+
+print("");
 print("== the state nothing PREDICTS with, and still has to survive ==");
 try {
 // Five mutations survived this file's first tree/ensemble pass, and four of
@@ -510,6 +613,101 @@ raisesWith(def() { return ps.load(pathFor("gap3")); }, "missing array",
 } catch ($e) { section_threw("a file with a gap", $e); }
 
 print("");
+print("== part 3's reported state, which predictions cannot see ==");
+try {
+// Seven mutations survived part 3's first pass and every one was [K79] again:
+// state that `predict` never reads. The batteries keep finding the same gap
+// because a round trip that compares predictions is cheap to write and blind to
+// most of an estimator.
+
+// 1. THE WORST OF THEM. PCA's `mean_` is what makes it centre, and
+// `_DecompBase.transform` skips centring when it is null -- because that is how
+// TruncatedSVD works ([§10.4]). So a reloaded PCA that lost its mean SILENTLY
+// BECOMES A TruncatedSVD: no error, no NaN, a plausible transform of the wrong
+// thing. The generic table above could not see it, because both PCA cases there
+// compare a reloaded PCA against... itself.
+$pc = dec.PCA(2);
+$pc.fit($Xc, null);
+ps.save($pc, pathFor("pca_mean"));
+$pcBack = ps.load(pathFor("pca_mean"));
+ok($pcBack.mean() != null,
+   "a reloaded PCA still HAS a centring mean -- without it `transform` quietly "
+   + "stops centring and the model is a TruncatedSVD wearing PCA's name");
+ok(bits($pcBack.mean()) == bits($pc.mean()), "and it is bit-identical");
+// The §10.4 gate, across a file: on UNCENTRED data the two must disagree, so a
+// reloaded PCA agreeing with a TruncatedSVD is the symptom.
+$tsv = dec.TruncatedSVD(2);
+$tsv.fit($Xc, null);
+$off = np.add($Xc, nd([20.0, 20.0, 20.0], "f64"), null);
+ok(maxDiff($pcBack.transform($off), $tsv.transform($off)) > 1.0,
+   "and on uncentred data it still disagrees with a TruncatedSVD by "
+   + str(maxDiff($pcBack.transform($off), $tsv.transform($off)))
+   + " -- which is what says the centring survived, rather than that the "
+   + "transform merely ran");
+// TruncatedSVD's mean stays null, which is the other half of the same claim.
+ok(ps.load(pathFor("TruncatedSVD")).mean() == null,
+   "while a reloaded TruncatedSVD's mean is still NULL, not a zero vector");
+
+// 2. KMeans' inertia and labelling are the fit's report, not the model --
+// `predict` needs only the centres.
+$km = cl.KMeans({"n_clusters": 3, "n_init": 2});
+$km.fit($Xc, null);
+ps.save($km, pathFor("km_report"));
+$kmBack = ps.load(pathFor("km_report"));
+ok($km.inertia() > 0.0, "the fixture's inertia is " + str($km.inertia())
+                        + ", so the assertion below is about a real number");
+eq($kmBack.inertia(), $km.inertia(), "a reloaded KMeans reports the same inertia");
+eq($kmBack.n_iter(), $km.n_iter(), "and the same iteration count");
+ok(bits(np.astype($kmBack.labels(), "f64")) == bits(np.astype($km.labels(), "f64")),
+   "and the same labelling, bit for bit");
+
+// 3. GaussianMixture's lower bound, iteration count and convergence flag.
+$gm = cl.GaussianMixture({"n_components": 2, "max_iter": 30});
+$gm.fit($Xc, null);
+ps.save($gm, pathFor("gm_report"));
+$gmBack = ps.load(pathFor("gm_report"));
+eq($gmBack.lower_bound(), $gm.lower_bound(),
+   "a reloaded GaussianMixture reports the same lower bound ("
+   + str($gm.lower_bound()) + ")");
+eq($gmBack.n_iter(), $gm.n_iter(), "the same iteration count");
+eq($gmBack.converged(), $gm.converged(), "and the same convergence flag");
+
+// 4. NAIVE BAYES' PRIOR, which `predict` cannot see because an equal prior
+// shifts every class by the same amount and the argmax does not move. The gate
+// has to be the POSTERIOR, and the fixture has to have UNEQUAL priors.
+$uy = np.concat([np.zeros([16], "f64"), np.ones([6], "f64"),
+                 np.full([2], 2.0, "f64")], 0);
+$nb = nbr.GaussianNB(null);
+$nb.fit($Xc, $uy);
+ok(maxDiff($nb.class_prior(), np.full([3], 1.0 / 3.0, "f64")) > 0.1,
+   "the fixture's priors are " + str(np.to_list($nb.class_prior()))
+   + " -- unequal, so losing them can change an answer");
+ps.save($nb, pathFor("nb_prior"));
+$nbBack = ps.load(pathFor("nb_prior"));
+ok(bits($nbBack.joint_log_likelihood($Xc)) == bits($nb.joint_log_likelihood($Xc)),
+   "the joint log likelihood is bit-identical after a round trip -- which is "
+   + "the quantity the prior enters, where `predict` only sees its argmax");
+ok(bits($nbBack.predict_proba($Xc)) == bits($nb.predict_proba($Xc)),
+   "and so are the posteriors");
+ok(bits($nbBack.class_prior()) == bits($nb.class_prior()), "and the prior itself");
+// GaussianNB's epsilon is var_smoothing x the largest feature variance,
+// computed at fit and folded into `vars_` -- so it is reported and never read
+// again, which is exactly the shape that keeps surviving.
+eq($nbBack.epsilon(), $nb.epsilon(),
+   "and the smoothing epsilon it reports (" + str($nb.epsilon()) + ")");
+
+// 5. The kNN classifier's codes are i64 when fitted, and a reload must not
+// quietly hand back f64: every reader casts, so the values agree -- but a
+// reloaded model whose fields have different TYPES is not the same model.
+$knc = nbr.KNeighborsClassifier({"n_neighbors": 3});
+$knc.fit($Xc, $y3);
+ps.save($knc, pathFor("knn_dtype"));
+eq(np.dtype(ps.load(pathFor("knn_dtype")).ycode_), np.dtype($knc.ycode_),
+   "a reloaded kNN classifier's label codes come back as "
+   + np.dtype($knc.ycode_) + ", the dtype the fit produced");
+} catch ($e) { section_threw("part 3's reported state", $e); }
+
+print("");
 print("== tier 4: what a real model costs on disk ==");
 try {
 // The payload is one node array per tree per output column, so an ensemble's
@@ -548,6 +746,25 @@ print("        60 trees, depth 8: " + str($infF.bytes) + " bytes in "
       + str($infF.entries) + " arrays");
 ok(bits($bf.predict($bX)) == bits(ps.load(pathFor("bigforest")).predict($bX)),
    "and a 60-tree forest round-trips bit-identically");
+// kNN IS THE ONE PAYLOAD WHOSE SIZE IS THE DATASET'S. `fit` keeps the matrix,
+// because the search is a chunked GEMM rather than a tree ([§11.1]) -- so the
+// file is the training data plus a header, and that is worth a number rather
+// than a surprise.
+$kn = nbr.KNeighborsClassifier({"n_neighbors": 5});
+$kn.fit($bX, np.astype(np.greater($by, 0.0, null), "f64"));
+$infK = ps.save($kn, pathFor("bigknn"));
+$rawBytes = 2000.0 * 12.0 * 8.0;
+print("        kNN over 2000x12: " + str($infK.bytes) + " bytes, against "
+      + str($rawBytes) + " for the raw f64 matrix alone");
+ok($infK.bytes > $rawBytes,
+   "the file is LARGER than the design matrix it holds, because it holds that "
+   + "matrix -- the only estimator here for which the payload scales with the "
+   + "data rather than the model");
+ok(1.0 * $infK.bytes < 1.3 * ($rawBytes + 2000.0 * 8.0 * 2.0),
+   "and not much larger: the matrix, the targets, the codes and a header");
+ok(bits($kn.predict(np.slice($bX, [[0, 50, 1], [0, 12, 1]])))
+   == bits(ps.load(pathFor("bigknn")).predict(np.slice($bX, [[0, 50, 1], [0, 12, 1]]))),
+   "and it predicts bit-identically after the round trip");
 } catch ($e) { section_threw("tier 4: size", $e); }
 
 print("");
@@ -573,7 +790,7 @@ while ($i < len(ps.known())) {
 eq($missing, [],
    "every one of the " + str(len(ps.known())) + " registered estimators has a "
    + "round-trip case above");
-ok(len(ps.known()) >= 26,
+ok(len(ps.known()) >= 37,
    "and the registry holds " + str(len(ps.known())) + " of them");
 } catch ($e) { section_threw("coverage", $e); }
 

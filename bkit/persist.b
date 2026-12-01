@@ -76,13 +76,17 @@ $SPEC_VERSION = 1;
 // saved parameter dict through set_params, which is one uniform path for all of
 // them -- and which RE-VALIDATES every value on the way in ([K68]), so a
 // tampered or hand-edited header meets the same checks a constructor applies.
-// WHAT IS NOT HERE YET IS NOT HERE DELIBERATELY. This table lists exactly the
+// THIS TABLE IS THE COVERAGE LIST, NOT A WISH LIST. It names exactly the
 // estimators that implement `_state`/`_restore`, and `tests/bkit_persist_test.b`
-// asserts that EVERY name in it has a round-trip case -- so the table is the
-// coverage list, not a wish list. The trees, ensembles, decompositions,
-// clusterers and neighbours families arrive in K11's later parts, each adding
-// its entries here in the same commit as its state pair. `save` on an estimator
-// that is not listed refuses by name and says what is.
+// asserts that EVERY name in it has a round-trip case -- so a new estimator
+// registered without a test fails, rather than being registered, untested, and
+// discovered by whoever first reloads one. `save` on an estimator that is not
+// listed refuses by name and says what is.
+//
+// All 37 of the package's estimators are here as of K11 part 3. The composites
+// -- `Pipeline` and `ColumnTransformer` -- are not, and are not estimators in
+// this sense: their state is their children's, recursively, which is a
+// different shape and the next part's work.
 def _registry() {
     return {
         // preprocess.b
@@ -114,7 +118,21 @@ def _registry() {
         "RandomForestRegressor":      def() { return ens.RandomForestRegressor(); },
         "RandomForestClassifier":     def() { return ens.RandomForestClassifier(); },
         "ExtraTreesRegressor":        def() { return ens.ExtraTreesRegressor(); },
-        "ExtraTreesClassifier":       def() { return ens.ExtraTreesClassifier(); }
+        "ExtraTreesClassifier":       def() { return ens.ExtraTreesClassifier(); },
+        // decompose.b
+        "PCA":                   def() { return dec.PCA(); },
+        "TruncatedSVD":          def() { return dec.TruncatedSVD(); },
+        // cluster.b
+        "KMeans":                def() { return cl.KMeans(); },
+        "DBSCAN":                def() { return cl.DBSCAN(); },
+        "GaussianMixture":       def() { return cl.GaussianMixture(); },
+        // neighbors.b
+        "KNeighborsClassifier":  def() { return nbr.KNeighborsClassifier(); },
+        "KNeighborsRegressor":   def() { return nbr.KNeighborsRegressor(); },
+        "GaussianNB":            def() { return nbr.GaussianNB(); },
+        "MultinomialNB":         def() { return nbr.MultinomialNB(); },
+        "BernoulliNB":           def() { return nbr.BernoulliNB(); },
+        "LinearSVC":             def() { return nbr.LinearSVC(); }
     };
 }
 

@@ -1691,3 +1691,69 @@ Machine: 12 hardware threads, f64, numba's default 1 thread.
 
 **K11 part 2 is complete.** `persist.b` is 250 lines, 26 estimators registered.
 The whole bkit suite: **1,679 assertions, all green.**
+
+## Phase K11 (part 3) — `persist.b`: decomposition, clustering, neighbours
+
+Machine: 12 hardware threads, f64, numba's default 1 thread.
+
+- **[feature]** `_state`/`_restore` for the remaining eleven estimators. **All
+  37 in the package now save and load bit-identically**, across 52 round trips.
+  One pair on `_DecompBase` covers `PCA` and `TruncatedSVD`; one shared
+  module-level body covers all three naive Bayes models; one on `_KNNBase`
+  covers both kNN estimators, with the classifier overriding for its labels.
+- **[design]** `PCA`'s **resolved** component count and its **requested**
+  fraction are saved separately, because `n_components = 0.9` means "enough for
+  this much variance" and cannot be resolved without the data ([§10.3]). A
+  reloaded `PCA(0.9)` reports the fraction it was asked for *and* the count the
+  fit decided — it cannot re-derive the second from data it no longer has.
+- **[design]** `DBSCAN` is the one estimator whose round trip **cannot be gated
+  on a prediction**: `predict` refuses by name ([§11.5]) because it builds no
+  model to apply to new data. Its state *is* its report, so the gate is
+  `labels()`, `core_mask()`, `n_clusters()` and `n_noise()` — plus the reloaded
+  model **still refusing** `predict`, because persistence must not hand it a
+  capability it never had.
+- **[design]** `LinearSVC`'s `intercept_` is a **scalar** for two classes and an
+  array for one-vs-rest, so it goes to the payload only when it is an array and
+  the loader branches on the saved class count. Normalising it to a one-element
+  array would have been simpler and would have changed what `intercept()`
+  returns.
+- **[design]** `logprior_` is **derived at load**, not stored: it is
+  `log(prior_)` and nothing else, so storing it would give the same numbers two
+  chances to disagree.
+- **[bug fix] A reloaded PCA that lost its `mean_` silently becomes a
+  TruncatedSVD** (K80). `_DecompBase.transform` skips centring when the mean is
+  null — because that is how `TruncatedSVD` works ([§10.4]) — so the failure is
+  not an error or a `NaN` but a **plausible transform of the wrong thing**.
+  [K70]'s shape in a new costume: a branch that exists for a legitimate second
+  behaviour turns a missing field into a *different model*.
+  The generic table could not catch it, because it compares a reloaded PCA
+  against the PCA it was saved from and both lost the mean. The gate is
+  [§10.4]'s own disagreement test **across a file**: on uncentred data a PCA
+  must still disagree with a TruncatedSVD, measured at more than 1.0.
+- **[test] 22 mutations, 22 caught** — 15 of the first 22, and **all seven
+  survivors were state `predict` never reads.** Third battery in a row to find
+  that, which stops being a coincidence: KMeans' inertia and labelling,
+  `GaussianMixture`'s lower bound, naive Bayes' **prior** (invisible to
+  `predict`, because an equal prior shifts every class alike and the argmax does
+  not move — the fixture's priors were 8/8/8, and are now **16/6/2** with the
+  gate on `joint_log_likelihood` and `predict_proba`), `GaussianNB`'s reported
+  epsilon, and the kNN classifier's label codes returning `f64` where the fit
+  produced `i64`.
+- **[test]** That last one is gated as a **type** claim: `np.dtype` asserted
+  equal. It would have been fair to call it equivalent and drop the `astype`;
+  the reason not to is that "the reload is indistinguishable from the original"
+  is what this phase sells, and a dtype is distinguishable.
+- **[test] The standing rule from three batteries: gate every accessor the
+  estimator exposes, not the headline output.** Written into the roadmap for
+  part 4 and K12, because the next person to add an estimator will write the
+  cheap gate first too.
+- **[test]** `tests/bkit_persist_test.b` 82 → **128 assertions**. Tier 4 adds
+  kNN's payload: **224,653 bytes over 2000 × 12**, against 192,000 for the raw
+  f64 matrix alone — the only estimator whose file scales with the **dataset**
+  rather than the model, since `fit` keeps the matrix ([§11.1]).
+
+**K11 parts 1–3 are complete**, with **61 mutations across them, 60 caught, 1
+equivalent.** `persist.b` is 268 lines, all 37 estimators registered. What
+remains of K11 is the composites — `Pipeline` and `ColumnTransformer`, whose
+state is their children's, recursively. The whole bkit suite: **1,725
+assertions, all green.**

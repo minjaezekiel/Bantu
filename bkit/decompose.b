@@ -208,6 +208,43 @@ class _DecompBase extends Estimator {
         return this;
     }
 
+    // ── persistence ([§12]) ─────────────────────────────────────────────────
+    // ONE PAIR FOR PCA AND TruncatedSVD. They differ only in whether `fit`
+    // centres, which shows up as `mean_` being an array or null -- so the
+    // optional pack is exactly the right shape and the loader needs no branch.
+    //
+    // `k_` IS THE RESOLVED COMPONENT COUNT, not the requested one. §10.3 keeps
+    // those separate because `n_components` may be a FRACTION meaning "enough
+    // for this much variance", which cannot be resolved before seeing the data
+    // -- so the request rides in the parameter dict and the resolution rides
+    // here, and a reloaded PCA(0.9) reports the same `n_components_` as the one
+    // that was saved rather than re-deriving it from data it no longer has.
+    def _state() {
+        return {"arrays": base.merge_arrays([
+                    {"components": this.components_, "sv": this.sv_,
+                     "evar": this.evar_, "eratio": this.eratio_},
+                    base.pack_opt("mean", this.mean_)
+                ]),
+                "spec": {"k": this.k_, "n_feat": this.n_feat_,
+                         "nsamp": this.nsamp_}};
+    }
+    def _restore($arrays, $spec) {
+        $who = this.name_ + "._restore";
+        this.components_ = $arrays["components"];
+        if (this.components_ == null) {
+            throw $who + ": the file has no component matrix";
+        }
+        this.sv_      = $arrays["sv"];
+        this.evar_    = $arrays["evar"];
+        this.eratio_  = $arrays["eratio"];
+        this.mean_    = $arrays["mean"];
+        this.k_       = $spec.k;
+        this.n_feat_  = $spec.n_feat;
+        this.nsamp_   = $spec.nsamp;
+        this.fitted_  = true;
+        return this;
+    }
+
     def transform($X) {
         $who = this.name_ + ".transform";
         this._check_fitted($who);

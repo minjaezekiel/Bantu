@@ -258,6 +258,25 @@ class _KMeans extends Estimator {
         return this;
     }
 
+    // ── persistence ([§12]) ─────────────────────────────────────────────────
+    // `labels_` and `inertia_` are the fit's OUTPUT rather than the model --
+    // `predict` needs only `centers_` -- and they are saved because a reloaded
+    // KMeans has to report the same inertia and the same labelling ([K79]).
+    def _state() {
+        return {"arrays": {"centers": this.centers_, "labels": this.labels_},
+                "spec":   {"inertia": this.inertia_, "iters": this.iters_,
+                           "n_feat": this.n_feat_}};
+    }
+    def _restore($arrays, $spec) {
+        this.centers_ = $arrays["centers"];
+        this.labels_  = $arrays["labels"];
+        this.inertia_ = $spec.inertia;
+        this.iters_   = $spec.iters;
+        this.n_feat_  = $spec.n_feat;
+        this.fitted_  = true;
+        return this;
+    }
+
     def predict($X) {
         $who = "KMeans.predict";
         this._check_fitted($who);
@@ -469,6 +488,30 @@ class _DBSCAN extends Estimator {
         this.labels_ = np.astype($lab, "i64");
         this.core_   = $core;
         this.nclust_ = $cid;
+        this.fitted_ = true;
+        return this;
+    }
+
+    // ── persistence ([§12]) ─────────────────────────────────────────────────
+    // DBSCAN HAS NO MODEL TO SAVE, only a labelling -- `predict` refuses by
+    // name ([§11.5]) because the estimator builds nothing to apply to new data.
+    // So its entire state is what it reported, which makes it the one estimator
+    // whose round trip CANNOT be gated on a prediction: the test compares
+    // `labels()`, `core_mask()`, `n_clusters()` and `n_noise()` instead.
+    def _state() {
+        return {"arrays": {"labels": this.labels_,
+                           "core": np.astype(this.core_, "f64")},
+                "spec":   {"nclust": this.nclust_, "n_feat": this.n_feat_}};
+    }
+    def _restore($arrays, $spec) {
+        this.labels_ = $arrays["labels"];
+        // core_ is a BOOLEAN mask, and the container writes bool as u8 and
+        // reads it back as the dtype the header recorded -- so it is stored as
+        // f64 and compared back to a bool here, rather than relying on a
+        // round trip through a dtype the payload codec treats specially.
+        this.core_   = np.not_equal($arrays["core"], 0.0, null);
+        this.nclust_ = $spec.nclust;
+        this.n_feat_ = $spec.n_feat;
         this.fitted_ = true;
         return this;
     }
@@ -712,6 +755,34 @@ class _GaussianMixture extends Estimator {
         this.lower_   = $best[3];
         this.iters_   = $best[4];
         this.conv_    = $best[5];
+        this.fitted_  = true;
+        return this;
+    }
+
+    // ── persistence ([§12]) ─────────────────────────────────────────────────
+    // `covs_` is a LIST of [f, f] matrices, one per component, so it uses the
+    // shared `pack_list` -- the same flattening the encoders' categories and a
+    // multiclass tree's one-vs-rest nodes use. The count is `n_components`,
+    // which is a parameter, but it is written to the spec anyway: the unpacker
+    // must not have to trust that the parameter dict and the payload agree.
+    def _state() {
+        return {"arrays": base.merge_arrays([
+                    {"weights": this.weights_, "means": this.means_},
+                    base.pack_list("cov", this.covs_)
+                ]),
+                "spec": {"ncov": len(this.covs_), "lower": this.lower_,
+                         "iters": this.iters_, "conv": this.conv_,
+                         "n_feat": this.n_feat_}};
+    }
+    def _restore($arrays, $spec) {
+        $who = "GaussianMixture._restore";
+        this.weights_ = $arrays["weights"];
+        this.means_   = $arrays["means"];
+        this.covs_    = base.unpack_list($arrays, "cov", $spec.ncov, $who);
+        this.lower_   = $spec.lower;
+        this.iters_   = $spec.iters;
+        this.conv_    = $spec.conv;
+        this.n_feat_  = $spec.n_feat;
         this.fitted_  = true;
         return this;
     }

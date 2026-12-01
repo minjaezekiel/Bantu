@@ -247,6 +247,33 @@ class _KNNBase extends Estimator {
         return _query($A, this.X_, this.params_.n_neighbors, this.params_.chunk);
     }
 
+    // ── persistence ([§12]) ─────────────────────────────────────────────────
+    // kNN IS THE ONE ESTIMATOR WHOSE STATE IS THE TRAINING DATA. `fit` keeps
+    // the matrix because the search is a chunked GEMM rather than a tree
+    // ([§11.1]), so the saved payload is the DATASET's size, not the model's --
+    // the only estimator in this package for which that is true, and worth
+    // stating rather than discovering from a surprising file size.
+    def _state() {
+        return {"arrays": base.merge_arrays([
+                    {"X": this.X_, "y": this.y_},
+                    base.pack_opt("ycode", this.ycode_)
+                ]),
+                "spec": {"n_feat": this.n_feat_}};
+    }
+    def _restore($arrays, $spec) {
+        $who = this.name_ + "._restore";
+        this.X_ = $arrays["X"];
+        this.y_ = $arrays["y"];
+        if (this.X_ == null || this.y_ == null) {
+            throw $who + ": the file has no training data, and kNN has nothing "
+                  + "else to predict from";
+        }
+        this.ycode_  = $arrays["ycode"];
+        this.n_feat_ = $spec.n_feat;
+        this.fitted_ = true;
+        return this;
+    }
+
     def _paramsCopy() {
         $d = {};
         for $kk, $vv in this.params_.items() { $d[$kk] = $vv; }
@@ -315,6 +342,27 @@ class _KNeighborsClassifier extends _KNNBase {
         $pick = np.astype(np.reshape(np.argmax($P, 1, false),
                                      [np.shape($P)[0]]), "i64");
         return np.take(this.classes_, $pick, 0);
+    }
+
+    // The label table, which `predict` maps codes back through. Overriding
+    // rather than widening the shared pair, for the reason SGDClassifier does:
+    // the regressor has no classes_, and a shared implementation would write a
+    // null that the loader then has to interpret.
+    def _state() {
+        return {"arrays": {"X": this.X_, "y": this.y_,
+                           "ycode": np.astype(this.ycode_, "f64"),
+                           "classes": this.classes_},
+                "spec":   {"n_feat": this.n_feat_, "nclass": this.nclass_}};
+    }
+    def _restore($arrays, $spec) {
+        this.X_       = $arrays["X"];
+        this.y_       = $arrays["y"];
+        this.ycode_   = np.astype($arrays["ycode"], "i64");
+        this.classes_ = $arrays["classes"];
+        this.n_feat_  = $spec.n_feat;
+        this.nclass_  = $spec.nclass;
+        this.fitted_  = true;
+        return this;
     }
 
     def classes()    { this._check_fitted("classes");    return this.classes_; }
@@ -409,6 +457,35 @@ def _checkPriorsShape($v, $who) {
         $i = $i + 1;
     }
     return $v;
+}
+
+// ── the shared naive Bayes state ───────────────────────────────────────────
+// `super.method()` does not exist in Bantu, so the three models cannot extend a
+// parent `_state`. The shared half is a function each calls, and each adds its
+// own distribution's parameters on top.
+//
+// `ycode_` is NOT saved: it is the per-row label encoding, read only by
+// `_classRows` during `fit`, and a saved model holds the fitted parameters
+// rather than the rows they came from. (kNN is the opposite case and says so.)
+def _nbStateShared($e) {
+    return {"arrays": base.merge_arrays([
+                {"classes": $e.classes_, "counts": $e.counts_,
+                 "prior": $e.prior_}
+            ]),
+            "spec": {"nclass": $e.nclass_, "n_feat": $e.n_feat_}};
+}
+def _nbRestoreShared($e, $arrays, $spec) {
+    $e.classes_  = $arrays["classes"];
+    $e.counts_   = $arrays["counts"];
+    $e.prior_    = $arrays["prior"];
+    $e.nclass_   = $spec.nclass;
+    $e.n_feat_   = $spec.n_feat;
+    // logprior_ is derived rather than stored: it is log(prior_) and nothing
+    // else, so storing it would be storing the same numbers twice and giving
+    // them two chances to disagree.
+    $e.logprior_ = np.reshape(np.log($e.prior_, null), [1, $e.nclass_]);
+    $e.fitted_   = true;
+    return $e;
 }
 
 class _NBBase extends Estimator {
@@ -611,6 +688,21 @@ class _GaussianNB extends _NBBase {
         return np.concat($cols, 1);
     }
 
+    def _state() {
+        $st = _nbStateShared(this);
+        $st.arrays["means"] = this.means_;
+        $st.arrays["vars"]  = this.vars_;
+        $st.spec["eps"]     = this.eps_;
+        return $st;
+    }
+    def _restore($arrays, $spec) {
+        _nbRestoreShared(this, $arrays, $spec);
+        this.means_ = $arrays["means"];
+        this.vars_  = $arrays["vars"];
+        this.eps_   = $spec.eps;
+        return this;
+    }
+
     def theta()    { this._check_fitted("theta");    return this.means_; }
     def var()      { this._check_fitted("var");      return this.vars_; }
     def epsilon()  { this._check_fitted("epsilon");  return this.eps_; }
@@ -673,6 +765,19 @@ class _MultinomialNB extends _NBBase {
     def _logLikelihood($A) {
         this._requireNonNegative($A, this.name_ + ".predict");
         return np.matmul($A, np.transpose(this.logtheta_, null));
+    }
+
+    def _state() {
+        $st = _nbStateShared(this);
+        $st.arrays["fcount"]   = this.fcount_;
+        $st.arrays["logtheta"] = this.logtheta_;
+        return $st;
+    }
+    def _restore($arrays, $spec) {
+        _nbRestoreShared(this, $arrays, $spec);
+        this.fcount_   = $arrays["fcount"];
+        this.logtheta_ = $arrays["logtheta"];
+        return this;
     }
 
     def feature_log_prob() {
@@ -773,6 +878,27 @@ class _BernoulliNB extends _NBBase {
         return np.add(np.matmul($B, np.transpose(
                           np.subtract(this.logt_, this.log1mt_, null), null)),
                       this.absent_, null);
+    }
+
+    // log(1 - theta) and the absent-feature sum are STORED, not recomputed from
+    // logt_. Recomputing would be a second implementation of the term §11.7 is
+    // entirely about -- and the one implementations drop -- so the two would get
+    // a chance to disagree about the thing this model exists to get right.
+    def _state() {
+        $st = _nbStateShared(this);
+        $st.arrays["fcount"] = this.fcount_;
+        $st.arrays["logt"]   = this.logt_;
+        $st.arrays["log1mt"] = this.log1mt_;
+        $st.arrays["absent"] = this.absent_;
+        return $st;
+    }
+    def _restore($arrays, $spec) {
+        _nbRestoreShared(this, $arrays, $spec);
+        this.fcount_ = $arrays["fcount"];
+        this.logt_   = $arrays["logt"];
+        this.log1mt_ = $arrays["log1mt"];
+        this.absent_ = $arrays["absent"];
+        return this;
     }
 
     def feature_log_prob() {
@@ -1108,6 +1234,39 @@ class _LinearSVC extends Estimator {
                   + " hyperplanes and no single margin";
         }
         return 2.0 / _scalar(np.norm(this.coef_, null));
+    }
+
+    // ── persistence ([§12]) ─────────────────────────────────────────────────
+    // `intercept_` CHANGES SHAPE WITH THE MODE: a scalar for two classes, an
+    // [C] array for one-vs-rest. So it goes to the payload only when it is an
+    // array, and the loader branches on `nclass`, which is saved. Writing a
+    // one-element array for the binary case would have been simpler and would
+    // have made `intercept()` return an array where it used to return a number
+    // -- a reloaded model whose accessors have different TYPES is not the same
+    // model ([K79]).
+    def _state() {
+        $arrays = {"coef": this.coef_, "classes": this.classes_};
+        $spec   = {"nclass": this.nclass_, "n_feat": this.n_feat_,
+                   "iters": this.iters_, "conv": this.conv_,
+                   "obj": this.obj_, "hist": this.hist_,
+                   "intercept": 0.0};
+        if (this.nclass_ == 2) { $spec["intercept"] = this.intercept_; }
+        if (this.nclass_ > 2)  { $arrays["intercept"] = this.intercept_; }
+        return {"arrays": $arrays, "spec": $spec};
+    }
+    def _restore($arrays, $spec) {
+        this.coef_    = $arrays["coef"];
+        this.classes_ = $arrays["classes"];
+        this.nclass_  = $spec.nclass;
+        this.n_feat_  = $spec.n_feat;
+        this.iters_   = $spec.iters;
+        this.conv_    = $spec.conv;
+        this.obj_     = $spec.obj;
+        this.hist_    = $spec.hist;
+        this.intercept_ = $spec.intercept;
+        if (this.nclass_ > 2) { this.intercept_ = $arrays["intercept"]; }
+        this.fitted_  = true;
+        return this;
     }
 
     def coef()        { this._check_fitted("coef");        return this.coef_; }
