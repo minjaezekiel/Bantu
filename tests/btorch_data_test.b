@@ -61,11 +61,11 @@ def saysThat($fn, $needle, $name) {
 }
 def sc($x) { return nd_get(nd_reshape($x, [1]), [0]); }
 
-// /tmp, not a session-specific scratchpad. This used to point at
-// /private/tmp/claude-501/.../8c425240-.../scratchpad -- a directory belonging
-// to one machine and one session, which existed when the test was written and
-// exists nowhere else. A committed test that writes to a path only its author
-// has is a test that passes for its author alone.
+// /tmp, not a session-specific scratchpad. This used to point at an absolute
+// path under /private/tmp naming one machine's user id and one session's uuid --
+// a directory that existed when the test was written and exists nowhere else.
+// A committed test that writes to a path only its author has is a test that
+// passes for its author alone.
 $TMP = "/tmp";
 
 print("========================================");

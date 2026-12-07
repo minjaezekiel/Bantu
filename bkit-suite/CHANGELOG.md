@@ -1583,8 +1583,8 @@ Machine: 12 hardware threads, f64, numba's default 1 thread.
   bit-identity gate caught it on the first round trip, which is the argument for
   gating against a real *load* rather than an inspection of the bytes.
 - **[bug fix] `tests/btorch_data_test.b` wrote to a session-specific scratchpad
-  path** — `/private/tmp/claude-501/.../8c425240-.../scratchpad`, a directory
-  belonging to one machine and one session. A committed test that writes to a
+  path** — an absolute path under `/private/tmp` naming one machine's user id and
+  one session's uuid, so the directory belonged to one machine and one session. A committed test that writes to a
   path only its author has is a test that passes for its author alone. Now
   `/tmp` with a distinct prefix, as `bkit_persist_test.b` is.
 - **[test] 23 mutations, 22 caught, 1 equivalent** — but **16 of the first 23**,
