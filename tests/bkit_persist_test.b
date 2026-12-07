@@ -31,6 +31,7 @@ include "../bkit/ensemble.b"   as ens;
 include "../bkit/decompose.b"  as dec;
 include "../bkit/cluster.b"    as cl;
 include "../bkit/neighbors.b"  as nbr;
+include "../bkit/compose.b"    as comp;
 include "../bkit/persist.b"    as ps;
 // The container itself, to write a btorch-kind file that ps.load must refuse.
 include "../btorch/serialize.b" as btsd;
@@ -218,7 +219,25 @@ $cases = [
     // One-vs-rest, which is the mode where `intercept_` is an ARRAY rather than
     // a scalar -- a reloaded model whose accessor changed type is not the same
     // model.
-    tcase("LinearSVC(3-class)", nbr.LinearSVC({"C": 0.5}),      $Xc, $y3,  $Xc)
+    tcase("LinearSVC(3-class)", nbr.LinearSVC({"C": 0.5}),      $Xc, $y3,  $Xc),
+    // The COMPOSITES. They go in the same table because `emit` dispatches on
+    // task, and a Pipeline's task is its last step's -- so a pipeline ending in
+    // a regressor is compared through `predict` and a ColumnTransformer through
+    // `transform`, with no special case here.
+    tcase("Pipeline",         base.Pipeline([["sc", pre.StandardScaler(null, null)],
+                                             ["ridge", lin.Ridge(0.5, true)]]),
+                                                               $Xc, $yc,  $Xc),
+    tcase("Pipeline(classifier)",
+          base.Pipeline([["sc", pre.StandardScaler(null, null)],
+                         ["lr", lin.LogisticRegression(1.0, true, 100, 0.000001)]]),
+                                                               $Xc, $yb,  $Xc),
+    tcase("ColumnTransformer",
+          comp.ColumnTransformer([["a", pre.StandardScaler(null, null), [0, 1]],
+                                  ["b", pre.Binarizer(0.0), [2]]], "drop"),
+                                                               $Xc, null, $Xc),
+    tcase("ColumnTransformer(passthrough)",
+          comp.ColumnTransformer([["a", pre.StandardScaler(null, null), [0]]],
+                                 "passthrough"),               $Xc, null, $Xc)
 ];
 
 // What an estimator actually emits, so the comparison is on its real output
@@ -441,6 +460,139 @@ raisesWith(def() { return ps.load(pathFor("future")); }, "spec v",
    + "-- a field this reader does not know about is a field it would silently "
    + "drop");
 } catch ($e) { section_threw("corruption", $e); }
+
+print("");
+print("== the composites: nesting, and every accessor ==");
+try {
+// A composite's state IS its children's ([§12.7]), so the recursion is the
+// thing under test -- and a composite has far more surface than `transform`
+// touches, which is [K80]'s standing rule arriving where it matters most.
+
+// 1. NESTING, two levels: a Pipeline whose first step is a ColumnTransformer.
+// This is the shape that broke the first implementation, because the column
+// selectors were written at the top level only and a CHILD had none.
+$nest = base.Pipeline([["ct", comp.ColumnTransformer(
+                                [["a", pre.StandardScaler(null, null), [0, 1]],
+                                 ["b", pre.Binarizer(0.0), [2]]], "passthrough")],
+                       ["lr", lin.LinearRegression(true)]]);
+$nest.fit($Xc, $yc);
+ps.save($nest, pathFor("nest"));
+$nb = ps.load(pathFor("nest"));
+ok(bits($nest.predict($Xc)) == bits($nb.predict($Xc)),
+   "a Pipeline over a ColumnTransformer predicts bit-identically");
+eq($nb.get_step("ct").output_ranges(), $nest.get_step("ct").output_ranges(),
+   "and the INNER transformer's output ranges survive -- learned widths, two "
+   + "levels down");
+eq($nb.get_step("ct").n_features_out(), $nest.get_step("ct").n_features_out(),
+   "with its output width");
+
+// 2. A PIPELINE OF PIPELINES, which works by construction rather than by a
+// special case -- the collector recurses through the same function.
+$deep = base.Pipeline([["inner", base.Pipeline([["sc", pre.StandardScaler(null, null)]])],
+                       ["r", lin.Ridge(0.2, true)]]);
+$deep.fit($Xc, $yc);
+ps.save($deep, pathFor("deep"));
+$db2 = ps.load(pathFor("deep"));
+ok(bits($deep.predict($Xc)) == bits($db2.predict($Xc)),
+   "a Pipeline of Pipelines predicts bit-identically -- nesting is depth, not "
+   + "a case");
+eq($db2.get_step("inner")._step_names(), ["sc"],
+   "and the inner pipeline's own step list came back");
+
+// 3. EVERY ACCESSOR of a reloaded Pipeline.
+$pl = base.Pipeline([["sc", pre.StandardScaler(null, null)],
+                     ["ridge", lin.Ridge(0.75, true)]]);
+$pl.fit($Xc, $yc);
+ps.save($pl, pathFor("pl_acc"));
+$plBack = ps.load(pathFor("pl_acc"));
+eq($plBack._step_names(), ["sc", "ridge"],
+   "the step names come back, in order");
+eq($plBack.task(), "regressor",
+   "and the task follows the LAST step, as it does at construction -- so "
+   + "score() keeps doing the right thing");
+eq($plBack.get_params().n_steps, 2, "n_steps reports 2");
+// THE ONE A GRID SEARCH DEPENDS ON: step__param addressing still reaches the
+// reloaded children ([§2]).
+eq($plBack.get_params()["ridge__alpha"], 0.75,
+   "and step__param addressing still reaches into the reloaded children, which "
+   + "is what makes a GridSearchCV over a loaded pipeline possible");
+ok($plBack.get_step("ridge").fitted(),
+   "each reloaded child reports fitted() -- the children's parameters are "
+   + "replayed during their OWN rebuild, which is why a composite's addressed "
+   + "keys are not replayed again: doing so calls set_params on the child and "
+   + "K68 clears exactly the flag that was just set");
+// A classifier-ending pipeline scores, which exercises task dispatch after a
+// reload rather than at construction.
+$pc = base.Pipeline([["sc", pre.StandardScaler(null, null)],
+                     ["lr", lin.LogisticRegression(1.0, true, 100, 0.000001)]]);
+$pc.fit($Xc, $yb);
+ps.save($pc, pathFor("pl_clf"));
+$pcBack = ps.load(pathFor("pl_clf"));
+eq($pcBack.task(), "classifier", "a classifier-ending pipeline reloads as one");
+close($pcBack.score($Xc, $yb), $pc.score($Xc, $yb), 1.0e-15,
+      "and scores identically, through the protocol's own accuracy path");
+
+// 4. EVERY ACCESSOR of a reloaded ColumnTransformer, whose state is all
+// learned: resolved indices, widths, passthrough indices, input width.
+$ctf = comp.ColumnTransformer([["a", pre.StandardScaler(null, null), [0, 2]],
+                               ["b", pre.Binarizer(0.5), [1]]], "passthrough");
+$ctf.fit($Xc, null);
+ps.save($ctf, pathFor("ct_acc"));
+$ctBack = ps.load(pathFor("ct_acc"));
+ok(bits($ctBack.transform($Xc)) == bits($ctf.transform($Xc)),
+   "a reloaded ColumnTransformer transforms bit-identically");
+eq($ctBack.output_ranges(), $ctf.output_ranges(),
+   "its output_ranges -- a published API over LEARNED widths ([§7.2]) -- comes "
+   + "back unchanged");
+eq($ctBack.n_features_out(), $ctf.n_features_out(), "and its output width");
+eq($ctBack.get_params().remainder, "passthrough",
+   "and `remainder`, which is its own parameter rather than a child's");
+raises(def() { return $ctBack.transform(np.random([4, 9], 0.0, 1.0)); },
+       "and it still refuses the wrong input width, so the input column count "
+       + "it reloaded is a real guard and not a zero");
+} catch ($e) { section_threw("the composites", $e); }
+
+print("");
+print("== composites: what they refuse ==");
+try {
+raises(def() {
+    return ps.save(base.Pipeline([["sc", pre.StandardScaler(null, null)]]),
+                   pathFor("pl_unfit"));
+}, "an unfitted Pipeline is refused");
+// A composite whose CHILD is not in the registry cannot be reconstructed, and
+// the refusal has to name the child rather than the pipeline -- the collector
+// recurses, so its error message carries the path.
+class _Alien extends base.Estimator {
+    def init() { super(); this.name_ = "AlienTransformer"; this.task_ = "transformer"; }
+    def fit($X, $y) { this.fitted_ = true; return this; }
+    def transform($X) { return $X; }
+    def clone() { return null; }
+    def _state() { return {"arrays": {}, "spec": {}}; }
+    def _restore($arrays, $spec) { this.fitted_ = true; return this; }
+}
+// A HALF-FITTED PIPELINE, which is reachable through the public API and was
+// not gated: `set_params` on one step clears THAT STEP's fitted_ ([K68]) and
+// nothing propagates to the pipeline, so the composite still reports fitted
+// while one of its children does not. Saving it would write a file with a hole.
+$half = base.Pipeline([["sc", pre.StandardScaler(null, null)],
+                       ["r", lin.Ridge(1.0, true)]]);
+$half.fit($Xc, $yc);
+$half.get_step("sc").set_params({"with_mean": false});
+ok($half.fitted() && !$half.get_step("sc").fitted(),
+   "a pipeline can report fitted() while one of its steps does not -- "
+   + "set_params on a step clears only that step");
+raisesWith(def() { return ps.save($half, pathFor("pl_half")); }, "not fitted",
+   "and saving it is refused, by the recursive check rather than the top-level "
+   + "one -- which is what made the duplicate copy of that check dead code");
+raisesWith(def() {
+    $bad = base.Pipeline([["x", new _Alien()], ["r", lin.Ridge(1.0, true)]]);
+    $bad.fit($Xc, $yc);
+    return ps.save($bad, pathFor("pl_alien"));
+}, "AlienTransformer",
+   "a Pipeline whose CHILD is not registered is refused by the child's name -- "
+   + "the collector recurses, so the message carries the path to it rather "
+   + "than blaming the composite");
+} catch ($e) { section_threw("composites: refusals", $e); }
 
 print("");
 print("== DBSCAN, which has no prediction to compare ==");
@@ -790,7 +942,7 @@ while ($i < len(ps.known())) {
 eq($missing, [],
    "every one of the " + str(len(ps.known())) + " registered estimators has a "
    + "round-trip case above");
-ok(len(ps.known()) >= 37,
+ok(len(ps.known()) >= 39,
    "and the registry holds " + str(len(ps.known())) + " of them");
 } catch ($e) { section_threw("coverage", $e); }
 

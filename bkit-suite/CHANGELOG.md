@@ -1757,3 +1757,70 @@ equivalent.** `persist.b` is 268 lines, all 37 estimators registered. What
 remains of K11 is the composites — `Pipeline` and `ColumnTransformer`, whose
 state is their children's, recursively. The whole bkit suite: **1,725
 assertions, all green.**
+
+## Phase K11 (part 4) — `persist.b`: the composites, and K11 complete
+
+Machine: 12 hardware threads, f64, numba's default 1 thread.
+
+- **[design]** `docs/bkit-architecture.md` **§12.7**, written before the code.
+- **[feature]** `Pipeline` and `ColumnTransformer` persist recursively — **all
+  39 registered** (37 leaf estimators and both composites), 56 round trips all
+  bit-identical. A child's arrays are namespaced under its step key; its
+  descriptor — estimator name, parameters, state, structure, children — goes in
+  the header.
+- **[design] The recursion lives in `persist.b`, not in the composite** (K81).
+  Rebuilding a child means constructing an estimator **by name**, which needs
+  the factory registry — and `base.b` must not learn about it ([§1]). So the
+  composite describes its children and accepts them back; `persist.b` owns the
+  registry and drives the walk. Two protocol additions, `_children()` and
+  `_restoreChildren()`, each with a leaf default, so nothing else changed.
+- **[design] Passing a builder into `_restore` was impossible: extra arguments
+  RAISE in Bantu** — measured. A third parameter would have meant editing all 37
+  leaf `_restore` methods to accept something 36 ignore. *Missing* arguments
+  arrive as `null`, so the opposite widening would have been free; the asymmetry
+  is worth knowing before designing around it.
+- **[bug fix] Two orderings, both wrong, both because the rest of the package
+  works correctly.** A composite's `get_params()` carries `step__param` keys
+  that address through to children. Replay them **before** the children exist
+  and `set_params` refuses with *"no step named 'sc'"* — the right refusal to
+  the wrong question. Replay them **after** and each one calls `set_params` on
+  the **child**, clearing the `fitted_` that was just restored ([K68] doing its
+  job one level down), so a correctly restored `StandardScaler` reaches
+  `transform` unfitted. They are **redundant** either way — every child's
+  parameters are replayed during its own rebuild — so the replay filters any key
+  containing `__`. For a leaf that removes nothing, so there is one sequence
+  rather than a branch.
+- **[bug fix] `_structure()` is a generic hook because a name check needed two
+  homes.** A `ColumnTransformer`'s column selectors are neither state nor
+  parameters — its constructor takes triples, so there is nowhere to put a
+  rebuilt child until they exist. The first version special-cased the name in
+  `save`, and nested `Pipeline([ColumnTransformer, model])` then failed because
+  a **child**'s selectors were never written. `persist.b` now names no estimator
+  outside its registry.
+- **[test] Nesting is depth, not a case.** `Pipeline([ColumnTransformer,
+  model])` and `Pipeline([Pipeline, model])` both round-trip bit-identically,
+  because a child is collected by the same function that collects its parent.
+- **[bug fix] A skipped mutation found dead code.** The registry and fitted
+  checks existed in **both** `save` and `_collect`; the duplicate made the
+  recursive copy dead for the top level, so removing it survived the whole
+  suite. They live in `_collect` alone now, at every depth — and the case that
+  reaches them is real: **a half-fitted pipeline.** `set_params` on one step
+  clears that step's flag and nothing propagates, so a composite can report
+  `fitted()` while a child does not, through the public API. Saving it would
+  write a file with a hole; it is refused, naming the step.
+- **[test]** Every composite accessor is gated ([K80]'s rule, where it matters
+  most): step names and order, the task following the last step, `n_steps`,
+  `get_step()`, `output_ranges()`, `n_features_out()`, `remainder`, the input
+  width still guarding — and **`step__param` addressing still reaching the
+  reloaded children**, which is what makes a `GridSearchCV` over a loaded
+  pipeline possible.
+- **[test] 20 mutations, 20 caught — the first battery of this phase with no
+  survivors.** That is the only evidence worth having that the previous three
+  taught something: these tests gated every accessor from the start rather than
+  after a mutation said to.
+- **[test]** `tests/bkit_persist_test.b` 128 → **152 assertions**.
+
+**K11 IS COMPLETE.** `persist.b` is 399 lines, 39 estimators registered, and
+across its four parts: **81 mutations, 80 caught, 1 equivalent.** Only **K12**
+remains — docs, samples and the accuracy gates, every number measured from a
+reloaded `.btsd` model. The whole bkit suite: **1,749 assertions, all green.**

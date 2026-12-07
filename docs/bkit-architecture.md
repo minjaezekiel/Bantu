@@ -1736,6 +1736,64 @@ hand-written signatures. It is to make the dependence *checked*.
 | `LinearSVC` | coefficients and intercept | one-vs-rest makes `coef_` 2-D and `intercept_` a vector; binary makes them 1-D and a scalar |
 | `Pipeline` / `ColumnTransformer` | its steps' states, recursively | the only **composite**: its spec holds its children's specs, and its arrays are namespaced by step |
 
+### 12.7 The composites: the recursion lives in `persist.b`, not in the composite
+
+A `Pipeline`'s fitted state **is its children's**. So does a
+`ColumnTransformer`'s, plus a little bookkeeping of its own. That makes
+persistence recursive, and the question is where the recursion goes.
+
+**The structure is not in the parameter dict.** `Pipeline.get_params()` reports
+`n_steps`, and `step__param` addressing reaches into the children ([§2]) — but
+the step **names**, each child's **class**, and each child's own parameters are
+not parameters of the pipeline. A two-step and a three-step `Pipeline` take the
+same constructor. So the spec has to carry the structure, and rebuilding a
+composite means **constructing estimators by name** — which needs the factory
+registry, and the registry lives in `persist.b`.
+
+**The obvious design is to pass a builder into `_restore`, and Bantu forbids
+it.** Extra arguments **raise** — measured: `Too many arguments for function`.
+So a third `$build` parameter would mean editing all **37** leaf `_restore`
+methods to accept an argument 36 of them ignore. (Missing arguments arrive as
+`null`, which is why the *opposite* widening would have been free; the asymmetry
+is worth knowing.)
+
+So the division is:
+
+> the **composite** describes its children and accepts them back;
+> **`persist.b`** owns the registry and drives the recursion.
+
+Two protocol additions, each with a leaf default in `base.b`, so nothing else
+changes:
+
+| method | a leaf returns | a composite returns |
+|---|---|---|
+| `_children()` | `[]` | `[[key, estimator], …]` in its own order |
+| `_restoreChildren($pairs, $spec)` | refuses by name | puts the rebuilt children back |
+
+`save` walks `_children()`, recording each child's **estimator name**, its
+`get_params()` and its `_state().spec` under that key, and **prefixing its
+arrays** with the key — the child's `_state` never knows a prefix exists. `load`
+rebuilds each child through the registry, restores it from its own slice, hands
+the list to `_restoreChildren`, and only then restores the composite's own
+state. Which is the same ordering constraint [§12.5] already asserts, one level
+up: a composite is not fitted until its children are.
+
+**`ColumnTransformer`'s learned quantities are saved, not recomputed** — the
+resolved integer column indices, the per-spec output **widths**, the passthrough
+indices, the input column count, and `names_in_` (a frame's column names, which
+are resolved at fit, [K37]). [K6] already made that call for the widths, and
+[K78] generalised it: recomputing is a second implementation of the rule that
+produced them, and the two diverge the first time the rule changes. Here it is
+also simply impossible — the widths come from the children's fitted output
+shapes, and `output_ranges()` is a published API ([§7.2]).
+
+**The gate is bit-identity *plus* every accessor**, which is [K80]'s standing
+rule and matters more here than anywhere: a composite has a lot of surface that
+`transform` does not touch. `output_ranges()`, `n_features_out()`,
+`get_step(name)`, and — the one a `GridSearchCV` depends on —
+`get_params()`/`set_params()` with `step__param` addressing still reaching the
+reloaded children.
+
 **The bin edges are not part of the state, and this table said they were.**
 `predict` is `tree_predict(nodes_, X)` and the booster's is `_rawCols`, which is
 the same call per round — and a node array's threshold column holds **real

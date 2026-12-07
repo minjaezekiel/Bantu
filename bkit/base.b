@@ -194,6 +194,34 @@ def pack_opt($name, $arr) {
     return $d;
 }
 
+// Namespacing a child's arrays under a composite's step key ([§12.7]). The
+// child's own `_state` returns names like "coef" and never knows a prefix
+// exists, so the composite adds one on the way out and strips it on the way
+// back -- which is what lets the same estimator be a step of a Pipeline and a
+// standalone model with one implementation.
+//
+// The separator is "/" because a step name is caller-supplied and could contain
+// almost anything; "/" is refused in a step name by `Pipeline`'s own validation
+// ([§2]), so it cannot collide with one.
+def prefix_arrays($prefix, $arrays) {
+    $out = {};
+    for $k, $v in $arrays.items() { $out[$prefix + "/" + $k] = $v; }
+    return $out;
+}
+def strip_prefix($arrays, $prefix) {
+    $out = {};
+    $lead = $prefix + "/";
+    $n = len($lead);
+    for $k, $v in $arrays.items() {
+        if (len($k) > $n) {
+            if (substr($k, 0, $n) == $lead) {
+                $out[substr($k, $n, len($k) - $n)] = $v;
+            }
+        }
+    }
+    return $out;
+}
+
 // Merge, so a `_state` can assemble its arrays from several packs. Later keys
 // win, which never happens here because every prefix is distinct.
 def merge_arrays($parts) {
@@ -257,6 +285,43 @@ class Estimator {
               + "loaded -- it is the method that must set fitted_, and it must "
               + "run after set_params, which clears it ([K68])";
     }
+
+    // ── composites ([§12.7]) ────────────────────────────────────────────────
+    // A `Pipeline`'s fitted state IS its children's, so persistence has to
+    // recurse -- and the recursion lives in `persist.b`, because rebuilding a
+    // child means constructing an estimator BY NAME and the factory registry is
+    // there. The composite's half of the job is to describe its children and to
+    // accept them back.
+    //
+    // Passing a builder function into `_restore` would have been the obvious
+    // design, and Bantu forbids it: EXTRA ARGUMENTS RAISE ("Too many arguments
+    // for function"), so a third parameter would mean editing all 37 leaf
+    // `_restore` methods to accept something 36 of them ignore. Missing
+    // arguments arrive as null, so the opposite widening would have been free --
+    // an asymmetry worth knowing before designing around it.
+    //
+    // A LEAF RETURNS AN EMPTY LIST, which is what makes this additive: every
+    // existing estimator is already correct.
+    def _children() { return []; }
+    def _restoreChildren($pairs, $spec) {
+        throw this.name_ + "._restoreChildren is not implemented -- only a "
+              + "composite has children to restore, and a leaf estimator's "
+              + "_children() is empty, so this should never be reached";
+    }
+
+    // STRUCTURE, as distinct from state and from parameters: anything a loader
+    // must know to BUILD this estimator that its constructor arguments do not
+    // carry. A `ColumnTransformer`'s column selectors are the case -- its
+    // constructor takes [name, estimator, columns] triples, so there is nothing
+    // to slot a rebuilt child into until the selectors exist.
+    //
+    // It is a hook rather than a special case in `persist.b` because the
+    // alternative was a name check, and a name check would have been needed in
+    // two places -- the top-level save and the child collector -- which is how
+    // the nested `Pipeline([ColumnTransformer, model])` case broke the first
+    // time. Generic here, zero knowledge of particular estimators there.
+    def _structure() { return {}; }
+    def _restoreStructure($keys, $struct) { return this; }
 
     // ── provided, in terms of `this` ────────────────────────────────────────
     // A COPY, not the live dict. It used to return `this.params_` itself, and
@@ -469,6 +534,47 @@ class _Pipeline extends Estimator {
             $i = $i + 1;
         }
         return Pipeline($out);
+    }
+
+    // ── persistence ([§12.7]) ───────────────────────────────────────────────
+    // A Pipeline has NO fitted state of its own: `fit` walks its steps and
+    // every learned number lives in one of them. So its `_state` is empty and
+    // its `_restore` only sets the flag -- which still has to exist, because
+    // `fitted_` is what `load` asserts on, and a composite is not fitted until
+    // its children are.
+    def _state() { return {"arrays": {}, "spec": {}}; }
+    def _restore($arrays, $spec) { this.fitted_ = true; return this; }
+
+    def _children() {
+        $out = [];
+        $i = 0;
+        while ($i < len(this.steps)) {
+            append($out, [this.steps[$i][0], this.steps[$i][1]]);
+            $i = $i + 1;
+        }
+        return $out;
+    }
+
+    // The rebuilt children replace the step list wholesale, and the ORDER is
+    // the saved order rather than the order of whatever this pipeline was
+    // constructed with -- a reloaded Pipeline is the saved one, not the one the
+    // caller happened to hand the loader.
+    def _restoreChildren($pairs, $spec) {
+        $steps = [];
+        $i = 0;
+        while ($i < len($pairs)) {
+            append($steps, [$pairs[$i][0], $pairs[$i][1]]);
+            $i = $i + 1;
+        }
+        this.steps = $steps;
+        this.params_ = {"n_steps": len($steps)};
+        if (len($steps) > 0) {
+            // The task follows the LAST step, as it does at construction, so
+            // `score()` keeps doing the right thing for a reloaded pipeline
+            // ending in a classifier.
+            this.task_ = $steps[len($steps) - 1][1].task();
+        }
+        return this;
     }
 
     def _step_names() {

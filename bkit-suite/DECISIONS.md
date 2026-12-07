@@ -2805,3 +2805,71 @@ made `intercept()` return an array where it used to return a number.
 nothing else, so storing it would be storing the same numbers twice and giving
 them two chances to disagree. The mutation that derives it from a zero prior is
 caught by the posterior gate above, which is the right place for it.
+
+### K81 — the composites: where the recursion goes, and two orders that are both wrong
+
+20 mutations over the composite machinery. **19 of the first 19 that ran were
+caught**, plus one that had been skipped on a bad anchor and then found a real
+duplication. Final: **20 run, 20 caught — the first battery of this phase with
+no survivors.** That is the only evidence worth having that [K78], [K79] and
+[K80] taught something: these tests gated every accessor from the start, rather
+than after a mutation said to.
+
+**The recursion lives in `persist.b`, not in the composite.** A `Pipeline`'s
+fitted state *is* its children's, so persistence has to recurse — and rebuilding
+a child means constructing an estimator **by name**, which needs the factory
+registry. The registry is in `persist.b`, and `base.b` must not learn about it
+([§1] keeps `base.b` to the protocol so `btext` can depend on it). So the
+division is: the composite **describes its children and accepts them back**;
+`persist.b` **owns the registry and drives the walk**.
+
+**The obvious alternative was passing a builder function into `_restore`, and
+Bantu forbids it.** Extra arguments **raise** — measured, `Too many arguments
+for function` — so a third `$build` parameter would have meant editing all 37
+leaf `_restore` methods to accept something 36 of them ignore. *Missing*
+arguments arrive as `null`, so the opposite widening would have been free. The
+asymmetry is worth knowing before designing around it, and it is the reason the
+contract grew two new methods with leaf defaults instead of one wider one.
+
+**Then two orderings, both wrong, and both for reasons that are the rest of the
+package working correctly.** A composite's `get_params()` carries `step__param`
+keys ([§2]) that address through to its children:
+
+1. **Replay them before the children exist** → `set_params` refuses with *"no
+   step named 'sc'"*. The correct refusal to the wrong question: addressing
+   resolves against the step list, and there is no step list yet.
+2. **Replay them after** → each addressed key calls `set_params` on the
+   **child**, which **clears that child's `fitted_`** ([K68]). A correctly
+   restored `StandardScaler` then arrives at `transform` unfitted. K68 doing
+   exactly its job, one level down from where it was designed.
+
+**And they are redundant either way**, which is the resolution: every child's
+own parameters are replayed during its own rebuild, so a composite's addressed
+keys carry nothing that has not already been set. The replay filters out any key
+containing `__`. For a leaf that filter removes nothing, so there is one
+sequence rather than a branch — construct, structure, children, own parameters,
+own state.
+
+**`_structure()` is a hook because a name check would have needed two homes.**
+A `ColumnTransformer`'s column selectors are neither state nor parameters: its
+constructor takes `[name, estimator, columns]` triples, so there is nowhere to
+slot a rebuilt child until the selectors exist. The first implementation special
+-cased `"ColumnTransformer"` in `save` — and the nested
+`Pipeline([ColumnTransformer, model])` case then failed, because a *child*'s
+selectors were never written. A generic `_structure()` / `_restoreStructure()`
+pair put it in one place, and `persist.b` now names no estimator at all outside
+its registry.
+
+**Nesting is depth, not a case.** `Pipeline([ColumnTransformer, model])` and
+`Pipeline([Pipeline, model])` both work because a child is collected by exactly
+the function that collects its parent.
+
+**The skipped mutation found dead code.** Its anchor matched twice: the registry
+and fitted checks existed in **both** `save` and `_collect`. The duplicate made
+the recursive copy dead for the top level, so removing it survived the whole
+suite. They now live in `_collect` alone, at every depth — and the case that
+reaches them is real rather than defensive: **a half-fitted pipeline.**
+`set_params` on one step clears *that step's* flag and nothing propagates, so a
+composite can report `fitted()` while a child does not, through the public API.
+Saving it would write a file with a hole in it; it is now refused, naming the
+step.

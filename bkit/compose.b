@@ -233,6 +233,99 @@ class _ColumnTransformer extends Estimator {
 
     // X may be a [n, p] array or an arctic DataFrame. A frame is materialised
     // ONCE here; every transformer then sees a slice of the same matrix.
+    // ── persistence ([§12.7]) ───────────────────────────────────────────────
+    // Unlike a Pipeline, a ColumnTransformer HAS state of its own, and all of it
+    // is learned: the resolved integer column indices (a spec may name columns
+    // by `arctic` name, which only a fit can turn into indices, [K37]), the
+    // per-spec output WIDTHS, the passthrough indices, the input column count,
+    // and the input column NAMES when it was fitted on a frame.
+    //
+    // All of it is SAVED rather than recomputed. [K6] made that call for the
+    // widths and [K78] generalised it: recomputing is a second implementation
+    // of the rule that produced the numbers. Here it is also impossible --
+    // the widths come from the children's fitted output shapes, and
+    // `output_ranges()` is a published API ([§7.2]) that has to agree with them.
+    //
+    // Everything here is integers, strings or null, so it rides in the JSON
+    // spec and the payload holds only the children's arrays.
+    def _state() {
+        return {"arrays": {},
+                "spec": {"resolved": this.resolved_, "widths": this.widths_,
+                         "rem_idx": this.rem_idx_, "n_in": this.n_in_,
+                         "names_in": this.names_in_}};
+    }
+    def _restore($arrays, $spec) {
+        this.resolved_ = $spec.resolved;
+        this.widths_   = $spec.widths;
+        this.rem_idx_  = $spec.rem_idx;
+        this.n_in_     = $spec.n_in;
+        this.names_in_ = $spec.names_in;
+        this.fitted_   = true;
+        return this;
+    }
+
+    def _children() {
+        $out = [];
+        $i = 0;
+        while ($i < len(this.specs)) {
+            append($out, [this.specs[$i][0], this.specs[$i][1]]);
+            $i = $i + 1;
+        }
+        return $out;
+    }
+
+    // The rebuilt children go back into the spec list, KEEPING each spec's
+    // column selector -- which is a constructor argument rather than fitted
+    // state, so it has to come from somewhere. It comes from the saved spec
+    // list, through `_restoreColumns` below, and `load` calls that first.
+    def _restoreChildren($pairs, $spec) {
+        if (len($pairs) != len(this.specs)) {
+            throw "ColumnTransformer._restoreChildren: the file holds "
+                  + str(len($pairs)) + " transformers and this one was rebuilt "
+                  + "with " + str(len(this.specs)) + " -- the column selectors "
+                  + "must be restored before the children";
+        }
+        $i = 0;
+        while ($i < len($pairs)) {
+            this.specs[$i] = [$pairs[$i][0], $pairs[$i][1], this.specs[$i][2]];
+            $i = $i + 1;
+        }
+        return this;
+    }
+
+    // The column selectors are STRUCTURE rather than state ([§12.7]): this
+    // estimator's constructor takes [name, estimator, columns] triples, so a
+    // loader has nothing to slot a rebuilt child into until it knows them. They
+    // are strings, numbers or lists of either, so they ride in the JSON spec.
+    def _structure() {
+        $out = [];
+        $i = 0;
+        while ($i < len(this.specs)) { append($out, this.specs[$i][2]); $i = $i + 1; }
+        return {"columns": $out};
+    }
+    def _restoreStructure($names, $struct) {
+        $cols = $struct.columns;
+        if (type($cols) != "list") {
+            throw "ColumnTransformer._restoreStructure: the file has no column "
+                  + "selectors, and the specs cannot be rebuilt without them";
+        }
+        if (len($names) != len($cols)) {
+            throw "ColumnTransformer._restoreStructure: " + str(len($names))
+                  + " names against " + str(len($cols)) + " column selectors";
+        }
+        $out = [];
+        $i = 0;
+        while ($i < len($names)) {
+            // The estimator slot is filled by _restoreChildren; null here is a
+            // placeholder the loader replaces in the next call, and nothing
+            // reads the spec list in between.
+            append($out, [$names[$i], null, $cols[$i]]);
+            $i = $i + 1;
+        }
+        this.specs = $out;
+        return this;
+    }
+
     def _matrix($X, $who) {
         if (_isFrame($X)) {
             return [$X.to_ndarray(null), $X.columns()];

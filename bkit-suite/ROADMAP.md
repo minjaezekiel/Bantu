@@ -407,14 +407,25 @@ bit-identically to the model that was saved.**
 | `DBSCAN`, the one with no prediction to compare | `predict` refuses by name ([§11.5]), so its round trip is gated on `labels()`, `core_mask()`, `n_clusters()` and `n_noise()` — and on the reloaded model **still refusing** `predict`, because persistence must not hand it a capability it never had | [x] |
 | **a reloaded PCA that lost its mean silently becomes a TruncatedSVD** | `transform` skips centring when `mean_` is null, which is how TruncatedSVD works ([§10.4]) — so the failure is a plausible transform of the wrong thing, with no error and no NaN. Gated by [§10.4]'s own disagreement test, across a file ([K80]) | [x] |
 | measured | kNN over 2000 × 12 writes **224,653 bytes** against 192,000 for the raw f64 matrix alone — the only estimator whose payload scales with the **data** rather than the model | [x] |
-| the composites | `Pipeline` and `ColumnTransformer` save their children's states recursively: spec-within-spec, arrays namespaced by step | [ ] |
+| the composites | `Pipeline` and `ColumnTransformer`, recursively: a child's arrays namespaced under its step key, its descriptor in the header. **The recursion lives in `persist.b`, not in the composite** ([K81]) — rebuilding a child means constructing by name, and the registry is there; a composite only describes its children and accepts them back | [x] |
+| passing a builder into `_restore` was impossible | **extra arguments RAISE** in Bantu (measured), so a third parameter would have meant editing all 37 leaf `_restore` methods to accept something 36 ignore. Missing arguments arrive as `null`, so the opposite widening would have been free — an asymmetry worth knowing before designing around it | [x] |
+| a composite's addressed parameters are **not** replayed | `get_params()` carries `step__param` keys that resolve against the step list: replay them early and `set_params` refuses ("no step named 'sc'"), replay them late and each calls `set_params` on the **child**, clearing the `fitted_` that was just set ([K68] doing its job one level down). They are also redundant — every child's parameters are replayed during its own rebuild — so the replay filters any key containing `__` | [x] |
+| `_structure()`, a generic hook | a `ColumnTransformer`'s column selectors are structure rather than state: its constructor takes triples, so there is nowhere to slot a rebuilt child until they exist. A name check in `persist.b` would have been needed in **two** places, which is how the nested `Pipeline([ColumnTransformer, model])` case broke first time | [x] |
+| nesting is depth, not a case | `Pipeline([ColumnTransformer, model])` and `Pipeline([Pipeline, model])` both work because a child is collected by the same function that collects its parent | [x] |
+| a **half-fitted** pipeline is refused | `set_params` on one step clears that step's flag and nothing propagates, so a composite can report `fitted()` while a child does not — reachable through the public API, and now refused by name ([K81]) | [x] |
 
-**Parts 1, 2 and 3 are done** — **all 37 estimators** registered, 52 round
-trips all bit-identical — gated by `tests/bkit_persist_test.b` (**128
-assertions**)
-behind three batteries: **23 mutations for part 1** (22 caught, 1 equivalent,
-[K78]), **16 for part 2** (16 caught, [K79]) and **22 for part 3** (22 caught,
-[K80]). **61 mutations, 60 caught, 1 equivalent.**
+**K11 IS COMPLETE** — **all 39** registered (37 leaf estimators and both
+composites), 56 round trips all bit-identical — gated by
+`tests/bkit_persist_test.b` (**152 assertions**)
+behind four batteries: **23 for part 1** (22 caught, 1 equivalent, [K78]),
+**16 for part 2** (16 caught, [K79]), **22 for part 3** (22 caught, [K80]) and
+**20 for part 4** (20 caught, [K81]). **81 mutations, 80 caught, 1
+equivalent.**
+
+**Part 4 was the first battery of the phase with no survivors**, and that is
+the only evidence worth having that the previous three taught something: its
+tests gated every accessor from the start rather than after a mutation said
+to.
 
 **Part 1's lesson was about the test helper**: `raises()` checks that something
 threw, not *which* guard fired, so six of its seven survivors passed for the
@@ -469,25 +480,30 @@ Datasets fetched and SHA-256 verified, **never committed** — the method
 
 ## Where to resume
 
-**K0–K10 are done, and K11's parts 1, 2 and 3 with them — all 37 of the
-package's estimators save and load bit-identically. What remains of K11 is the
-composites: `Pipeline` and `ColumnTransformer`.**
+**K0–K11 are done. Only K12 remains** — the package docs, the samples and the
+accuracy gates.
 
-They are a different shape from everything done so far, and the design says how
-([§12.6]): their state *is* their children's, recursively. So a composite's spec
-holds its children's specs and its arrays are namespaced by step — which means
-`persist.b` needs a recursive `_state` rather than a flat one, and the registry
-needs an entry that can rebuild a `Pipeline`'s step list before restoring into
-it. `Pipeline.clone()` is already **deep** ([K2]), so the pattern for walking
-children exists; what is new is that the parameter dict alone does not describe
-the structure — a `Pipeline` with two steps and one with three take the same
-constructor.
+**K12's gates are the ones `persist.b` was built for**: every number is measured
+from a **reloaded** `.btsd` model rather than from memory, which is the method
+[B25] established and the reason btorch quotes its MNIST figures from a reloaded
+checkpoint. The datasets are fetched and SHA-256 verified, never committed.
 
-**Then K12** — the package docs, samples and the accuracy gates — is the last
-phase, and its gates are the ones `persist.b` was built for: every number is to
-be measured from a **reloaded** `.btsd` model rather than from memory, which is
-the method `get_mnist.sh` established ([B25]) and the reason btorch quotes its
-MNIST figures from a reloaded checkpoint.
+| gate | dataset | target |
+|---|---|---|
+| GBDT binary | adult / census income | **≥ 87% accuracy, ≥ 0.92 ROC-AUC** |
+| GBDT regression | california housing | **RMSE ≤ 0.50** |
+| Random forest | covertype subset | ≥ 85% accuracy |
+| Logistic regression | breast cancer | ≥ 97% accuracy |
+| k-means | synthetic, known centroids | within 1e-6 |
+| PCA | synthetic | agrees with numba's SVD to 1e-10 |
+
+**Three things K12 should not rediscover.** The accuracy numbers are the first
+in this package measured on **real** data rather than on a fixture, so the
+fetch-and-verify script is part of the gate, not a convenience. `docs/bkit.md`
+and `docs/bkit-tutorial.md` do not exist yet and are listed in `package.json`'s
+`docs` field, which currently points only at the architecture doc. And the
+standing rule from K11's four batteries still applies to anything K12 adds:
+**gate every accessor an estimator exposes, not the headline output** ([K80]).
 
 **K0–K7 are done, and K8's boosters are done; the forests are what remains of K8.** It inherits
 a split finder that has already been checked against an independent criterion
@@ -508,15 +524,15 @@ objectives and early stopping — not split finding.
    both histograms required to choose an identical split.
 
 `base.b` is 391 lines, `preprocess.b` 1,011, `selection.b` 1,051, `metrics.b` 695,
-`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271, `cluster.b` 779, `neighbors.b` 1,140 and `persist.b` 268, over the
+`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271, `cluster.b` 779, `neighbors.b` 1,140 and `persist.b` 399, over the
 `tree_` family in `bantu-src/compiler/src/tree_native.hpp`;
 `tests/bkit_base_test.b` is 61 assertions,
 `tests/bkit_preprocess_test.b` 174, `tests/bkit_selection_test.b`
 117, `tests/bkit_metrics_test.b` 123, `tests/bkit_linear_test.b` 135,
 `tests/bkit_compose_test.b` 77, `tests/bkit_tree_test.b` 229,
 `tests/bkit_ensemble_test.b` 210, `tests/bkit_decompose_test.b` 44,
-`tests/bkit_cluster_test.b` 143, `tests/bkit_neighbors_test.b` 192, `tests/bkit_persist_test.b` 128 and
-`tests/bkit_protocol_test.b` 78 registry entries — **1,725 assertions**, all
+`tests/bkit_cluster_test.b` 143, `tests/bkit_neighbors_test.b` 192, `tests/bkit_persist_test.b` 152 and
+`tests/bkit_protocol_test.b` 78 registry entries — **1,749 assertions**, all
 green. Read
 [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) first, then
 [`DECISIONS.md`](DECISIONS.md).
