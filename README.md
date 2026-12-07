@@ -1,14 +1,14 @@
 # Bantu
 
-**Bantu Programming Language v1.4.0 — in development.** The last published
-release is **v1.3.2** (2026-09-06); everything in the v1.4.0 section below is in
-this source tree and not yet in a downloadable binary. The distinction matters
-in practice: v1.3.2 contains **none** of the native array, imaging, columnar or
-crypto builtins, so the packages in this repository cannot run on it. `bantu
-engine` says so precisely, and `bantu install` refuses rather than failing
-later — see [What's New in v1.4.0](#whats-new-in-v140).
+**Bantu Programming Language v1.4.0.** Upstream published v1.4.0 on 2026-10-17;
+this tree is **ahead of that release**, and everything in the v1.4.0 section
+below is in these sources. The distinction matters in practice: the published
+binary contains **none** of the native array, imaging, columnar or crypto
+builtins, so the packages in this repository cannot run on it. `bantu engine`
+says so precisely, and `bantu install` refuses rather than failing later — see
+[What's New in v1.4.0](#whats-new-in-v140).
 
-A high-level, dynamically-typed programming language implemented as a tree-walking interpreter in C++17. The entire toolchain — interpreter, linter, package manager, HTTP server, WebRTC engine, SQLite/PostgreSQL drivers, FFI, project scaffolding, VSCode extension, and cross-platform desktop installer generator — ships as a single static binary with zero runtime dependencies.
+A high-level, dynamically-typed programming language implemented as a tree-walking interpreter in C++17. The entire toolchain — interpreter, linter, package manager, cycle-collecting runtime, HTTP server, WebSocket engine, WebRTC engine, SQLite/PostgreSQL drivers, FFI, native n-d arrays, matplotlib-style charts with a byte-identical SVG+PNG raster backend, project scaffolding, VSCode extension, and cross-platform desktop installer generator — ships as a single static binary with zero runtime dependencies.
 
 ```bash
 bantu --version     # → Bantu v1.4.0
@@ -110,6 +110,16 @@ bantu engine --check-table
   understood. Compound ranges, `||`, upper bounds and prerelease metadata are
   refused **by name** — a range nobody can parse must not quietly become "any
   version", because that is the same silence the field replaced.
+
+### Merged from upstream's v1.4.0 release
+
+Two builtins that came from upstream's published v1.4.0 rather than from this
+tree's library work, and are documented here because nothing above covers them:
+
+| Change | Highlights |
+|---|---|
+| **`sua.fs` filesystem namespace** | Twenty-six native builtins: `exists`, `stat`, `mkdir`/`mkdirp`, `rmdir`/`rmdir_rec`, `remove`, `rename`, `copy`/`copy_rec`, `readdir`/`listdir`, `cwd`/`chdir`, `tempdir`, `abspath`/`basename`/`dirname`/`join`/`split`, `readfile`/`writefile`/`appendfile` (with `_bytes` binary variants), `chmod`. POSIX and Windows. Gated by `tests/fs_test.b`. |
+| **`format()` string formatting** | Python-style: `format("Hello, {}!", "World")`, `{0}`/`{1}` positional, `format("{name} is {age}", {"name": "Ada", "age": 36})` keyed, and `{{`/`}}` escapes. Gated by `tests/format_test.b`. |
 
 ## What's New in v1.3.0
 
