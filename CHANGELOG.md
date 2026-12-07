@@ -9,6 +9,45 @@ All notable changes to the Bantu programming language are documented in this fil
 
 ### Added
 
+- **[feature] `nd_conv2d_dw` / `nd_conv2d_dx` — the two backward convolutions, and the routing
+  they delete.** `nd_conv2d` made the forward direct, but a training step still paid `im2col`'s
+  full cost, because the composed backward needs the `cols` a direct forward skips: `dW = Gᵀ·cols`
+  rebuilds it. So `bt.conv2d` had to **route around its own forward kernel** whenever a gradient
+  was wanted. **That branch is gone.**
+
+  | 32→32 conv, 64×64, batch 16 | 1 thread | 12 threads |
+  |---|---|---|
+  | `dW` composed (`Gᵀ·cols`) | 340 ms | 316 ms |
+  | `dW` direct | **178 ms (1.91×)** | **28 ms (43.1 GFLOP/s, 11.3×)** |
+  | `dX` composed (`col2im(G·Wmat)`) | 364 ms | 219 ms |
+  | `dX` direct | **178 ms (2.04×)** | **34 ms (35.5 GFLOP/s, 6.4×)** |
+  | a full training step | — | 512 → **184 ms (2.78×)** |
+
+  **Bit-identity is again the gate, and unlike the forward's it is not free.** The forward got the
+  summation order for nothing: `im2col`+GEMM sums over `k = ci·KH·KW + kh·KW + kw` ascending, which
+  is what `ci`/`kh`/`kw` loops do anyway. The backward's order had to be read off the code. `dW`
+  agrees — `Gᵀ·cols` contracts over `(n, oh, ow)` ascending and `(kh, kw)` indexes *different*
+  accumulators that never interact. `dX` **disagrees**: `G·Wᵀ` completes an inner sum over `co`
+  before `col2im` adds it to the pixel, while a fast kernel wants `co` outermost. So
+  `nd_conv2d_dx` runs its kernel taps **backwards** — `kh`, `kw` descending, which makes `oh`, `ow`
+  ascend, exactly `col2im`'s order — and recovers the `co` sum in a 4.6 KB L1 accumulator.
+
+  Gated by `nd_tobytes` equality against `nd_matmul` + `nd_col2im`/`nd_im2col` over ten geometries
+  at every thread count, **including a gradient that has been through a `relu`**, because a
+  post-ReLU gradient is full of exact zeros and that is where the three signed-zero skip deviations
+  live. `tests/numba_conv2d_test.b` 49 → **102** assertions; `tests/btorch_conv_test.b` asserts both
+  gradients bit-equal to the composition they replaced.
+
+  **`dW` took three loop orders, and the first two were slower than the path they replaced** (430 ms
+  = 0.70×, then 679 ms = 0.50×). `ow` innermost is a *reduction into a scalar*, which cannot be
+  vectorised or even pipelined without reassociating it — and reassociation is what bit-identity
+  forbids. Putting the nine taps innermost gave nine independent chains but moved the accumulators
+  out of registers into L1. What works is unrolling over `co`: four accumulators in named scalars,
+  four independent chains, one load of the `x` row feeding all four. The sharper lesson:
+  **bit-identity costs no performance, but it dictates which axis you may unroll** — reassociation
+  is forbidden, interleaving independent *outputs* is free. Design: `docs/generative-architecture.md`
+  §G2b, written before the code.
+
 - **[feature] `nd_conv2d` — a direct convolution that never builds the column matrix, and is
   bit-identical to the one that did.** Convolution is every layer of a generator and of a
   discriminator, and it ran at **6.2 GFLOP/s where plain GEMM did 31.6**. The cause was never the

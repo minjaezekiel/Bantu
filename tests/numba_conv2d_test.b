@@ -72,6 +72,38 @@ def direct($x, $w, $g) {
     return nd_conv2d($x, $w, $g[0], $g[1], $g[2], $g[3], $g[4], $g[5]);
 }
 
+// ── the backward references, equally not written for the test ───────────────
+// These two ARE the path btorch's conv2d backward used until G2b: dW = Gᵀ·cols
+// and dX = col2im(G·Wmat), with G laid out [N·OH·OW, Cout]. Every piece is
+// gated elsewhere, and nd_col2im's adjointness to nd_im2col is asserted over
+// eight geometries in numba_manip_test.b.
+def _gmat($gr, $ws) {
+    $gs = np.shape($gr);
+    return np.reshape(np.ascontiguous(np.transpose($gr, [0, 2, 3, 1])),
+                      [$gs[0] * $gs[2] * $gs[3], $ws[0]]);
+}
+def comp_dw($x, $w, $gr, $g) {
+    $ws = np.shape($w);
+    $cols = nd_im2col($x, $ws[2], $ws[3], $g[0], $g[1], $g[2], $g[3], $g[4], $g[5]);
+    return np.reshape(np.matmul(np.transpose(_gmat($gr, $ws), null), $cols), $ws);
+}
+def comp_dx($x, $w, $gr, $g) {
+    $xs = np.shape($x);
+    $ws = np.shape($w);
+    $wmat = np.reshape($w, [$ws[0], $ws[1] * $ws[2] * $ws[3]]);
+    return nd_col2im(np.matmul(_gmat($gr, $ws), $wmat), $xs, $ws[2], $ws[3],
+                     $g[0], $g[1], $g[2], $g[3], $g[4], $g[5]);
+}
+def dirw($x, $w, $gr, $g) {
+    $ws = np.shape($w);
+    return nd_conv2d_dw($gr, $x, $ws[2], $ws[3],
+                        $g[0], $g[1], $g[2], $g[3], $g[4], $g[5]);
+}
+def dirx($x, $w, $gr, $g) {
+    return nd_conv2d_dx($gr, $w, np.shape($x),
+                        $g[0], $g[1], $g[2], $g[3], $g[4], $g[5]);
+}
+
 print("========================================");
 print("  numba — nd_conv2d, the direct convolution");
 print("========================================");
@@ -281,6 +313,188 @@ ok(1.0 * $tc / (1.0 * $td) > 2.0,
    + "column matrix that is no longer written and read back");
 nd_set_threads(1);
 } catch ($e) { section_threw("tier 4", $e); }
+
+print("");
+print("== nd_conv2d_dw / nd_conv2d_dx: the two BACKWARD convolutions ==");
+// Design: docs/generative-architecture.md G2b, written before the code.
+//
+// BIT-IDENTITY IS AGAIN THE GATE, and for the backward it is NOT FREE. The
+// forward got it for nothing: im2col+GEMM sums over k = ci·KH·KW + kh·KW + kw
+// ascending, which is just what ci/kh/kw loops do. The backward's composed order
+// had to be read off the code instead:
+//
+//   * dW = Gᵀ · cols contracts over row = (n, oh, ow) ascending, and (kh, kw)
+//     indexes DIFFERENT accumulators which never interact -- so (kh,kw) may sit
+//     anywhere in the loop nest. That free hand is what makes dW the easy one.
+//   * dX does NOT agree. dcols = G · Wᵀ fixes an inner sum over `co`, and
+//     col2im then adds those per-(oh,ow) results to the pixel in (oh,ow)
+//     ascending order -- the co sum COMPLETED FIRST. A fast kernel wants co
+//     outermost so G[n,co] streams once, and swapping those two loops changes
+//     the bits. So nd_conv2d_dx runs its taps BACKWARDS (kh, kw descending,
+//     which makes oh, ow ascend) and recovers the co sum in a small L1
+//     accumulator.
+//
+// If either of those orderings is wrong the assertions below go red, which is
+// the only reason to prefer a byte comparison over a tolerance here: a gradient
+// that is close but regrouped is indistinguishable from one that is close but
+// WRONG, and K69 and K70 are both cases where that passed.
+try {
+np.seed(23);
+$i = 0;
+while ($i < len($cases)) {
+    $c = $cases[$i];
+    $x  = np.randn($c[1], 0.0, 1.0);
+    $w  = np.randn($c[2], 0.0, 1.0);
+    $o  = np.to_list(nd_conv_outsize($c[1][2], $c[1][3], $c[2][2], $c[2][3],
+                                     $c[3][0], $c[3][1], $c[3][2], $c[3][3],
+                                     $c[3][4], $c[3][5]));
+    $gr = np.randn([$c[1][0], $c[2][0], $o[0], $o[1]], 0.0, 1.0);
+    $g  = $c[3];
+    ok(bits(comp_dw($x, $w, $gr, $g)) == bits(dirw($x, $w, $gr, $g)),
+       $c[0] + ": dW BIT-IDENTICAL to matmul(Gᵀ, im2col(x))");
+    ok(bits(comp_dx($x, $w, $gr, $g)) == bits(dirx($x, $w, $gr, $g)),
+       $c[0] + ": dX BIT-IDENTICAL to col2im(matmul(G, Wmat))");
+    $i = $i + 1;
+}
+} catch ($e) { section_threw("backward bit-identity", $e); }
+
+print("");
+print("== and with the exact zeros a ReLU backward produces ==");
+try {
+// THIS MATTERS MORE THAN THE FORWARD'S EQUIVALENT CASE. Both gemms skip the
+// multiply when the LEFT operand is exactly 0.0, and these kernels do not
+// branch on it. Not skipping 0·b is bit-identical to skipping it unless b is
+// inf or NaN -- the subtlety being that adding ±0.0 can only change an
+// accumulator that is -0.0, and an accumulator starting at +0.0 can never
+// BECOME -0.0. All four code paths start at +0.0.
+//
+// A post-ReLU gradient is FULL of exact zeros, so this is the common case
+// rather than an edge, and a dense random gradient would never have reached it.
+np.seed(29);
+$x  = np.randn([3, 4, 9, 9], 0.0, 1.0);
+$w  = np.randn([5, 4, 3, 3], 0.0, 1.0);
+$g  = [1, 1, 1, 1, 1, 1];
+$raw = np.randn([3, 5, 9, 9], 0.0, 1.0);
+$gr  = np.maximum($raw, 0.0, null);           // roughly half of it exactly 0.0
+// Assert the FIXTURE's own precondition first -- a gradient that turned out to
+// be dense would make both assertions below pass while proving nothing (the
+// standing lesson from K11's mutation batteries).
+$zeros = np.sum(np.equal($gr, 0.0, null), null, null);
+ok(sc($zeros) > 400.0,
+   "the fixture really is mostly zeros (" + str(sc($zeros)) + " of 1215)");
+ok(bits(comp_dw($x, $w, $gr, $g)) == bits(dirw($x, $w, $gr, $g)),
+   "dW is bit-identical on a relu'd gradient");
+ok(bits(comp_dx($x, $w, $gr, $g)) == bits(dirx($x, $w, $gr, $g)),
+   "dX is bit-identical on a relu'd gradient");
+// And with zeros in the WEIGHT too, which is the other operand nd_conv2d_dx
+// skips on.
+$wz = np.multiply($w, np.greater(np.randn([5, 4, 3, 3], 0.0, 1.0), 0.0, null), null);
+ok(bits(comp_dx($x, $wz, $gr, $g)) == bits(dirx($x, $wz, $gr, $g)),
+   "and with half the weight exactly zero as well");
+} catch ($e) { section_threw("relu zeros", $e); }
+
+print("");
+print("== the backward answers do not move with the thread count ==");
+try {
+// dW parallelises over (co-block, ci) and dX over (n, ci); both counts are
+// functions of the shape alone, and neither touches another unit's output. dX
+// specifically CANNOT go over (n, co) -- every co contributes to every ci -- so
+// this is the assertion that would catch that mistake.
+np.seed(31);
+$x  = np.randn([6, 8, 20, 20], 0.0, 1.0);
+$w  = np.randn([8, 8, 3, 3], 0.0, 1.0);
+$g  = [1, 1, 1, 1, 1, 1];
+$gr = np.randn([6, 8, 20, 20], 0.0, 1.0);
+$rw = null; $rx = null;
+$counts = [1, 2, 3, 4, 8, nd_hardware_threads()];
+$i = 0;
+while ($i < len($counts)) {
+    nd_set_threads($counts[$i]);
+    $bw = bits(dirw($x, $w, $gr, $g));
+    $bx = bits(dirx($x, $w, $gr, $g));
+    if ($rw == null) { $rw = $bw; $rx = $bx; }
+    else {
+        ok($bw == $rw, "dW: " + str($counts[$i]) + " threads, byte-identical");
+        ok($bx == $rx, "dX: " + str($counts[$i]) + " threads, byte-identical");
+    }
+    $i = $i + 1;
+}
+nd_set_threads(nd_hardware_threads());
+ok(bits(dirw($x, $w, $gr, $g)) == bits(comp_dw($x, $w, $gr, $g)),
+   "threaded, dW still matches the composed path bit for bit");
+ok(bits(dirx($x, $w, $gr, $g)) == bits(comp_dx($x, $w, $gr, $g)),
+   "threaded, dX still matches the composed path bit for bit");
+nd_set_threads(1);
+} catch ($e) { section_threw("backward thread invariance", $e); }
+
+print("");
+print("== the backward kernels reject what they cannot do ==");
+try {
+$x  = np.randn([2, 3, 8, 8], 0.0, 1.0);
+$w  = np.randn([4, 3, 3, 3], 0.0, 1.0);
+$gr = np.randn([2, 4, 8, 8], 0.0, 1.0);
+raises(def() { return nd_conv2d_dw($gr, $x, 3, 3); },
+       "dw without padding: the gradient shape then disagrees");
+raises(def() { return nd_conv2d_dw(np.randn([2, 4, 3, 3], 0.0, 1.0), $x, 3, 3, 1,1,1,1,1,1); },
+       "dw with a gradient of the wrong OH/OW");
+raises(def() { return nd_conv2d_dw(np.randn([3, 4, 8, 8], 0.0, 1.0), $x, 3, 3, 1,1,1,1,1,1); },
+       "dw with a gradient of the wrong batch");
+raises(def() { return nd_conv2d_dw(np.reshape($gr, [2, 4, 64]), $x, 3, 3, 1,1,1,1,1,1); },
+       "dw with a 3-d gradient");
+raises(def() { return nd_conv2d_dx($gr, $w, [2, 3, 8, 8]); },
+       "dx without padding: the gradient shape then disagrees");
+raises(def() { return nd_conv2d_dx($gr, $w, [2, 5, 8, 8], 1,1,1,1,1,1); },
+       "dx where the weight's Cin disagrees with the shape");
+raises(def() { return nd_conv2d_dx($gr, $w, [2, 3, 8], 1,1,1,1,1,1); },
+       "dx with a 3-element shape");
+raises(def() { return nd_conv2d_dx($gr, $w, "nope", 1,1,1,1,1,1); },
+       "dx with a shape that is not a list");
+raises(def() { return nd_conv2d_dx(np.randn([2, 9, 8, 8], 0.0, 1.0), $w, [2,3,8,8], 1,1,1,1,1,1); },
+       "dx where the gradient's Cout disagrees with the weight");
+raises(def() { return nd_conv2d_dw($gr, $x, 0, 3, 1,1,1,1,1,1); },
+       "dw with a zero kernel height");
+raises(def() { return nd_conv2d_dx($gr, $w, [2,3,8,8], 0,1,1,1,1,1); },
+       "dx with a zero stride");
+} catch ($e) { section_threw("backward validation", $e); }
+
+print("");
+print("== tier 4: the backward at the real shape ==");
+try {
+// The same layer G2 measured, now in the direction that made G2a route around
+// its own forward kernel: the composed backward rebuilds `cols`, so a training
+// step paid im2col's full cost anyway.
+np.seed(11);
+$x  = np.randn([16, 32, 64, 64], 0.0, 1.0);
+$w  = np.randn([32, 32, 3, 3], 0.0, 1.0);
+$gr = np.randn([16, 32, 64, 64], 0.0, 1.0);
+$g  = [1, 1, 1, 1, 1, 1];
+$gflop = 2.0 * 16.0 * 32.0 * 64.0 * 64.0 * 32.0 * 9.0 / 1000000000.0;
+nd_set_threads(nd_hardware_threads());
+comp_dw($x, $w, $gr, $g); dirw($x, $w, $gr, $g);
+comp_dx($x, $w, $gr, $g); dirx($x, $w, $gr, $g);
+$t0 = clock(); $a = comp_dw($x, $w, $gr, $g); $tcw = clock() - $t0;
+$t0 = clock(); $b = dirw($x, $w, $gr, $g);    $tdw = clock() - $t0;
+$t0 = clock(); $c = comp_dx($x, $w, $gr, $g); $tcx = clock() - $t0;
+$t0 = clock(); $d = dirx($x, $w, $gr, $g);    $tdx = clock() - $t0;
+print("        dW  composed " + str($tcw) + " ms (" + str($gflop / ($tcw / 1000.0))
+      + " GFLOP/s)   direct " + str($tdw) + " ms (" + str($gflop / ($tdw / 1000.0))
+      + " GFLOP/s)   " + str(1.0 * $tcw / (1.0 * $tdw)) + "x");
+print("        dX  composed " + str($tcx) + " ms (" + str($gflop / ($tcx / 1000.0))
+      + " GFLOP/s)   direct " + str($tdx) + " ms (" + str($gflop / ($tdx / 1000.0))
+      + " GFLOP/s)   " + str(1.0 * $tcx / (1.0 * $tdx)) + "x");
+ok(bits($a) == bits($b), "dW at the real shape is still BIT-IDENTICAL");
+ok(bits($c) == bits($d), "dX at the real shape is still BIT-IDENTICAL");
+ok($tdw < $tcw, "dW is faster: " + str($tdw) + " ms against " + str($tcw));
+ok($tdx < $tcx, "dX is faster: " + str($tdx) + " ms against " + str($tcx));
+// A floor rather than the measured figure, so the gate reports a REGRESSION
+// rather than tracking the machine. Measured 11.3x and 6.2x at 12 threads;
+// single-threaded these are 1.9x and 2.0x, so 1.5x holds at any thread count.
+ok(1.0 * $tcw / (1.0 * $tdw) > 1.5,
+   "dW by more than 1.5x (" + str(1.0 * $tcw / (1.0 * $tdw)) + "x)");
+ok(1.0 * $tcx / (1.0 * $tdx) > 1.5,
+   "dX by more than 1.5x (" + str(1.0 * $tcx / (1.0 * $tdx)) + "x)");
+nd_set_threads(1);
+} catch ($e) { section_threw("tier 4 backward", $e); }
 
 print("");
 print("========================================");

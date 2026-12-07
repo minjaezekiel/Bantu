@@ -763,6 +763,364 @@ inline void registerManip(const DefineFn& define) {
         return wrap(out);
     });
 
+    // ── nd_conv2d_dw / nd_conv2d_dx: the two BACKWARD convolutions ───────────
+    //
+    //   dW[co,ci,kh,kw] = sum over (n,oh,ow)  of G[n,co,oh,ow] * X[n,ci,ih,iw]
+    //   dX[n,ci,ih,iw]  = sum over (co,kh,kw) of G[n,co,oh,ow] * W[co,ci,kh,kw]
+    //
+    // nd_conv2d made the FORWARD direct and a training step still paid im2col's
+    // full cost, because the composed backward needs `cols` -- so the forward
+    // kernel is routed around whenever a gradient is wanted
+    // (generative-architecture.md G2a). These two remove that.
+    //
+    // BIT-IDENTITY IS AGAIN THE GATE, AND HERE IT IS NOT FREE. The forward got
+    // it for nothing: im2col+GEMM sums over k = ci*KH*KW + kh*KW + kw ascending,
+    // which is just what ci/kh/kw loops do. The backward's composed order has to
+    // be read off the code instead (G2b):
+    //
+    //   * gemmContigT and gemmTransAT both sum MONOTONICALLY ASCENDING in the
+    //     contraction index, and both skip when the LEFT operand is exactly 0.0;
+    //   * nd_col2im accumulates with rows (n, oh, ow) ascending OUTERMOST.
+    //
+    // For dW the two agree. dW = G^T . cols contracts over row = (n, oh, ow), so
+    // each output is summed in (n,oh,ow) ascending order -- and (kh,kw) indexes
+    // DIFFERENT accumulators, which never interact, so (kh,kw) may sit anywhere
+    // in the loop nest. That free hand is what makes dW the easy one.
+    //
+    // For dX they disagree. dcols = G . W^T fixes an inner sum over `co`, and
+    // col2im then adds those per-(oh,ow) results to the pixel in (oh,ow)
+    // ascending order -- the co sum COMPLETED BEFORE anything reaches the pixel:
+    //
+    //   dX[pixel] = sum over (oh,ow) ascending of ( sum over co ascending )
+    //
+    // A fast kernel wants co outermost so G[n,co] streams once. Floating-point
+    // addition is not associative, so swapping those two loops CHANGES THE BITS,
+    // and a tolerance-gated backward is exactly how K69 and K70 passed while
+    // being wrong. Gradient bit-order is not a nicety either: thread-count
+    // invariance (D3) and resuming a checkpoint onto the same trajectory both
+    // rest on it. So both orderings below are chosen to recover it.
+
+    // nd_conv2d_dw(g, x, kh, kw, sh?, sw?, ph?, pw?, dh?, dw?) -> [Cout,Cin,KH,KW]
+    //
+    // NINE ACCUMULATORS IN REGISTERS. The free hand over (kh,kw) means the whole
+    // KH*KW block is accumulated in ONE streaming pass: walk (n, oh, ow)
+    // ascending once and add each tap's product to its own accumulator. So
+    // G[n,co] and X[n,ci] are read once per (co,ci) pair rather than KH*KW
+    // times -- on the G2 shape 1 GB of traffic instead of 9.4 GB.
+    //
+    // The rejected alternative is one dot product per (co,ci,kh,kw) output:
+    // simpler, equally bit-identical, and it re-reads both operands KH*KW times.
+    // That is G2a's first loop order all over again, which is the reason to
+    // write the traffic down before writing the loop.
+    define("nd_conv2d_dw", [convGeom](std::vector<Value> args) -> Value {
+        if (args.size() < 4) {
+            throw std::runtime_error("nd_conv2d_dw(g, x, kh, kw, sh?, sw?, ph?, pw?, dh?, dw?) "
+                "needs the upstream gradient, the input and a kernel size");
+        }
+        ArrayPtr gA = asArray(toArrayValue(args[0], "nd_conv2d_dw"));
+        ArrayPtr xA = asArray(toArrayValue(args[1], "nd_conv2d_dw"));
+        if (gA->ndim() != 4) {
+            throw std::runtime_error("nd_conv2d_dw: expected a 4-d [N, Cout, OH, OW] gradient, got " +
+                shapeStr(gA->shape));
+        }
+        if (xA->ndim() != 4) {
+            throw std::runtime_error("nd_conv2d_dw: expected a 4-d [N, Cin, H, W] input, got " +
+                shapeStr(xA->shape));
+        }
+        const ConvGeom g = convGeom(xA, args, 2, "nd_conv2d_dw");
+        const size_t Cout = gA->shape[1];
+        if (gA->shape[0] != g.N) {
+            throw std::runtime_error("nd_conv2d_dw: the gradient has batch " +
+                std::to_string(gA->shape[0]) + " but the input has " + std::to_string(g.N));
+        }
+        if (gA->shape[2] != g.OH || gA->shape[3] != g.OW) {
+            throw std::runtime_error("nd_conv2d_dw: the gradient is " + shapeStr(gA->shape) +
+                " but this input, kernel and stride give an output of [" +
+                std::to_string(g.N) + ", Cout, " + std::to_string(g.OH) + ", " +
+                std::to_string(g.OW) + "]");
+        }
+        ArrayPtr out = makeArray({ Cout, g.C, g.KH, g.KW }, DType::F64, "nd_conv2d_dw");
+        if (out->size() == 0 || gA->size() == 0) return wrap(out);
+
+        ArrayPtr gc = (gA->isCContig() && gA->dtype == DType::F64)
+                        ? gA : contiguousCopy(gA, DType::F64);
+        ArrayPtr xc = (xA->isCContig() && xA->dtype == DType::F64)
+                        ? xA : contiguousCopy(xA, DType::F64);
+        const double* NB_RESTRICT G = gc->ptr<double>();
+        const double* NB_RESTRICT X = xc->ptr<double>();
+        double* NB_RESTRICT O = out->ptr<double>();
+
+        const size_t Cin = g.C, H = g.H, Wd = g.W;
+        const size_t KH = g.KH, KW = g.KW, OH = g.OH, OW = g.OW;
+        const size_t taps = KH * KW;
+        const size_t planeSz = OH * OW;
+        const size_t imgPl   = H * Wd;
+        const ptrdiff_t PH = (ptrdiff_t)g.PH, PW = (ptrdiff_t)g.PW;
+
+        // One unit per (co-BLOCK, ci): each writes its own CB*KH*KW slice of a
+        // [Cout, Cin, KH, KW] output and touches no other -- parallel.hpp's
+        // first accepted form. The block is CB wide because the inner loop
+        // unrolls over co (see below); it is a fixed 4, so the unit count is
+        // ceil(Cout/4)*Cin -- a function of the shape alone (contract point 1),
+        // never of the thread count. The (n,oh,ow) reduction inside a unit is
+        // untouched, so the answer does not move when the thread count does.
+        const size_t CB = 4;
+        const size_t coBlocks = (Cout + CB - 1) / CB;
+        const size_t pairs = coBlocks * Cin;
+        const auto pairFn = [&](size_t p) {
+            const size_t cb  = p / Cin;
+            const size_t ci  = p % Cin;
+            const size_t co0 = cb * CB;
+            const size_t nco = std::min(CB, Cout - co0);
+            std::vector<double> acc(CB * taps, 0.0);
+            double* NB_RESTRICT ap = acc.data();
+            // THE INNER LOOP SHAPE IS THE WHOLE COST, and two earlier versions
+            // of it were both slower than the composed path (G2b):
+            //
+            //  1. `ow` innermost with ONE accumulator -- 430 ms against the
+            //     composed 300 ms at one thread. `a += gr[ow] * xx[ow]` is a
+            //     REDUCTION into a scalar, which cannot be vectorised or even
+            //     pipelined without reassociating it, and reassociation is
+            //     exactly what bit-identity forbids. One serial FMA chain.
+            //  2. the KH*KW taps innermost, for KH*KW independent chains --
+            //     679 ms, WORSE. The accumulators then live in an array rather
+            //     than registers, so every tap became a load-modify-store to
+            //     L1: nine times the accumulator traffic to hide a latency that
+            //     was cheaper than the traffic.
+            //
+            // What works is unrolling over `co`: CB accumulators in named
+            // scalars (so, registers), CB independent chains interleaved in one
+            // loop body, and ONE load of the x row feeding all of them. The
+            // chains are independent because they are different OUTPUTS -- no
+            // sum is reassociated, and each accumulator still receives its
+            // additions in (n, oh, ow) ascending order.
+            for (size_t n = 0; n < g.N; n++) {
+                const double* NB_RESTRICT xp = X + (n * Cin + ci) * imgPl;
+                for (size_t oh = 0; oh < OH; oh++) {
+                    for (size_t kh = 0; kh < KH; kh++) {
+                        const ptrdiff_t ih = (ptrdiff_t)(oh * g.SH + kh * g.DH) - PH;
+                        if (ih < 0 || (size_t)ih >= H) continue;
+                        const double* NB_RESTRICT xr = xp + (size_t)ih * Wd;
+                        const double* NB_RESTRICT g0 = G + ((n * Cout + co0 + 0) * OH + oh) * OW;
+                        const double* NB_RESTRICT g1 = (nco > 1) ? G + ((n * Cout + co0 + 1) * OH + oh) * OW : g0;
+                        const double* NB_RESTRICT g2 = (nco > 2) ? G + ((n * Cout + co0 + 2) * OH + oh) * OW : g0;
+                        const double* NB_RESTRICT g3 = (nco > 3) ? G + ((n * Cout + co0 + 3) * OH + oh) * OW : g0;
+                        for (size_t kw = 0; kw < KW; kw++) {
+                            const ptrdiff_t wOff = (ptrdiff_t)(kw * g.DW) - PW;
+                            const size_t t = kh * KW + kw;
+                            // The in-range span of ow, solved once; the hot
+                            // loop then carries no bounds test.
+                            size_t lo = 0, hi = OW;
+                            if (g.SW == 1) {
+                                if (wOff < 0) lo = (size_t)(-wOff);
+                                const ptrdiff_t hiCap = (ptrdiff_t)Wd - wOff;
+                                if (hiCap < (ptrdiff_t)hi) hi = (hiCap > 0) ? (size_t)hiCap : 0;
+                            }
+                            if (g.SW == 1 && nco == 4) {
+                                const double* NB_RESTRICT xx = xr + wOff;
+                                double a0 = ap[0 * taps + t], a1 = ap[1 * taps + t];
+                                double a2 = ap[2 * taps + t], a3 = ap[3 * taps + t];
+                                for (size_t ow = lo; ow < hi; ow++) {
+                                    const double xv = xx[ow];
+                                    a0 += g0[ow] * xv;
+                                    a1 += g1[ow] * xv;
+                                    a2 += g2[ow] * xv;
+                                    a3 += g3[ow] * xv;
+                                }
+                                ap[0 * taps + t] = a0; ap[1 * taps + t] = a1;
+                                ap[2 * taps + t] = a2; ap[3 * taps + t] = a3;
+                            } else if (g.SW == 1) {
+                                const double* NB_RESTRICT xx = xr + wOff;
+                                for (size_t c = 0; c < nco; c++) {
+                                    const double* NB_RESTRICT gr =
+                                        G + ((n * Cout + co0 + c) * OH + oh) * OW;
+                                    double a = ap[c * taps + t];
+                                    for (size_t ow = lo; ow < hi; ow++) a += gr[ow] * xx[ow];
+                                    ap[c * taps + t] = a;
+                                }
+                            } else {
+                                for (size_t c = 0; c < nco; c++) {
+                                    const double* NB_RESTRICT gr =
+                                        G + ((n * Cout + co0 + c) * OH + oh) * OW;
+                                    double a = ap[c * taps + t];
+                                    for (size_t ow = 0; ow < OW; ow++) {
+                                        const ptrdiff_t iw = (ptrdiff_t)(ow * g.SW) + wOff;
+                                        if (iw < 0 || (size_t)iw >= Wd) continue;
+                                        a += gr[ow] * xr[(size_t)iw];
+                                    }
+                                    ap[c * taps + t] = a;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (size_t c = 0; c < nco; c++) {
+                double* NB_RESTRICT op = O + ((co0 + c) * Cin + ci) * taps;
+                for (size_t t = 0; t < taps; t++) op[t] = ap[c * taps + t];
+            }
+        };
+
+        const size_t work = Cout * Cin * taps * g.N * planeSz;
+        if (pairs > 1 && work >= (size_t(1) << 20)) parallelFor(pairs, pairFn);
+        else for (size_t p = 0; p < pairs; p++) pairFn(p);
+        return wrap(out);
+    });
+
+    // nd_conv2d_dx(g, w, shape, sh?, sw?, ph?, pw?, dh?, dw?) -> shape
+    //
+    // `shape` is the [N, Cin, H, W] of the original input, for nd_col2im's
+    // reason: several H give the same OH once stride and padding are involved,
+    // so it cannot be recovered from the gradient. kh/kw come from `w`.
+    //
+    // RUN THE KERNEL TAPS BACKWARDS. For a fixed pixel ih = oh*SH + kh*DH - PH,
+    // so as kh DESCENDS oh ASCENDS, and likewise kw descending gives ow
+    // ascending. A scatter loop of kh descending, then kw descending, then the
+    // spatial sweep ascending therefore writes each pixel's contributions in
+    // exactly col2im's (oh, ow) ascending order. Within one oh a pixel is
+    // reached by one kh only, and by KW different (ow, kw) pairs -- which kw
+    // descending orders correctly.
+    //
+    // That fixes the OUTER grouping; the inner co sum is recovered with a small
+    // accumulator. For one output row oh, hold acc[KH*KW][OW] (3x3 at OW 64:
+    // 4.6 KB, L1-resident), loop co ASCENDING accumulating
+    //
+    //     acc[kh,kw][ow] += G[n,co,oh,ow] * W[co,ci,kh,kw]
+    //
+    // -- an AXPY with both streams contiguous -- and only then scatter acc into
+    // dX in the backwards tap order. G[n] is read once per (n,ci) plane and the
+    // accumulator never leaves L1.
+    define("nd_conv2d_dx", [convGeom](std::vector<Value> args) -> Value {
+        if (args.size() < 3) {
+            throw std::runtime_error("nd_conv2d_dx(g, w, shape, sh?, sw?, ph?, pw?, dh?, dw?) "
+                "needs the upstream gradient, the weight and the input shape");
+        }
+        ArrayPtr gA = asArray(toArrayValue(args[0], "nd_conv2d_dx"));
+        ArrayPtr wA = asArray(toArrayValue(args[1], "nd_conv2d_dx"));
+        if (gA->ndim() != 4) {
+            throw std::runtime_error("nd_conv2d_dx: expected a 4-d [N, Cout, OH, OW] gradient, got " +
+                shapeStr(gA->shape));
+        }
+        if (wA->ndim() != 4) {
+            throw std::runtime_error("nd_conv2d_dx: expected a 4-d [Cout, Cin, KH, KW] weight, got " +
+                shapeStr(wA->shape));
+        }
+        if (!args[2].isList() || args[2].listVal.size() != 4) {
+            throw std::runtime_error("nd_conv2d_dx: shape must be a 4-element list [N, Cin, H, W] -- "
+                "it cannot be inferred from the gradient, because several input heights give "
+                "the same output height once stride and padding are involved");
+        }
+        std::vector<size_t> ishape(4);
+        for (size_t d = 0; d < 4; d++) {
+            const Value& v = args[2].listVal[d];
+            if (!v.isNumber() || v.numberVal < 0 || v.numberVal != std::floor(v.numberVal)) {
+                throw std::runtime_error("nd_conv2d_dx: shape entry " + std::to_string(d) +
+                    " must be a non-negative whole number (got " + v.toString() + ")");
+            }
+            ishape[d] = (size_t)v.numberVal;
+        }
+        ArrayPtr out = makeArray({ ishape[0], ishape[1], ishape[2], ishape[3] },
+                                 DType::F64, "nd_conv2d_dx");
+        // The geometry comes from the weight's kernel size and the optional
+        // stride/padding/dilation arguments, through nd_im2col's helper -- one
+        // geometry implementation, not two.
+        std::vector<Value> geomArgs;
+        geomArgs.push_back(args[2]);
+        geomArgs.push_back(Value((double)wA->shape[2]));
+        geomArgs.push_back(Value((double)wA->shape[3]));
+        for (size_t i = 3; i < args.size(); i++) geomArgs.push_back(args[i]);
+        const ConvGeom g = convGeom(out, geomArgs, 1, "nd_conv2d_dx");
+
+        const size_t Cout = wA->shape[0];
+        if (wA->shape[1] != g.C) {
+            throw std::runtime_error("nd_conv2d_dx: the weight expects " +
+                std::to_string(wA->shape[1]) + " input channels but the shape says " +
+                std::to_string(g.C));
+        }
+        if (gA->shape[0] != g.N || gA->shape[1] != Cout ||
+            gA->shape[2] != g.OH || gA->shape[3] != g.OW) {
+            throw std::runtime_error("nd_conv2d_dx: the gradient is " + shapeStr(gA->shape) +
+                " but this shape, kernel and stride give [" + std::to_string(g.N) + ", " +
+                std::to_string(Cout) + ", " + std::to_string(g.OH) + ", " +
+                std::to_string(g.OW) + "]");
+        }
+        if (out->size() == 0 || gA->size() == 0) return wrap(out);
+
+        ArrayPtr gc = (gA->isCContig() && gA->dtype == DType::F64)
+                        ? gA : contiguousCopy(gA, DType::F64);
+        ArrayPtr wc = (wA->isCContig() && wA->dtype == DType::F64)
+                        ? wA : contiguousCopy(wA, DType::F64);
+        const double* NB_RESTRICT G = gc->ptr<double>();
+        const double* NB_RESTRICT W = wc->ptr<double>();
+        double* NB_RESTRICT O = out->ptr<double>();      // makeArray zeroes it
+
+        const size_t Cin = g.C, H = g.H, Wd = g.W;
+        const size_t KH = g.KH, KW = g.KW, OH = g.OH, OW = g.OW;
+        const size_t taps = KH * KW;
+        const size_t planeSz = OH * OW;
+        const size_t imgPl   = H * Wd;
+        const ptrdiff_t PH = (ptrdiff_t)g.PH, PW = (ptrdiff_t)g.PW;
+
+        // One unit per (n, ci) plane: each writes its own H*W image plane. Note
+        // this CANNOT go over (n, co) -- every co contributes to every ci, so
+        // those units would overlap on the output, which is parallel.hpp's
+        // prohibited form. The count is N*Cin, a function of the shape alone.
+        const size_t planes = g.N * Cin;
+        const auto planeFn = [&](size_t p) {
+            const size_t n  = p / Cin;
+            const size_t ci = p % Cin;
+            double* NB_RESTRICT xo = O + p * imgPl;
+            std::vector<double> acc(taps * OW);
+            double* NB_RESTRICT ac = acc.data();
+            for (size_t oh = 0; oh < OH; oh++) {
+                for (size_t i = 0; i < taps * OW; i++) ac[i] = 0.0;
+                // co ASCENDING -- the contraction order gemmContigT used for
+                // dcols = G . W^T, which is what makes the regrouping exact.
+                for (size_t co = 0; co < Cout; co++) {
+                    const double* NB_RESTRICT gr = G + ((n * Cout + co) * OH + oh) * OW;
+                    const double* NB_RESTRICT wp = W + (co * Cin + ci) * taps;
+                    for (size_t t = 0; t < taps; t++) {
+                        const double wk = wp[t];
+                        if (wk == 0.0) continue;
+                        double* NB_RESTRICT ar = ac + t * OW;
+                        for (size_t ow = 0; ow < OW; ow++) ar[ow] += gr[ow] * wk;
+                    }
+                }
+                // The scatter, taps DESCENDING so each pixel sees (oh,ow)
+                // ascending. kh order is immaterial within one oh (different kh
+                // reach different rows) but it costs nothing to descend both.
+                for (ptrdiff_t kh = (ptrdiff_t)KH - 1; kh >= 0; kh--) {
+                    const ptrdiff_t ih = (ptrdiff_t)(oh * g.SH + (size_t)kh * g.DH) - PH;
+                    if (ih < 0 || (size_t)ih >= H) continue;
+                    double* NB_RESTRICT xr = xo + (size_t)ih * Wd;
+                    for (ptrdiff_t kw = (ptrdiff_t)KW - 1; kw >= 0; kw--) {
+                        const double* NB_RESTRICT ar = ac + ((size_t)kh * KW + (size_t)kw) * OW;
+                        const ptrdiff_t wOff = (ptrdiff_t)((size_t)kw * g.DW) - PW;
+                        if (g.SW == 1) {
+                            size_t lo = 0, hi = OW;
+                            if (wOff < 0) lo = (size_t)(-wOff);
+                            const ptrdiff_t hiCap = (ptrdiff_t)Wd - wOff;
+                            if (hiCap < (ptrdiff_t)hi) hi = (hiCap > 0) ? (size_t)hiCap : 0;
+                            double* NB_RESTRICT xx = xr + wOff;
+                            for (size_t ow = lo; ow < hi; ow++) xx[ow] += ar[ow];
+                        } else {
+                            for (size_t ow = 0; ow < OW; ow++) {
+                                const ptrdiff_t iw = (ptrdiff_t)(ow * g.SW) + wOff;
+                                if (iw < 0 || (size_t)iw >= Wd) continue;
+                                xr[(size_t)iw] += ar[ow];
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        const size_t work = planes * planeSz * Cout * taps;
+        if (planes > 1 && work >= (size_t(1) << 20)) parallelFor(planes, planeFn);
+        else for (size_t p = 0; p < planes; p++) planeFn(p);
+        return wrap(out);
+    });
+
     // nd_col2im(cols, shape, kh, kw, sh?, sw?, ph?, pw?, dh?, dw?)
     //
     // `shape` is the [N, C, H, W] of the ORIGINAL image, which cannot be

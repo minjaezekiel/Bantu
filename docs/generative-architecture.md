@@ -295,6 +295,208 @@ argument holds even though the *composition* does not — and the forward's
 bit-identity means the two paths can be kept side by side and compared, which a
 rewrite that moved the numbers could not offer.
 
+### G2b — the two backward convolutions, and the grouping that decides them
+
+Written before the code. [G2a] left stage 2 open: `dW` and `dX` still route
+through `col2im`, so a training step cannot drop `cols` and `bt.conv2d` has to
+branch. This is their design.
+
+```
+dW[co,ci,kh,kw] = Σ_{n,oh,ow}  G[n,co,oh,ow] · X[n,ci,ih,iw]
+dX[n,ci,ih,iw]  = Σ_{co,kh,kw} G[n,co,oh,ow] · W[co,ci,kh,kw]
+```
+
+Two builtins, matching the forward's conventions and sharing `convGeom`:
+
+- `nd_conv2d_dw(g, x, kh, kw, sh?, sw?, ph?, pw?, dh?, dw?)` → `[Cout, Cin, KH, KW]`
+- `nd_conv2d_dx(g, w, shape, sh?, sw?, ph?, pw?, dh?, dw?)` → `shape`
+
+`dx` takes the image `shape` for the same reason `nd_col2im` does: several `H`
+give the same `OH` once stride and padding are involved, so it cannot be
+recovered. `dw` takes `kh, kw` explicitly (there is no weight to read them from);
+`dx` reads them from `w`.
+
+#### Bit-identity is still the gate, and for the backward it is not free
+
+[G2a]'s argument was that the forward's summation order is *already* the one a
+direct kernel wants: `k = ci·KH·KW + kh·KW + kw` ascending, so `ci, kh, kw`
+loops reproduce it exactly. **The backward does not get that for free**, and the
+difference is the whole content of this section.
+
+Read the composed path's order off the code rather than assuming it:
+
+- `gemmContigT` and `gemmTransAT` both sum **monotonically ascending in the
+  contraction index**, and both **skip when the left operand is exactly `0.0`**;
+- `nd_col2im` accumulates with rows `(n, oh, ow)` ascending **outermost** and
+  `(c, kh, kw)` inside.
+
+**For `dW` the two orders agree.** `dW = Gᵀ · cols` contracts over
+`row = (n, oh, ow)`, so each `dW[co,ci,kh,kw]` is summed over `(n, oh, ow)`
+ascending — and `(kh, kw)` indexes *different accumulators*, which never
+interact. So `(kh, kw)` may go anywhere in the loop nest. That is a free hand,
+and it is what makes `dW` the easy one.
+
+**For `dX` they disagree, and in a way that is easy to get silently wrong.**
+`dcols = G · Wᵀ` fixes the inner sum over `co`, and `col2im` then accumulates
+those per-`(oh,ow)` results into the pixel in `(oh, ow)` ascending order. So the
+grouping the existing path produces is
+
+> `dX[pixel] = Σ_{(oh,ow) ascending} ( Σ_{co ascending} G·W )`
+
+with the `co` sum **completed before** anything is added to the pixel. A fast
+kernel wants the opposite: `co` outermost, so that `G[n,co]` is streamed once.
+Floating-point addition is not associative, so **swapping those two loops
+changes the bits** — and that is not a nicety. A tolerance-gated backward is
+exactly how [K69] and [K70] passed while being wrong.
+
+It is tempting to resolve this by declaring gradient bit-order unimportant. It
+is not: thread-count invariance ([D3]) and resuming a checkpoint onto the same
+trajectory both depend on it, and giving it up would also give up the one gate
+that cannot be fooled.
+
+#### Two orderings that recover it
+
+**`dX`: run the kernel taps BACKWARDS.** For a fixed pixel, `ih = oh·SH + kh·DH − PH`,
+so as `kh` **descends** `oh` **ascends** — and likewise `kw` descending gives
+`ow` ascending. So a scatter loop of `kh` descending, then `kw` descending, then
+the spatial sweep ascending, writes each pixel's contributions in exactly
+`col2im`'s `(oh, ow)` ascending order. Within one `oh` a pixel is reached by one
+`kh` only, and by `KW` different `(ow, kw)` pairs — which `kw` descending orders
+correctly.
+
+That fixes the *outer* grouping. The *inner* `co` sum is recovered with a small
+accumulator: for one output row `oh`, hold `acc[KH·KW][OW]` (3×3 at `OW` 64:
+**4.6 KB, L1-resident**), loop `co` ascending accumulating
+`acc[kh,kw][ow] += G[n,co,oh,ow] · W[co,ci,kh,kw]` — a clean AXPY, both streams
+contiguous — and only then scatter `acc` into `dX` in the backwards tap order
+above. `G[n]` is read once per `(n, ci)` plane and the accumulator never leaves
+L1.
+
+**`dW`: nine accumulators in registers.** The free hand over `(kh, kw)` means
+the whole `KH·KW` block can be accumulated in **one streaming pass**: hold
+`acc[KH·KW]` (9 doubles for a 3×3 — registers), walk `(n, oh, ow)` ascending
+once, and add each tap's product to its own accumulator. `G[n,co]` and `X[n,ci]`
+are each read once per `(co, ci)` pair instead of `KH·KW` times — on the [G2]
+shape that is **1 GB of traffic rather than 9.4 GB**, and the inner `ow` loop is
+a plain vectorisable reduction.
+
+The rejected alternative for `dW` is one dot product per
+`(co, ci, kh, kw)` output. It is simpler and equally bit-identical, and it
+re-reads both operands `KH·KW` times — the same mistake as [G2a]'s first loop
+order, which is the reason to write the traffic down before writing the loop.
+
+#### Threading
+
+`dW` parallelises over `(co, ci)` pairs: each writes its own `KH·KW` block of a
+`[Cout, Cin, KH, KW]` output and touches no other. `dX` parallelises over
+`(n, ci)` planes: each writes its own `H × W` image plane. Note `dX` **cannot**
+go over `(n, co)` — every `co` contributes to every `ci`, so those units would
+overlap on the output, which is `parallel.hpp`'s prohibited form. Both counts
+are functions of the shape alone (`Cout·Cin` and `N·Cin`), never of the thread
+count, as contract point 1 requires, and in both the reduction loop is untouched
+inside a unit, so the answer does not move when the thread count does.
+
+#### The deviation, stated
+
+Both gemms skip the multiply when the **left** operand is exactly `0.0`, which
+here is `G[n,co,oh,ow]`. **Neither kernel reproduces that skip**, and the first
+draft of this section wrongly claimed `dW` did: in the loop order that was
+actually fastest, `G` is the *vector* element of the inner loop in both kernels,
+not a scalar, so branching on it per element would cost exactly the pipelining
+the order was chosen for. There are three places a zero is skipped or summed
+differently:
+
+- `G == 0.0` — the gemms skip, these kernels multiply;
+- a **padded** position, where `cols[row,k] == 0.0` — the gemms compute `G · 0`
+  and add it, these kernels skip the out-of-range read;
+- `W == 0.0` in `dX` — this kernel skips, the gemm multiplies.
+
+All three are the same statement: **not skipping `0 · b` is bit-identical to
+skipping it unless `b` is `inf` or `NaN`.** The subtlety that makes that safe is
+worth writing down, because it is a signed-zero argument and not an obvious one:
+adding `±0.0` can only change an accumulator that is `-0.0`, and an accumulator
+initialised to `+0.0` can never *become* `-0.0` (`+0.0 + ±0.0 = +0.0`, and a
+non-zero accumulator is unchanged by `±0.0`). Both kernels, both gemms and
+`col2im`'s output all start at `+0.0`. So the divergence is confined to
+non-finite data — the same place [G2a] confined the forward's.
+
+**This matters more than the forward's did**, and the gate reflects it: a
+post-`ReLU` gradient is *full* of exact zeros, so the zero paths here are the
+common case rather than an edge, and bit-identity is asserted on gradients that
+have been through a `relu`.
+
+#### Measured: the loop order again, and two orders that were both regressions
+
+| at the [G2] shape, 1.21 GFLOP | 1 thread | 12 threads |
+|---|---|---|
+| `dW` composed (`Gᵀ·cols`) | 340 ms | 316 ms (3.8 GF/s) |
+| `dW` direct | **178 ms (1.91×)** | **28 ms (43.1 GF/s, 11.3×)** |
+| `dX` composed (`col2im(G·Wmat)`) | 364 ms | 219 ms (5.5 GF/s) |
+| `dX` direct | **178 ms (2.04×)** | **34 ms (35.5 GF/s, 6.4×)** |
+| both, composed sharing one `cols` | 678 ms | 521 ms |
+| both, direct | **342 ms (2.0×)** | **62 ms (8.4×)** |
+
+The composed `dW` **barely threads at all** — 340 ms at one thread, 316 at
+twelve — and that is not a mystery: `gemmTransAT` parallelises over `i`-blocks
+of its output's rows, the output is `[Cout, Cin·KH·KW]`, and `Cout` is 32, so at
+`IB = 64` there is exactly one block. The weight gradient of a convolution is
+the shape that kernel's partition cannot divide.
+
+**`dW` took three loop orders to get right**, and the first two were both slower
+than the path they replaced:
+
+| `dW` inner loop | 1 thread | 12 threads |
+|---|---|---|
+| `ow` innermost, one accumulator | 430 ms (**0.70×**) | 59 ms |
+| `KH·KW` taps innermost | 679 ms (**0.50×**) | 158 ms |
+| `co` unrolled by 4, `ow` innermost | **178 ms (1.91×)** | **28 ms (11.3×)** |
+
+The reasoning that produced each is the useful part:
+
+1. `ow` innermost looks ideal — one accumulator, a contiguous span, no tests.
+   But `a += gr[ow] * xx[ow]` is a **reduction into a scalar**, and a reduction
+   cannot be vectorised *or even pipelined* without reassociating it, which is
+   precisely what bit-identity forbids. It ran as one serial FMA chain.
+2. So put the `KH·KW` taps innermost for nine independent chains — and it got
+   **worse**. The accumulators then live in an array rather than in registers,
+   so every tap became a load-modify-store to L1: nine times the accumulator
+   traffic to hide a latency that was cheaper than the traffic.
+3. What works is unrolling over **`co`**: four accumulators in *named scalars*,
+   four independent chains interleaved in one loop body, and one load of the
+   `x` row feeding all four. The chains are independent because they are
+   different **outputs** — no sum is reassociated.
+
+So [G2a]'s lesson repeats in a sharper form. There it was "the loop order is the
+design, not directness". Here it is: **bit-identity does not cost performance,
+but it does dictate which axis you are allowed to unroll.** Reassociation is
+forbidden; interleaving independent outputs is free. Two of the three orders
+above respect bit-identity equally and differ by 3.8×.
+
+#### The routing is gone, and a training step is 2.78×
+
+| 32→32 conv, 64×64, batch 16, 12 threads | ms/step |
+|---|---|
+| composed (`conv2d_im2col`) | 512 |
+| direct, both gradients native | **184 (2.78×)** |
+
+[G2a] had to route `bt.conv2d` around its own forward kernel whenever a gradient
+was wanted, because the composed backward needed the `cols` a direct forward
+skips — a 0.88× regression if it did not. **That branch is deleted.** `conv2d`
+is now `conv2d_direct` unconditionally, `conv2d_im2col` stays reachable as the
+reference the gates compare against, and the measured step is 2.78× rather than
+the 1.26× the arithmetic alone predicted — because the win is traffic, not
+flops.
+
+#### Gates
+
+`nd_tobytes` equality against the composed path — `nd_matmul` + `nd_col2im` and
+`nd_matmul` + `nd_im2col` — over the same ten geometries [G2a] used (padding,
+stride, dilation, 1×1, non-square kernels, `Cin ≠ Cout`), at every thread count,
+plus a gradient that has been through a `relu` so the zeros are real. Then
+`bt.conv2d` gradcheck against central differences, and bit-equality of
+`conv2d_direct`'s gradients to `conv2d_im2col`'s, which is what lets the routing
+be deleted.
+
 ### G3 — Elementwise ops run at a fraction of memory bandwidth
 
 2,097,152 f64 elements (`[16,32,64,64]`), 8 threads:
@@ -578,7 +780,7 @@ Ordered by measured payoff per unit of risk, not by what is most interesting.
 | 3 | **`BatchNorm2d` without the permutes** | [G4]: 29 ms of copying removed | package | **done** |
 | 4 | ML packages opt into threads; correct N25's rationale | [G1]: 5.3× on GEMM | package + docs | **done** — `bt.use_all_cores()`, and N25's reason was wrong ([G7]) |
 | 5a | **`nd_conv2d`, the direct forward** | [G2]: 6.2 against 31.6 GFLOP/s, 151 MB of avoidable traffic | kernel | **done** — 5.5 → **27.5 GFLOP/s**, 4.95× on the kernel and 4.6× on a no-gradient forward, **bit-identical** to `im2col`+GEMM. The first loop order was 3.7× *slower*; `conv2d` routes until 5b lands ([G2a]) |
-| 5b | the two **backward** convolutions | [G2a]: without them a training step cannot drop `cols`, so it regressed 0.88× and the forward kernel is routed around | kernel | |
+| 5b | the two **backward** convolutions | [G2a]: without them a training step cannot drop `cols`, so it regressed 0.88× and the forward kernel is routed around | kernel | **done** — `nd_conv2d_dw` **11.3×** and `nd_conv2d_dx` **6.4×** at 12 threads, both **bit-identical** to the composition; the routing is deleted and a training step is **2.78×** (512 → 184 ms). `dW` needed three loop orders, two of which were regressions ([G2b]) |
 | 6 | threaded + fused elementwise loop, f32 path | [G3]: 7.9 GB/s against an order of magnitude more | kernel | |
 | 7 | `sauti` — wav, feature, transform, griffinlim | [G5]; the frontend already runs at 98× realtime | package | |
 | 8 | `btorch/nn.b` growth, then `btorch/gan.b` | [G6] | package | |

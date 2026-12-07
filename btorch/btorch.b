@@ -1537,83 +1537,72 @@ def _geom($kh, $kw, $stride, $padding, $dilation, $sdflt, $who) {
 //   weight [Cout, Cin, kh, kw]
 //   bias   [Cout] or null
 //   -> [N, Cout, OH, OW]
-// THE DIRECT KERNEL'S BACKWARD, built from the pieces the composed path used.
-// dL/dcols = G . wmat and dL/dwmat = G^T . cols, where G is the upstream
-// gradient laid out [N*OH*OW, Cout] -- which are exactly the two gradients
-// matmul contributed when conv2d WAS a composition, and col2im is im2col's
-// verified adjoint (tests/numba_manip_test.b asserts <im2col(x),y> ==
-// <x,col2im(y)> over eight geometries).
+// THE DIRECT KERNEL'S BACKWARD -- two direct convolutions, not a composition.
+//
+//   dW[co,ci,kh,kw] = sum over (n,oh,ow)  of G[n,co,oh,ow] * X[n,ci,ih,iw]
+//   dX[n,ci,ih,iw]  = sum over (co,kh,kw) of G[n,co,oh,ow] * W[co,ci,kh,kw]
+//
+// This replaced `col2im(matmul(G, Wmat))` and `matmul(G^T, im2col(X))`, which
+// between them rebuilt the [N*OH*OW, Cin*kh*kw] column matrix the direct forward
+// had just avoided -- so a training step paid im2col's full cost anyway and
+// conv2d had to ROUTE AROUND its own forward kernel. That routing is gone
+// (generative-architecture.md G2b). Measured on a 32->32 conv at 64x64 batch 16,
+// both gradients together: 521 -> 62 ms at 12 threads (8.4x), 678 -> 342 ms at
+// one (2.0x).
+//
+// BOTH ARE BIT-IDENTICAL to the composition they replace, which is a stronger
+// claim than the forward's because the backward does NOT get the summation order
+// for free. dW's does agree: G^T . cols contracts over (n,oh,ow) ascending and
+// (kh,kw) indexes different accumulators. dX's does NOT -- the composed path
+// completes an inner sum over `co` before col2im adds it to the pixel, so the
+// kernel has to run its taps BACKWARDS (kh, kw descending, which makes oh, ow
+// ascend) and recover the co sum in a small L1 accumulator. See G2b; the gates
+// in tests/numba_conv2d_test.b assert the bytes over ten geometries at every
+// thread count, including a gradient that has been through a relu so the exact
+// zeros a ReLU backward produces are actually exercised.
 //
 // So this is a hand-written backward, which conv2d deliberately did not have
-// before -- and the thing that was load-bearing survives: every piece inside it
-// is already verified, and the whole op is gradchecked against central
-// differences like every other op here. The composition is gone; the
-// verification is not.
-def _conv2dDirectBackward($xd, $wd, $g, $o) {
+// before -- and the thing that was load-bearing survives: it is gradchecked
+// against central differences like every other op here, and asserted BIT-EQUAL
+// to the composed path's gradients, which is a reference a rewrite that moved
+// the numbers could not have offered.
+def _conv2dDirectBackward($xd, $wd, $g) {
     return def($gr) {
-        $xs = nd_shape($xd);
-        $ws = nd_shape($wd);
-        $rows = $xs[0] * $o[0] * $o[1];
-        $K = $ws[1] * $g[0] * $g[1];
-        // [N, Cout, OH, OW] -> [N, OH, OW, Cout] -> [N*OH*OW, Cout], which is
-        // the row order im2col produces and therefore the one both matmuls want.
-        $gmat = nd_reshape(nd_ascontiguous(nd_transpose($gr, [0, 2, 3, 1])),
-                           [$rows, $ws[0]]);
-        $wmat = nd_reshape($wd, [$ws[0], $K]);
-        $gx = nd_col2im(nd_matmul($gmat, $wmat, null), $xs,
-                        $g[0], $g[1], $g[2], $g[3], $g[4], $g[5], $g[6], $g[7]);
-        $cols = nd_im2col($xd, $g[0], $g[1], $g[2], $g[3], $g[4], $g[5], $g[6], $g[7]);
-        $gw = nd_reshape(nd_matmul(nd_transpose($gmat, null), $cols, null), $ws);
+        $gx = nd_conv2d_dx($gr, $wd, nd_shape($xd),
+                           $g[2], $g[3], $g[4], $g[5], $g[6], $g[7]);
+        $gw = nd_conv2d_dw($gr, $xd, $g[0], $g[1],
+                           $g[2], $g[3], $g[4], $g[5], $g[6], $g[7]);
         return [$gx, $gw];
     };
 }
 
-// conv2d. THE DIRECT KERNEL WHEN NO GRADIENT IS NEEDED, the composed path when
-// one is -- and the measurement is why, because the obvious version of this was
-// a regression (generative-architecture.md G2a).
+// conv2d(x, weight, bias, stride, padding, dilation)
+//   x      [N, Cin, H, W]
+//   weight [Cout, Cin, kh, kw]
+//   bias   [Cout] or null
+//   -> [N, Cout, OH, OW]
 //
-// The direct forward never materialises the [N*OH*OW, Cin*kh*kw] column matrix
-// -- 151 MB written and read back for 1.21 GFLOP at a 32->32 64x64 batch-16
-// layer -- and writes [N, Cout, OH, OW] straight out, so the closing permute (a
-// 16 MB copy at that shape) is gone too. Measured on that layer, 12 threads:
-// forward 187 ms -> 47 ms, a 4.0x.
+// THE DIRECT KERNELS, forward and backward. Nothing routes any more: G2a had to
+// branch on whether a gradient was wanted, because the composed backward needed
+// the `cols` a direct forward skips, and G2b's two backward convolutions removed
+// that reason.
 //
-// BUT A TRAINING STEP GOT SLOWER, 529 -> 603 ms, and the reason is worth
-// keeping. The composed path's `cols` is an autograd node: the forward
-// materialises it and the BACKWARD REUSES IT. A direct forward skips it, and
-// then the weight gradient -- dW = G^T . cols -- has to build it again. So
-// training paid im2col's full cost anyway, plus the direct forward on top.
+// The direct path never materialises the [N*OH*OW, Cin*kh*kw] column matrix --
+// 151 MB written and read back for 1.21 GFLOP at a 32->32 64x64 batch-16 layer
+// -- and writes [N, Cout, OH, OW] straight out, so the closing permute (a 16 MB
+// copy at that shape) is gone too.
 //
-// Hence the routing. With no gradient required the direct kernel is a straight
-// 4x; with one, the composed path is still the better of the two until the
-// BACKWARD convolutions are direct too, which is G2a's stage 2. Inference,
-// `no_grad` and a frozen generator sampling images take the fast path today;
-// nothing regresses.
-//
-// Both paths are BIT-IDENTICAL -- over seven geometries including padding,
-// stride, dilation and 1x1, and in the gradients as well -- because the direct
-// loops sum each output in the same k order the GEMM did. That is what makes
-// routing between them safe: it cannot change an answer, only a cost.
+// It is BIT-IDENTICAL to the composed path in the output and in both gradients,
+// over ten geometries including padding, stride, dilation, 1x1 and non-square
+// kernels. That is what made replacing the path safe rather than a judgement
+// call: it cannot change an answer, only a cost. `conv2d_im2col` is still
+// reachable as the reference the gates compare against.
 def conv2d($x, $weight, $bias, $stride, $padding, $dilation) {
-    _need();
-    $tx = _asT($x); $tw = _asT($weight);
-    // The same question `_mk` asks. If nothing downstream wants a gradient
-    // there is no `cols` to reuse, so the direct kernel is free of the trade-off
-    // above.
-    $needGrad = false;
-    if ($_BT.grad) {
-        if ($tx.requires_grad) { $needGrad = true; }
-        if ($tw.requires_grad) { $needGrad = true; }
-    }
-    if ($needGrad) {
-        return conv2d_im2col($x, $weight, $bias, $stride, $padding, $dilation);
-    }
     return conv2d_direct($x, $weight, $bias, $stride, $padding, $dilation);
 }
 
-// The direct form, reachable on its own so the gates can compare the two
-// without going through the routing -- and so a caller who knows it wants the
-// forward kernel can say so.
+// The direct form. `conv2d` IS this now, and the name stays reachable so the
+// gates can name the two paths apart when they compare them.
 def conv2d_direct($x, $weight, $bias, $stride, $padding, $dilation) {
     _need();
     $tx = _asT($x); $tw = _asT($weight);
@@ -1626,11 +1615,9 @@ def conv2d_direct($x, $weight, $bias, $stride, $padding, $dilation) {
             + str($ws[1]);
     }
     $g = _geom($ws[2], $ws[3], $stride, $padding, $dilation, 1, "conv2d");
-    $o = nd_to_list(nd_conv_outsize($xs[2], $xs[3], $g[0], $g[1], $g[2], $g[3],
-                                    $g[4], $g[5], $g[6], $g[7]));
     $out = _mk(nd_conv2d($tx.data, $tw.data, $g[2], $g[3], $g[4], $g[5], $g[6], $g[7]),
                [$tx, $tw], "conv2d",
-               _conv2dDirectBackward($tx.data, $tw.data, $g, $o));
+               _conv2dDirectBackward($tx.data, $tw.data, $g));
     // The bias is still a separate `add`, which broadcasts over [N, Cout, OH, OW]
     // once reshaped to [1, Cout, 1, 1] -- one gradchecked op rather than a third
     // argument to the kernel.
