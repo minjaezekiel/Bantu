@@ -567,6 +567,80 @@ print("        live array bytes over 200 conv rounds: " + str($before) + " -> " 
 ok($after - $before < 2000000, "200 conv forward/backward rounds grew live bytes by under 2MB");
 
 print("");
+print("== the direct kernel, and the routing between the two paths ==");
+// conv2d uses the DIRECT kernel when no gradient is needed and the composed
+// im2col path when one is (generative-architecture.md G2a). Three things have to
+// hold for that to be safe, and routing logic is exactly the kind that breaks
+// quietly, so all three are asserted rather than reasoned about.
+$cx = bt.tensor(nd_random_normal([3, 4, 9, 9], 0.0, 1.0), false);
+$cw = bt.tensor(nd_random_normal([5, 4, 3, 3], 0.0, 1.0), false);
+$cb = bt.tensor(nd_random_normal([5], 0.0, 1.0), false);
+
+// 1. THE TWO PATHS AGREE BIT FOR BIT. Not to a tolerance: the direct loops sum
+// each output in the same k order the GEMM does, so routing between them cannot
+// change an answer, only a cost. A tolerance here would make the routing a
+// numerical decision, which it must not be.
+$geoms = [[1, 0, 1], [1, 1, 1], [2, 1, 1], [1, 0, 2], [2, 2, 1]];
+$gi = 0;
+while ($gi < len($geoms)) {
+    $gg = $geoms[$gi];
+    $a = bt.conv2d_im2col($cx, $cw, null, $gg[0], $gg[1], $gg[2]);
+    $b = bt.conv2d_direct($cx, $cw, null, $gg[0], $gg[1], $gg[2]);
+    ok(nd_tobytes(nd_ascontiguous($a.data), "f64") == nd_tobytes(nd_ascontiguous($b.data), "f64"),
+       "stride " + str($gg[0]) + " pad " + str($gg[1]) + " dilation " + str($gg[2])
+       + ": the direct and composed forwards are BIT-IDENTICAL");
+    $gi = $gi + 1;
+}
+// With a bias too, since that is a separate `add` on one path and a reshaped
+// broadcast on the other.
+$ab = bt.conv2d_im2col($cx, $cw, $cb, 1, 1, 1);
+$bb = bt.conv2d_direct($cx, $cw, $cb, 1, 1, 1);
+ok(nd_tobytes(nd_ascontiguous($ab.data), "f64") == nd_tobytes(nd_ascontiguous($bb.data), "f64"),
+   "and with a bias, which the two paths broadcast differently");
+
+// 2. THE ROUTING PICKS THE RIGHT PATH. With no gradient wanted the result must
+// equal the direct kernel; with one wanted it must equal the composed path --
+// and both must equal each other, which is what makes the choice invisible.
+$routedNoGrad = bt.conv2d($cx, $cw, $cb, 1, 1, 1);
+ok(nd_tobytes(nd_ascontiguous($routedNoGrad.data), "f64")
+   == nd_tobytes(nd_ascontiguous($bb.data), "f64"),
+   "with requires_grad false on both operands, conv2d gives the direct result");
+ok(!$routedNoGrad.requires_grad,
+   "and the result needs no gradient, so nothing was taped");
+$gx = bt.tensor(nd_random_normal([3, 4, 9, 9], 0.0, 1.0), true);
+$gw = bt.tensor(nd_random_normal([5, 4, 3, 3], 0.0, 1.0), true);
+$routedGrad = bt.conv2d($gx, $gw, null, 1, 1, 1);
+ok($routedGrad.requires_grad, "with requires_grad true, the result is on the tape");
+ok(nd_tobytes(nd_ascontiguous($routedGrad.data), "f64")
+   == nd_tobytes(nd_ascontiguous(bt.conv2d_im2col($gx, $gw, null, 1, 1, 1).data), "f64"),
+   "and equals the composed path, which is what it routed to");
+
+// 3. THE DIRECT PATH'S OWN GRADIENTS ARE RIGHT. conv2d_direct carries a
+// HAND-WRITTEN backward -- the thing conv2d deliberately did not have before --
+// so it is gradchecked like any other op, and its gradients are compared against
+// the composed path's bit for bit.
+gc(def($ii) { return bt.sum(bt.conv2d_direct($ii[0], $ii[1], null, 1, 1, 1), null, false); },
+   [bt.tensor(nd_random_normal([2, 3, 6, 6], 0.0, 1.0), true),
+    bt.tensor(nd_random_normal([4, 3, 3, 3], 0.0, 1.0), true)],
+   "conv2d_direct 3x3 pad 1");
+gc(def($ii) { return bt.sum(bt.conv2d_direct($ii[0], $ii[1], null, 2, 2, 2), null, false); },
+   [bt.tensor(nd_random_normal([2, 3, 11, 11], 0.0, 1.0), true),
+    bt.tensor(nd_random_normal([4, 3, 3, 3], 0.0, 1.0), true)],
+   "conv2d_direct stride 2 dilation 2");
+$dx1 = bt.tensor(nd_random_normal([2, 3, 7, 7], 0.0, 1.0), true);
+$dw1 = bt.tensor(nd_random_normal([4, 3, 3, 3], 0.0, 1.0), true);
+bt.sum(bt.conv2d_im2col($dx1, $dw1, null, 1, 1, 1), null, false).backward(null);
+$gx0 = nd_tobytes(nd_ascontiguous($dx1.grad), "f64");
+$gw0 = nd_tobytes(nd_ascontiguous($dw1.grad), "f64");
+$dx1.zero_grad(); $dw1.zero_grad();
+bt.sum(bt.conv2d_direct($dx1, $dw1, null, 1, 1, 1), null, false).backward(null);
+ok(nd_tobytes(nd_ascontiguous($dx1.grad), "f64") == $gx0,
+   "the direct path's INPUT gradient is bit-identical to the composed path's");
+ok(nd_tobytes(nd_ascontiguous($dw1.grad), "f64") == $gw0,
+   "and so is its WEIGHT gradient -- a hand-written backward reproducing the "
+   + "composition it replaced, exactly");
+
+print("");
 print("========================================");
 print("  PASS: " + str($R.pass) + "   FAIL: " + str($R.fail));
 print("========================================");

@@ -22,6 +22,7 @@
 
 #include "ndarray_reduce.hpp"
 #include "ndarray_api.hpp"
+#include "parallel.hpp"   // parallelFor, for nd_conv2d
 
 namespace numba {
 
@@ -591,6 +592,174 @@ inline void registerManip(const DefineFn& define) {
                 }
             }
         }
+        return wrap(out);
+    });
+
+    // nd_conv2d(x, w, sh?, sw?, ph?, pw?, dh?, dw?)
+    //
+    //   x [N, Cin, H, W] * w [Cout, Cin, KH, KW] -> [N, Cout, OH, OW]
+    //
+    // THE DIRECT CONVOLUTION. It never materialises the column matrix, which is
+    // the entire point: for one 32->32 conv at 64x64 batch 16, im2col writes and
+    // reads back [65536, 288] = 151 MB to perform 1.21 GFLOP, and that traffic
+    // -- not the arithmetic -- is why a convnet ran at 6.2 GFLOP/s while plain
+    // GEMM on the same threads did 31.6 (generative-architecture.md G2).
+    //
+    // IT IS BIT-IDENTICAL TO im2col + matmul, and that is a design commitment
+    // rather than a happy accident (G2a). im2col+GEMM sums each output over
+    // k = ci*KH*KW + kh*KW + kw, and gemmContigT sums MONOTONICALLY ASCENDING in
+    // k -- it tiles k in blocks of 64, but for a fixed output element the blocks
+    // ascend and k ascends within each. The loops below are ci, then kh, then kw,
+    // accumulating as they go, which performs the same additions in the same
+    // order. So the only thing that changes is whether the operand is
+    // materialised, and the gate is an exact byte comparison instead of a
+    // tolerance -- which is what lets the MNIST CNN's 98.98% stand without
+    // retraining, and a saved checkpoint still predict bit-identically.
+    //
+    // The one deviation: gemmContigT skips a multiply when the left operand is
+    // exactly 0.0, which every padded position produces. Skipping 0*b is
+    // numerically identical unless b is inf or NaN. This kernel skips the
+    // out-of-range READ instead of reading a zero, so it matches the skip rather
+    // than the sum -- and the gate therefore includes a padded input, which is
+    // where those zeros live.
+    //
+    // The output is [N, Cout, OH, OW] directly. The composed path ends in
+    // permute(out, [0,3,1,2]), a 16 MB copy at the shape above; writing the
+    // final layout here means that copy stops existing.
+    define("nd_conv2d", [convGeom](std::vector<Value> args) -> Value {
+        if (args.size() < 2) {
+            throw std::runtime_error("nd_conv2d(x, w, sh?, sw?, ph?, pw?, dh?, dw?) "
+                "needs an input and a weight array");
+        }
+        ArrayPtr x = asArray(toArrayValue(args[0], "nd_conv2d"));
+        ArrayPtr w = asArray(toArrayValue(args[1], "nd_conv2d"));
+        if (x->ndim() != 4) {
+            throw std::runtime_error("nd_conv2d: expected a 4-d [N, Cin, H, W] input, got " +
+                shapeStr(x->shape));
+        }
+        if (w->ndim() != 4) {
+            throw std::runtime_error("nd_conv2d: expected a 4-d [Cout, Cin, KH, KW] weight, got " +
+                shapeStr(w->shape));
+        }
+        if (w->shape[1] != x->shape[1]) {
+            throw std::runtime_error("nd_conv2d: the input has " + std::to_string(x->shape[1]) +
+                " channels but the weight expects " + std::to_string(w->shape[1]));
+        }
+        // The geometry comes from the WEIGHT's kernel size and the optional
+        // stride/padding/dilation arguments, through nd_im2col's own helper --
+        // one geometry implementation, not two. convGeom reads kh/kw from the
+        // argument list, so they are supplied from w's shape here.
+        std::vector<Value> geomArgs;
+        geomArgs.push_back(args[0]);
+        geomArgs.push_back(Value((double)w->shape[2]));
+        geomArgs.push_back(Value((double)w->shape[3]));
+        for (size_t i = 2; i < args.size(); i++) geomArgs.push_back(args[i]);
+        const ConvGeom g = convGeom(x, geomArgs, 1, "nd_conv2d");
+
+        const size_t Cout = w->shape[0];
+        ArrayPtr out = makeArray({ g.N, Cout, g.OH, g.OW }, DType::F64, "nd_conv2d");
+        if (out->size() == 0) return wrap(out);
+
+        // Both operands are read as doubles, which is what the composed path
+        // does too: nd_im2col always writes an F64 column matrix, so an f32
+        // input is widened there before it is multiplied. Normalising here keeps
+        // the inner loop a raw pointer walk and keeps the arithmetic identical.
+        ArrayPtr xc = (x->isCContig() && x->dtype == DType::F64)
+                        ? x : contiguousCopy(x, DType::F64);
+        ArrayPtr wc = (w->isCContig() && w->dtype == DType::F64)
+                        ? w : contiguousCopy(w, DType::F64);
+        const double* NB_RESTRICT X = xc->ptr<double>();
+        const double* NB_RESTRICT W = wc->ptr<double>();
+        double* NB_RESTRICT Y = out->ptr<double>();
+
+        const size_t Cin = g.C, H = g.H, Wd = g.W;
+        const size_t KH = g.KH, KW = g.KW, OH = g.OH, OW = g.OW;
+        const size_t kPerOut = Cin * KH * KW;
+        const size_t planeSz = OH * OW;
+        const size_t imgSz   = Cin * H * Wd;
+
+        // One parallel unit per (n, co) plane: each writes its own OH*OW block
+        // of the output and touches no other, which is parallel.hpp's first
+        // accepted form. The unit COUNT is N*Cout -- a function of the shape
+        // alone, never of the thread count (contract point 1) -- and the k loop
+        // inside is untouched, so the answer does not move when the thread count
+        // does.
+        const size_t planes = g.N * Cout;
+        // THE LOOP ORDER IS THE WHOLE PERFORMANCE STORY, and the obvious order is
+        // the wrong one. Writing this output-stationary -- one accumulator per
+        // output, walking Cin*KH*KW taps inside -- was measured at 403 -> 1509 ms
+        // against the composed path: 3.7x SLOWER. Each output element touches
+        // Cin separate channel planes (32 KB apart at this shape), so every tap
+        // is a fresh cache line and nothing vectorises. Avoiding im2col's 151 MB
+        // of traffic bought less than the locality it cost.
+        //
+        // So the taps go OUTSIDE and the spatial loop INSIDE: for each (ci, kh,
+        // kw) the weight is one scalar, and the inner loop is
+        //
+        //     y[oh][ow] += wk * x[ih][iw]
+        //
+        // over a contiguous span of ow -- a scalar-times-vector accumulate
+        // (AXPY), with both streams sequential and vectorisable.
+        //
+        // AND THE SUMMATION ORDER IS UNCHANGED. For any single output element the
+        // additions still arrive in k = ci*KH*KW + kh*KW + kw ascending order,
+        // because k is the outer loop: the spatial sweep adds tap k to every
+        // output before moving to k+1. So the bit-identity argument above is
+        // untouched by this restructuring -- which is exactly why it was safe to
+        // try.
+        const auto plane = [&](size_t p) {
+            const size_t n  = p / Cout;
+            const size_t co = p % Cout;
+            double* NB_RESTRICT yp = Y + p * planeSz;
+            const double* NB_RESTRICT wp = W + co * kPerOut;
+            const double* NB_RESTRICT xn = X + n * imgSz;
+            for (size_t i = 0; i < planeSz; i++) yp[i] = 0.0;
+            size_t k = 0;
+            for (size_t ci = 0; ci < Cin; ci++) {
+                const double* NB_RESTRICT xp = xn + ci * H * Wd;
+                for (size_t kh = 0; kh < KH; kh++) {
+                    for (size_t kw = 0; kw < KW; kw++, k++) {
+                        const double wk = wp[k];
+                        // The same skip gemmContigT makes, for the same reason
+                        // and with the same caveat about inf/NaN.
+                        if (wk == 0.0) continue;
+                        const ptrdiff_t hOff = (ptrdiff_t)(kh * g.DH) - (ptrdiff_t)g.PH;
+                        const ptrdiff_t wOff = (ptrdiff_t)(kw * g.DW) - (ptrdiff_t)g.PW;
+                        for (size_t oh = 0; oh < OH; oh++) {
+                            const ptrdiff_t ih = (ptrdiff_t)(oh * g.SH) + hOff;
+                            if (ih < 0 || (size_t)ih >= H) continue;
+                            const double* NB_RESTRICT row = xp + (size_t)ih * Wd;
+                            double* NB_RESTRICT yr = yp + oh * OW;
+                            if (g.SW == 1) {
+                                // The contiguous case, which is every ordinary
+                                // convolution: solve the bounds once and the
+                                // inner loop is a clean AXPY over a span with no
+                                // test in it at all.
+                                size_t lo = 0, hi = OW;
+                                if (wOff < 0) lo = (size_t)(-wOff);
+                                const ptrdiff_t hiCap = (ptrdiff_t)H * 0 + (ptrdiff_t)Wd - wOff;
+                                if (hiCap < (ptrdiff_t)hi) hi = (hiCap > 0) ? (size_t)hiCap : 0;
+                                const double* NB_RESTRICT xr = row + wOff;
+                                for (size_t ow = lo; ow < hi; ow++) yr[ow] += wk * xr[ow];
+                            } else {
+                                for (size_t ow = 0; ow < OW; ow++) {
+                                    const ptrdiff_t iw = (ptrdiff_t)(ow * g.SW) + wOff;
+                                    if (iw < 0 || (size_t)iw >= Wd) continue;
+                                    yr[ow] += wk * row[(size_t)iw];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        // Below this much work the region costs more than it saves, which is the
+        // same judgement gemmContigT makes and for the same reason: LeNet's
+        // second convolution is a few planes of almost nothing.
+        const size_t work = planes * planeSz * kPerOut;
+        if (planes > 1 && work >= (size_t(1) << 20)) parallelFor(planes, plane);
+        else for (size_t p = 0; p < planes; p++) plane(p);
         return wrap(out);
     });
 

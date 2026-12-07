@@ -1537,7 +1537,84 @@ def _geom($kh, $kw, $stride, $padding, $dilation, $sdflt, $who) {
 //   weight [Cout, Cin, kh, kw]
 //   bias   [Cout] or null
 //   -> [N, Cout, OH, OW]
+// THE DIRECT KERNEL'S BACKWARD, built from the pieces the composed path used.
+// dL/dcols = G . wmat and dL/dwmat = G^T . cols, where G is the upstream
+// gradient laid out [N*OH*OW, Cout] -- which are exactly the two gradients
+// matmul contributed when conv2d WAS a composition, and col2im is im2col's
+// verified adjoint (tests/numba_manip_test.b asserts <im2col(x),y> ==
+// <x,col2im(y)> over eight geometries).
+//
+// So this is a hand-written backward, which conv2d deliberately did not have
+// before -- and the thing that was load-bearing survives: every piece inside it
+// is already verified, and the whole op is gradchecked against central
+// differences like every other op here. The composition is gone; the
+// verification is not.
+def _conv2dDirectBackward($xd, $wd, $g, $o) {
+    return def($gr) {
+        $xs = nd_shape($xd);
+        $ws = nd_shape($wd);
+        $rows = $xs[0] * $o[0] * $o[1];
+        $K = $ws[1] * $g[0] * $g[1];
+        // [N, Cout, OH, OW] -> [N, OH, OW, Cout] -> [N*OH*OW, Cout], which is
+        // the row order im2col produces and therefore the one both matmuls want.
+        $gmat = nd_reshape(nd_ascontiguous(nd_transpose($gr, [0, 2, 3, 1])),
+                           [$rows, $ws[0]]);
+        $wmat = nd_reshape($wd, [$ws[0], $K]);
+        $gx = nd_col2im(nd_matmul($gmat, $wmat, null), $xs,
+                        $g[0], $g[1], $g[2], $g[3], $g[4], $g[5], $g[6], $g[7]);
+        $cols = nd_im2col($xd, $g[0], $g[1], $g[2], $g[3], $g[4], $g[5], $g[6], $g[7]);
+        $gw = nd_reshape(nd_matmul(nd_transpose($gmat, null), $cols, null), $ws);
+        return [$gx, $gw];
+    };
+}
+
+// conv2d. THE DIRECT KERNEL WHEN NO GRADIENT IS NEEDED, the composed path when
+// one is -- and the measurement is why, because the obvious version of this was
+// a regression (generative-architecture.md G2a).
+//
+// The direct forward never materialises the [N*OH*OW, Cin*kh*kw] column matrix
+// -- 151 MB written and read back for 1.21 GFLOP at a 32->32 64x64 batch-16
+// layer -- and writes [N, Cout, OH, OW] straight out, so the closing permute (a
+// 16 MB copy at that shape) is gone too. Measured on that layer, 12 threads:
+// forward 187 ms -> 47 ms, a 4.0x.
+//
+// BUT A TRAINING STEP GOT SLOWER, 529 -> 603 ms, and the reason is worth
+// keeping. The composed path's `cols` is an autograd node: the forward
+// materialises it and the BACKWARD REUSES IT. A direct forward skips it, and
+// then the weight gradient -- dW = G^T . cols -- has to build it again. So
+// training paid im2col's full cost anyway, plus the direct forward on top.
+//
+// Hence the routing. With no gradient required the direct kernel is a straight
+// 4x; with one, the composed path is still the better of the two until the
+// BACKWARD convolutions are direct too, which is G2a's stage 2. Inference,
+// `no_grad` and a frozen generator sampling images take the fast path today;
+// nothing regresses.
+//
+// Both paths are BIT-IDENTICAL -- over seven geometries including padding,
+// stride, dilation and 1x1, and in the gradients as well -- because the direct
+// loops sum each output in the same k order the GEMM did. That is what makes
+// routing between them safe: it cannot change an answer, only a cost.
 def conv2d($x, $weight, $bias, $stride, $padding, $dilation) {
+    _need();
+    $tx = _asT($x); $tw = _asT($weight);
+    // The same question `_mk` asks. If nothing downstream wants a gradient
+    // there is no `cols` to reuse, so the direct kernel is free of the trade-off
+    // above.
+    $needGrad = false;
+    if ($_BT.grad) {
+        if ($tx.requires_grad) { $needGrad = true; }
+        if ($tw.requires_grad) { $needGrad = true; }
+    }
+    if ($needGrad) {
+        return conv2d_im2col($x, $weight, $bias, $stride, $padding, $dilation);
+    }
+    return conv2d_direct($x, $weight, $bias, $stride, $padding, $dilation);
+}
+
+// The direct form, reachable on its own so the gates can compare the two
+// without going through the routing -- and so a caller who knows it wants the
+// forward kernel can say so.
+def conv2d_direct($x, $weight, $bias, $stride, $padding, $dilation) {
     _need();
     $tx = _asT($x); $tw = _asT($weight);
     $xs = nd_shape($tx.data);
@@ -1549,6 +1626,32 @@ def conv2d($x, $weight, $bias, $stride, $padding, $dilation) {
             + str($ws[1]);
     }
     $g = _geom($ws[2], $ws[3], $stride, $padding, $dilation, 1, "conv2d");
+    $o = nd_to_list(nd_conv_outsize($xs[2], $xs[3], $g[0], $g[1], $g[2], $g[3],
+                                    $g[4], $g[5], $g[6], $g[7]));
+    $out = _mk(nd_conv2d($tx.data, $tw.data, $g[2], $g[3], $g[4], $g[5], $g[6], $g[7]),
+               [$tx, $tw], "conv2d",
+               _conv2dDirectBackward($tx.data, $tw.data, $g, $o));
+    // The bias is still a separate `add`, which broadcasts over [N, Cout, OH, OW]
+    // once reshaped to [1, Cout, 1, 1] -- one gradchecked op rather than a third
+    // argument to the kernel.
+    if ($bias != null) {
+        $tb = _asT($bias);
+        $out = add($out, reshape($tb, [1, nd_size($tb.data), 1, 1]));
+    }
+    return $out;
+}
+
+// The composed path, kept. It is the reference the direct kernel is gated
+// against -- bit-for-bit, not to a tolerance -- and keeping it is what makes
+// that gate possible at all ([G2a]).
+def conv2d_im2col($x, $weight, $bias, $stride, $padding, $dilation) {
+    _need();
+    $tx = _asT($x); $tw = _asT($weight);
+    $xs = nd_shape($tx.data);
+    $ws = nd_shape($tw.data);
+    if (len($xs) != 4) { throw "btorch.conv2d_im2col: x must be [N, Cin, H, W], got " + str($xs); }
+    if (len($ws) != 4) { throw "btorch.conv2d_im2col: weight must be [Cout, Cin, kh, kw], got " + str($ws); }
+    $g = _geom($ws[2], $ws[3], $stride, $padding, $dilation, 1, "conv2d_im2col");
     $o = nd_to_list(nd_conv_outsize($xs[2], $xs[3], $g[0], $g[1], $g[2], $g[3],
                                     $g[4], $g[5], $g[6], $g[7]));
     $cols = im2col($tx, $g);                                  // [N*OH*OW, Cin*kh*kw]

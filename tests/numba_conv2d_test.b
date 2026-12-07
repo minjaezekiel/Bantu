@@ -1,0 +1,290 @@
+// ════════════════════════════════════════════════════════════════════════
+//  numba_conv2d_test.b — the direct convolution kernel.
+//
+//  Design: docs/generative-architecture.md G2a, written before the code.
+//
+//  THE CENTRAL CLAIM IS BIT-IDENTITY, not a tolerance. `nd_conv2d` never
+//  materialises im2col's [N·OH·OW, Cin·kh·kw] column matrix -- 151 MB written
+//  and read back to perform 1.21 GFLOP at a 32→32 64×64 batch-16 layer -- and
+//  it is nevertheless expected to produce the SAME BYTES as
+//  im2col + matmul + reshape + permute.
+//
+//  That is possible because im2col+GEMM sums each output over
+//  k = ci·KH·KW + kh·KW + kw monotonically ascending, and the kernel's loops
+//  are ci, then kh, then kw. So the only thing that changes is whether the
+//  operand is materialised, not the order it is summed in.
+//
+//  Why it matters that this is exact rather than close:
+//
+//    * no trained number moves. The MNIST CNN's 98.98% stands without
+//      retraining, and a saved checkpoint still predicts bit-identically;
+//    * a tolerance loose enough to pass is loose enough to hide a transposed
+//      weight. K69 and K70 are both cases where a plausible wrong answer
+//      passed a tolerance;
+//    * it is checked against something that already exists and is already
+//      gated, rather than against a second implementation written for the test.
+//
+//  Run:  bantu run tests/numba_conv2d_test.b
+// ════════════════════════════════════════════════════════════════════════
+
+include "../numba/numba.b" as np;
+
+$R = {"pass": 0, "fail": 0};
+def ok($cond, $name) {
+    if ($cond) { $R.pass = $R.pass + 1; print("  ok    " + $name); }
+    else { $R.fail = $R.fail + 1; print("  FAIL  " + $name); }
+}
+def eq($got, $want, $name) {
+    if (str($got) == str($want)) { $R.pass = $R.pass + 1; print("  ok    " + $name); }
+    else {
+        $R.fail = $R.fail + 1;
+        print("  FAIL  " + $name + "  (got " + str($got) + ", want " + str($want) + ")");
+    }
+}
+def raises($fn, $name) {
+    try { $fn(); $R.fail = $R.fail + 1; print("  FAIL  " + $name + " (did not raise)"); }
+    catch ($e) { $R.pass = $R.pass + 1; print("  ok    " + $name); }
+}
+def section_threw($name, $e) {
+    $R.fail = $R.fail + 1;
+    print("  FAIL  SECTION THREW: " + $name + " -- " + str($e));
+}
+def sc($x) { return np.get(np.reshape($x, [1]), [0]); }
+def bits($a) { return nd_tobytes(np.ascontiguous($a), "f64"); }
+
+// ── the reference: the composed path, exactly as btorch's conv2d used to ────
+// im2col, matmul against the reshaped weight, reshape, permute. This is not a
+// reimplementation written for the test -- it is the path that shipped, whose
+// every piece is gated elsewhere (nd_im2col and nd_col2im in
+// numba_manip_test.b, nd_matmul in numba_linalg_test.b).
+def composed($x, $w, $g) {
+    $xs = np.shape($x);
+    $ws = np.shape($w);
+    $o = np.to_list(nd_conv_outsize($xs[2], $xs[3], $ws[2], $ws[3],
+                                    $g[0], $g[1], $g[2], $g[3], $g[4], $g[5]));
+    $cols = nd_im2col($x, $ws[2], $ws[3], $g[0], $g[1], $g[2], $g[3], $g[4], $g[5]);
+    $wmat = np.reshape($w, [$ws[0], $ws[1] * $ws[2] * $ws[3]]);
+    $out = np.matmul($cols, np.transpose($wmat, null));
+    $out = np.reshape($out, [$xs[0], $o[0], $o[1], $ws[0]]);
+    return np.ascontiguous(np.transpose($out, [0, 3, 1, 2]));
+}
+def direct($x, $w, $g) {
+    return nd_conv2d($x, $w, $g[0], $g[1], $g[2], $g[3], $g[4], $g[5]);
+}
+
+print("========================================");
+print("  numba — nd_conv2d, the direct convolution");
+print("========================================");
+
+print("");
+print("== BIT-IDENTICAL to im2col + matmul, over every geometry ==");
+try {
+np.seed(3);
+// [name, x shape, w shape, [sh, sw, ph, pw, dh, dw]]
+$cases = [
+    ["3x3 stride 1, no padding", [2, 3, 8, 8],   [4, 3, 3, 3], [1, 1, 0, 0, 1, 1]],
+    // PADDING IS THE CASE THAT MATTERS MOST for the one documented deviation:
+    // gemmContigT skips a multiply when the left operand is exactly 0.0, which
+    // is every padded position, and the kernel skips the out-of-range READ
+    // instead. Identical unless an operand is inf or NaN, and this is where
+    // those zeros live.
+    ["3x3 stride 1, padding 1", [2, 3, 8, 8],    [4, 3, 3, 3], [1, 1, 1, 1, 1, 1]],
+    ["5x5 stride 2, padding 2", [2, 3, 9, 9],    [5, 3, 5, 5], [2, 2, 2, 2, 1, 1]],
+    ["3x3 dilation 2",          [1, 2, 10, 10],  [3, 2, 3, 3], [1, 1, 0, 0, 2, 2]],
+    ["1x1 (a channel mix)",     [2, 6, 5, 5],    [7, 6, 1, 1], [1, 1, 0, 0, 1, 1]],
+    // Asymmetric in every axis at once, because a kernel that transposed one
+    // pair of them would still pass every square case above.
+    ["2x3, stride 1x2, pad 1x0", [2, 3, 7, 9],   [4, 3, 2, 3], [1, 2, 1, 0, 1, 1]],
+    ["3x3 pad 1, dilation 2",   [2, 3, 11, 11],  [4, 3, 3, 3], [1, 1, 1, 1, 2, 2]],
+    ["7x7 stride 3, pad 3",     [2, 4, 15, 15],  [6, 4, 7, 7], [3, 3, 3, 3, 1, 1]],
+    // A single output pixel: the degenerate case where OH = OW = 1.
+    ["kernel == input",         [2, 3, 5, 5],    [4, 3, 5, 5], [1, 1, 0, 0, 1, 1]],
+    // Stride larger than the kernel, so some input columns are read by no
+    // output at all -- which a bounds bug would either skip or double-count.
+    ["2x2 stride 3",            [2, 3, 12, 12],  [3, 3, 2, 2], [3, 3, 0, 0, 1, 1]]
+];
+$i = 0;
+while ($i < len($cases)) {
+    $c = $cases[$i];
+    $x = np.randn($c[1], 0.0, 1.0);
+    $w = np.randn($c[2], 0.0, 1.0);
+    $a = composed($x, $w, $c[3]);
+    $b = direct($x, $w, $c[3]);
+    eq(np.shape($b), np.shape($a), $c[0] + ": the shape matches");
+    ok(bits($a) == bits($b), $c[0] + ": BIT-IDENTICAL");
+    $i = $i + 1;
+}
+} catch ($e) { section_threw("bit-identity", $e); }
+
+print("");
+print("== the answer does not move with the thread count ==");
+try {
+// parallel.hpp's contract: the partition is a function of the SHAPE alone, and
+// each (n, co) plane writes output no other plane touches. So the result must be
+// byte-identical at every thread count -- not merely close, which is the same
+// standard nd_matmul is held to.
+np.seed(17);
+$x = np.randn([6, 8, 20, 20], 0.0, 1.0);
+$w = np.randn([8, 8, 3, 3], 0.0, 1.0);
+$g = [1, 1, 1, 1, 1, 1];
+$ref = null;
+$counts = [1, 2, 3, 4, 8, nd_hardware_threads()];
+$i = 0;
+while ($i < len($counts)) {
+    nd_set_threads($counts[$i]);
+    $got = bits(direct($x, $w, $g));
+    if ($ref == null) { $ref = $got; }
+    else {
+        ok($got == $ref, str($counts[$i]) + " threads gives byte-identical output");
+    }
+    $i = $i + 1;
+}
+nd_set_threads(1);
+ok(bits(direct($x, $w, $g)) == $ref,
+   "and back at one thread it is still the same bytes");
+// And it still equals the composed path at every count, which is the stronger
+// statement: threading did not move it away from the reference either.
+nd_set_threads(nd_hardware_threads());
+ok(bits(direct($x, $w, $g)) == bits(composed($x, $w, $g)),
+   "threaded, it still matches im2col + matmul bit for bit");
+nd_set_threads(1);
+} catch ($e) { section_threw("thread invariance", $e); }
+
+print("");
+print("== hand-computable cases ==");
+try {
+// A reference that shares nothing with either implementation: a 2x2 kernel of
+// ones over a 3x3 ramp is the sum of each 2x2 window.
+$x = np.reshape(np.arange(1.0, 10.0, 1.0), [1, 1, 3, 3]);   // 1..9
+$w = np.ones([1, 1, 2, 2], "f64");
+$y = nd_conv2d($x, $w, 1, 1, 0, 0, 1, 1);
+eq(np.to_list($y), [[[[12, 16], [24, 28]]]],
+   "a 2x2 box filter over 1..9 is the four window sums, by hand");
+// A 1x1 kernel is a scalar multiply, so the whole output is checkable at once.
+$x2 = np.reshape(np.arange(0.0, 8.0, 1.0), [1, 2, 2, 2]);
+$w2 = np.reshape(nd([3.0, 0.0 - 1.0], "f64"), [1, 2, 1, 1]);
+eq(np.to_list(nd_conv2d($x2, $w2, 1, 1, 0, 0, 1, 1)),
+   [[[[0 - 4, 0 - 2], [0, 2]]]],
+   "a 1x1 kernel is a per-channel weighted sum: 3*ch0 - ch1");
+// Padding, where the border output must see the zeros and nothing else.
+$x3 = np.ones([1, 1, 2, 2], "f64");
+$y3 = nd_conv2d($x3, np.ones([1, 1, 3, 3], "f64"), 1, 1, 1, 1, 1, 1);
+eq(np.to_list($y3), [[[[4, 4], [4, 4]]]],
+   "a 3x3 box over a padded 2x2 of ones sees exactly the four real cells");
+eq(np.shape($y3), [1, 1, 2, 2], "and padding 1 with a 3x3 keeps the size");
+} catch ($e) { section_threw("hand-computable cases", $e); }
+
+print("");
+print("== the output layout is [N, Cout, OH, OW], written directly ==");
+try {
+// The composed path ends in permute(out, [0,3,1,2]) -- a 16 MB copy at G2's
+// shape. The kernel writes the final layout, so the copy stops existing; this
+// asserts the layout rather than the saving.
+np.seed(5);
+$x = np.randn([3, 2, 6, 7], 0.0, 1.0);
+$w = np.randn([5, 2, 3, 3], 0.0, 1.0);
+$y = nd_conv2d($x, $w, 1, 1, 0, 0, 1, 1);
+eq(np.shape($y), [3, 5, 4, 5], "N, Cout, OH, OW in that order");
+ok(np.is_contiguous($y),
+   "and the result is C-contiguous, so nothing downstream has to copy it");
+// Channel co of the output depends only on weight row co -- which a layout
+// mix-up between Cout and the spatial axes would break.
+$one = nd_conv2d($x, np.reshape(np.take($w, np.astype(nd([2.0], "f64"), "i64"), 0),
+                                [1, 2, 3, 3]), 1, 1, 0, 0, 1, 1);
+ok(bits(np.slice($y, [[0, 3, 1], [2, 3, 1], [0, 4, 1], [0, 5, 1]])) == bits($one),
+   "output channel 2 equals the convolution with weight row 2 alone");
+} catch ($e) { section_threw("the output layout", $e); }
+
+print("");
+print("== what it refuses ==");
+try {
+$x = np.randn([2, 3, 8, 8], 0.0, 1.0);
+$w = np.randn([4, 3, 3, 3], 0.0, 1.0);
+raises(def() { return nd_conv2d($x); }, "a missing weight is refused");
+raises(def() { return nd_conv2d(np.randn([3, 8, 8], 0.0, 1.0), $w); },
+       "a 3-d input is refused by name");
+raises(def() { return nd_conv2d($x, np.randn([4, 3, 3], 0.0, 1.0)); },
+       "a 3-d weight is refused");
+raises(def() { return nd_conv2d($x, np.randn([4, 5, 3, 3], 0.0, 1.0)); },
+       "a channel-count mismatch is refused, naming both counts");
+raises(def() { return nd_conv2d($x, $w, 0.0 - 1.0, 1, 0, 0, 1, 1); },
+       "a negative stride is refused");
+raises(def() { return nd_conv2d($x, $w, 1.5, 1, 0, 0, 1, 1); },
+       "a fractional stride is refused");
+raises(def() { return nd_conv2d($x, $w, 1, 1, 0, 0, 1, 99); },
+       "a kernel dilated beyond the padded input is refused rather than "
+       + "returning an empty array -- and the message is convGeom's, so it is "
+       + "the same refusal nd_im2col gives");
+// Recorded rather than discovered: a ninth argument is IGNORED, which is the
+// arity convention nd_im2col already has (it takes up to nine and ignores a
+// tenth). Writing it down here means the next person to pass one too many
+// learns it from a test rather than from a wrong answer.
+ok(bits(nd_conv2d($x, $w, 1, 1, 0, 0, 1, 1, 99)) == bits(nd_conv2d($x, $w, 1, 1, 0, 0, 1, 1)),
+   "an extra argument past dw is ignored, as nd_im2col ignores one past its own "
+   + "last -- lenient, and the same leniency rather than a new asymmetry");
+} catch ($e) { section_threw("what it refuses", $e); }
+
+print("");
+print("== non-contiguous and f32 inputs still match ==");
+try {
+// The kernel normalises a non-contiguous or non-f64 operand to contiguous f64,
+// which is what nd_im2col does too -- it always writes an f64 column matrix, so
+// an f32 input is widened there before it is multiplied. Same arithmetic, so
+// still bit-identical.
+np.seed(23);
+$big = np.randn([4, 6, 10, 12], 0.0, 1.0);
+// Slicing the LAST axis is what makes a view non-contiguous: taking whole
+// trailing rows off the front of axis 0 leaves the block contiguous, which is
+// how this fixture was wrong the first time.
+$x = np.slice($big, [[1, 3, 1], [0, 6, 1], [0, 10, 1], [0, 10, 1]]);
+$w = np.randn([5, 6, 3, 3], 0.0, 1.0);
+$g = [1, 1, 1, 1, 1, 1];
+ok(!np.is_contiguous($x), "the sliced input really is non-contiguous");
+ok(bits(direct($x, $w, $g)) == bits(composed($x, $w, $g)),
+   "a non-contiguous input gives the same bytes as the composed path");
+$xf = np.astype($x, "f32");
+$wf = np.astype($w, "f32");
+eq(np.dtype(nd_conv2d($xf, $wf, 1, 1, 1, 1, 1, 1)), "f64",
+   "an f32 input produces an f64 result, as im2col's f64 column matrix does");
+ok(bits(direct($xf, $wf, $g)) == bits(composed($xf, $wf, $g)),
+   "and f32 operands agree with the composed path bit for bit");
+} catch ($e) { section_threw("non-contiguous and f32", $e); }
+
+print("");
+print("== tier 4: G2's own shape, measured ==");
+try {
+// The layer generative-architecture.md G2 measured: one 32→32 convolution at
+// 64x64, batch 16. Its numbers were 194 ms for 1.21 GFLOP = 6.2 GFLOP/s on 8
+// threads, against plain GEMM's 31.6 on the same threads -- the gap this kernel
+// exists to close.
+np.seed(11);
+$x = np.randn([16, 32, 64, 64], 0.0, 1.0);
+$w = np.randn([32, 32, 3, 3], 0.0, 1.0);
+$g = [1, 1, 1, 1, 1, 1];
+$gflop = 2.0 * 16.0 * 32.0 * 64.0 * 64.0 * 32.0 * 9.0 / 1000000000.0;
+nd_set_threads(nd_hardware_threads());
+composed($x, $w, $g);
+direct($x, $w, $g);
+$t0 = clock();  $a = composed($x, $w, $g);  $tc = clock() - $t0;
+$t0 = clock();  $b = direct($x, $w, $g);    $td = clock() - $t0;
+print("        " + str($gflop) + " GFLOP on " + str(nd_hardware_threads())
+      + " threads:  im2col+GEMM " + str($tc) + " ms (" + str($gflop / ($tc / 1000.0))
+      + " GFLOP/s)   direct " + str($td) + " ms (" + str($gflop / ($td / 1000.0))
+      + " GFLOP/s)   speedup " + str(1.0 * $tc / (1.0 * $td)) + "x");
+ok(bits($a) == bits($b),
+   "at the real shape it is still BIT-IDENTICAL, which is the point: the win is "
+   + "free of any numerical cost");
+ok($td < $tc,
+   "and it is faster: " + str($td) + " ms against " + str($tc));
+ok(1.0 * $tc / (1.0 * $td) > 2.0,
+   "by more than 2x (" + str(1.0 * $tc / (1.0 * $td)) + "x) -- the 151 MB of "
+   + "column matrix that is no longer written and read back");
+nd_set_threads(1);
+} catch ($e) { section_threw("tier 4", $e); }
+
+print("");
+print("========================================");
+print("  PASS: " + str($R.pass) + "   FAIL: " + str($R.fail));
+print("========================================");
+if ($R.fail > 0) { print("  RESULT: FAILURES PRESENT"); }
+if ($R.fail == 0) { print("  RESULT: ALL GREEN"); }

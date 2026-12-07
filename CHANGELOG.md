@@ -7,7 +7,60 @@ All notable changes to the Bantu programming language are documented in this fil
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- **[feature] `nd_conv2d` — a direct convolution that never builds the column matrix, and is
+  bit-identical to the one that did.** Convolution is every layer of a generator and of a
+  discriminator, and it ran at **6.2 GFLOP/s where plain GEMM did 31.6**. The cause was never the
+  arithmetic but manufacturing its operand: `im2col` writes and reads back **151 MB** to perform
+  1.21 GFLOP at a 32→32 64×64 batch-16 layer.
+
+  | | 1 thread | 12 threads |
+  |---|---|---|
+  | `im2col` + GEMM | 362 ms (3.3 GFLOP/s) | 218 ms (5.5 GFLOP/s) |
+  | `nd_conv2d` | 286 ms (4.2 GFLOP/s) | **44 ms (27.5 GFLOP/s)** |
+
+  Convolution now runs at **87% of GEMM's rate** on the same threads, against 18% before.
+
+  **It is bit-identical to `im2col` + `matmul`, by design rather than by luck.** `im2col`+GEMM sums
+  each output over `k = ci·KH·KW + kh·KW + kw` monotonically ascending, and the kernel's loops are
+  `ci`, then `kh`, then `kw` — so only *whether the operand is materialised* changes, not the order
+  it is summed in. The gate is therefore an exact byte comparison over ten geometries (padding,
+  stride, dilation, 1×1, asymmetric in every axis, kernel-equals-input, stride-past-kernel) and at
+  every thread count. No trained number moves: the MNIST CNN's **98.98%** stands without retraining
+  and a saved checkpoint still predicts bit-identically. A tolerance loose enough to pass would have
+  been loose enough to hide a transposed weight.
+
+  **The first implementation was 3.7× SLOWER than the path it replaced**, which is the finding worth
+  keeping. Written output-stationary — one accumulator per output, walking `Cin·KH·KW` taps inside —
+  it measured 403 → 1509 ms: each output touches `Cin` channel planes 32 KB apart, so every tap is a
+  fresh cache line and nothing vectorises. **Avoiding the 151 MB bought less than the locality it
+  cost.** Putting the taps outside and the spatial sweep inside makes the inner loop
+  `y[oh][ow] += wk · x[ih][iw]` over a contiguous span — an AXPY — and leaves the summation order
+  untouched, because `k` becomes the outer loop. *"Direct convolution" is not the design; the loop
+  order is.*
+
+  Threaded over `(n, co)` planes, each writing output no other touches, with the plane count a
+  function of the shape alone — so the answer does not move with the thread count, the standard
+  `nd_matmul` is held to. The output is `[N, Cout, OH, OW]` written directly, which also removes the
+  closing `permute` (a 16 MB copy at that shape).
+
+- **[feature] `btorch.conv2d` routes to the direct kernel when no gradient is needed.** Because a
+  training step got *slower*: the composed path's `cols` is an autograd node, so the forward
+  materialises it and **the backward reuses it** — skip it in the forward and `dW = Gᵀ·cols` rebuilds
+  it, paying `im2col`'s full cost plus the direct forward (513 → 603 ms). So the direct kernel serves
+  the no-gradient case (**4.6×**: 212 → 46 ms) and the composed path serves training (unchanged:
+  523 vs 525 ms/step, interleaved). Inference, `no_grad` and a frozen generator sampling images take
+  the fast path; nothing regresses.
+
+  Routing is safe *because* the two paths are bit-identical in the output **and in both gradients** —
+  it cannot change an answer, only a cost. `conv2d_direct` and `conv2d_im2col` are both public so the
+  gates compare them without going through the routing, and `conv2d_direct`'s hand-written backward —
+  the one `conv2d` deliberately did not have while it was a composition — is gradchecked against
+  central differences and asserted bit-equal to the composition it replaced. The two **backward**
+  convolutions are the next step; until they land, the routing is what keeps training honest.
+
+  `tests/numba_conv2d_test.b` (**49 assertions**) and `tests/btorch_conv_test.b` 119 → **133**.
 
 ---
 

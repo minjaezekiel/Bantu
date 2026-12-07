@@ -151,6 +151,150 @@ and a discriminator is a convolution.
 **Rejected:** threading `im2col`. It makes a memory-bound copy wider, not
 cheaper, and leaves the 151 MB intact.
 
+### G2a — `nd_conv2d`: the direct kernel, and why it is bit-identical
+
+Written before the code. [G2] commissioned "a direct blocked convolution kernel
+that never materialises the column matrix"; this is its design.
+
+**The signature.** `nd_conv2d(x, w, sh, sw, ph, pw, dh, dw)` over
+`x [N, Cin, H, W]` and `w [Cout, Cin, KH, KW]`, returning
+**`[N, Cout, OH, OW]` directly**. The geometry arguments and their validation
+are `nd_im2col`'s, through the same `convGeom` helper — one geometry
+implementation, not two.
+
+Returning `[N, Cout, OH, OW]` rather than `[N, OH, OW, Cout]` removes a second
+cost nobody counted: the present path ends in `permute(out, [0,3,1,2])`, which
+for the §G2 shape copies 65,536 × 32 doubles = **16 MB**. The direct kernel
+writes the final layout, so that copy stops existing.
+
+#### It is BIT-IDENTICAL to `im2col` + `matmul`, and that is the whole design
+
+A direct convolution is usually sold with a tolerance, because changing the loop
+structure changes the summation order. **It does not have to.** `im2col` + GEMM
+computes each output as
+
+> `out[row, co] = Σ_k cols[row, k] · wmat[co, k]`,  `k = ci·KH·KW + kh·KW + kw`
+
+and `gemmContigT` sums that **monotonically ascending in `k`**: it tiles `k` in
+blocks of 64, but for a fixed `(row, co)` the blocks ascend and `k` ascends
+within each, so the sequence of additions is `k = 0, 1, 2, …`. A direct kernel
+whose loops are `ci`, then `kh`, then `kw`, accumulating as it goes, performs
+**the same additions in the same order**.
+
+So the only thing that changes is **whether the operand is materialised**, not
+the order it is summed in — and the gate becomes an exact byte comparison
+instead of a tolerance. That matters well beyond tidiness:
+
+- no trained number moves. The MNIST CNN's **98.98%** stands without retraining,
+  and a saved `.btsd` checkpoint still predicts bit-identically ([B25]);
+- a tolerance-based gate would have to pick a tolerance, and any tolerance loose
+  enough to pass is loose enough to hide a transposed weight. [K69] and [K70]
+  are both cases where a plausible wrong answer passed a tolerance;
+- it is checkable against something that already exists, rather than against a
+  second implementation written for the test.
+
+**The one deviation, stated:** `gemmContigT` skips a multiply when `aik == 0.0`,
+which every padded position produces. Skipping `0 · b` is numerically identical
+unless `b` is `inf` or `NaN`, where `0 · inf = NaN` would have propagated. The
+direct kernel skips the out-of-range reads instead of reading zeros, so it
+matches the skip rather than the sum — and the gate therefore includes a
+**padded** input, which is where those zeros live.
+
+#### Threading and blocking
+
+Parallel over **`(n, co)` planes**: each writes its own `OH × OW` block of the
+output and touches no other, which is `parallel.hpp`'s first accepted form. The
+plane count is `N · Cout` — a function of the shape alone, never of the thread
+count, as contract point 1 requires. Within a plane the `k` loop is untouched,
+so the answer does not move when the thread count does, exactly as [D3] argued
+for the GEMM.
+
+The working set per plane is one `Cin · KH · KW` weight vector (288 doubles =
+2.3 KB for §G2's shape, L1-resident) against a sliding window of the input. The
+column matrix never exists, so the 151 MB of write-then-read-back is simply not
+performed — which is the entire point.
+
+#### Measured: 4.95× on the kernel, and the loop order is the whole story
+
+| | 1 thread | 12 threads |
+|---|---|---|
+| `im2col` + GEMM | 362 ms (3.3 GFLOP/s) | 218 ms (5.5 GFLOP/s) |
+| `nd_conv2d` | 286 ms (4.2 GFLOP/s) | **44 ms (27.5 GFLOP/s)** |
+| speedup | 1.27× | **4.95×** |
+
+Convolution now runs at **87% of plain GEMM's 31.6 GFLOP/s** on the same
+threads, against 18% before. Bit-identity holds at every geometry and every
+thread count.
+
+**And the first implementation was 3.7× SLOWER than the path it replaced**,
+which is the part worth keeping. Written the obvious way — output-stationary,
+one accumulator per output element walking `Cin·KH·KW` taps inside — it measured
+403 → 1509 ms. Each output touches `Cin` separate channel planes, 32 KB apart at
+this shape, so every tap is a fresh cache line and nothing vectorises. **Avoiding
+im2col's 151 MB bought less than the locality it cost.**
+
+The fix is to put the taps *outside* and the spatial sweep *inside*: for each
+`(ci, kh, kw)` the weight is one scalar and the inner loop is
+`y[oh][ow] += wk · x[ih][iw]` over a contiguous span of `ow` — an AXPY, both
+streams sequential and vectorisable. **The summation order is unchanged**, because
+`k` is now the outer loop: the sweep adds tap `k` to every output before moving
+to `k+1`, so each individual output still receives its additions in ascending
+`k`. Which is precisely why the restructuring was safe to try — the bit-identity
+gate could not be fooled by it.
+
+So "direct convolution" is not the design; **the loop order is the design**, and
+the traffic argument alone would have shipped a regression.
+
+#### Forward first — and a training step got SLOWER, so conv2d routes
+
+| | before | after |
+|---|---|---|
+| forward, no gradient | 212 ms | **46 ms (4.6×)** |
+| forward + backward | 513 ms | 603 ms (**0.88×**) |
+
+The forward win is real and the training step **regressed**, for a reason the
+design did not anticipate: the composed path's `cols` is an **autograd node**, so
+the forward materialises it and **the backward reuses it**. A direct forward skips
+it — and then `dW = Gᵀ · cols` has to build it again. Training paid im2col's full
+cost anyway, plus the direct forward on top.
+
+So `bt.conv2d` **routes**: the direct kernel when no gradient is required, the
+composed path when one is. Inference, `no_grad`, and a frozen generator sampling
+images take the fast path; a training step is unchanged (523 vs 525 ms/step
+interleaved — 0.35%, noise). `conv2d_direct` and `conv2d_im2col` are both
+reachable so the gates can compare them without going through the routing.
+
+Routing between them is safe *because* they are bit-identical — in the output and
+in both gradients. It cannot change an answer, only a cost. That is the property
+that turns a performance choice into a free one.
+
+**Stage 2 is the two backward convolutions**, and the regression above is the
+argument for them:
+
+> `dW[co,ci,kh,kw] = Σ_{n,oh,ow} G[n,co,oh,ow] · X[n,ci,ih,iw]`
+> `dX[n,ci,ih,iw]  = Σ_{co,kh,kw} G[n,co,oh,ow] · W[co,ci,kh,kw]`
+
+Both are convolutions, both currently route through `col2im`, and until both are
+direct the **training** path cannot drop `cols` at all — which is why the routing
+exists rather than a flag. When they land, the branch goes away and the 1.26×
+the arithmetic predicts for training becomes reachable.
+
+#### What this costs btorch's composition argument
+
+`bt.conv2d` is deliberately **composed** of six already-gradchecked ops —
+`im2col`, `reshape`, `transpose`, `matmul`, `add`, `permute` — so that
+*"conv2d is NOT a hand-written gradient"*. A direct forward makes it one op, and
+one op needs a backward closure.
+
+That is a real loss and it is paid deliberately. What survives is the part that
+was load-bearing: the backward is **built from the same verified pieces**
+(`col2im` and `matmul`, whose adjointness `tests/numba_manip_test.b` already
+asserts over eight geometries), and the whole op is **gradchecked against
+central differences** like every other op in the package. So the *verification*
+argument holds even though the *composition* does not — and the forward's
+bit-identity means the two paths can be kept side by side and compared, which a
+rewrite that moved the numbers could not offer.
+
 ### G3 — Elementwise ops run at a fraction of memory bandwidth
 
 2,097,152 f64 elements (`[16,32,64,64]`), 8 threads:
@@ -433,7 +577,8 @@ Ordered by measured payoff per unit of risk, not by what is most interesting.
 | 2 | **multi-axis `sum`/`mean` backward** | [G4]: it raised; GroupNorm/InstanceNorm need it | package | **done** |
 | 3 | **`BatchNorm2d` without the permutes** | [G4]: 29 ms of copying removed | package | **done** |
 | 4 | ML packages opt into threads; correct N25's rationale | [G1]: 5.3× on GEMM | package + docs | **done** — `bt.use_all_cores()`, and N25's reason was wrong ([G7]) |
-| 5 | direct blocked convolution | [G2]: 6.2 against 31.6 GFLOP/s, 151 MB of avoidable traffic | kernel | |
+| 5a | **`nd_conv2d`, the direct forward** | [G2]: 6.2 against 31.6 GFLOP/s, 151 MB of avoidable traffic | kernel | **done** — 5.5 → **27.5 GFLOP/s**, 4.95× on the kernel and 4.6× on a no-gradient forward, **bit-identical** to `im2col`+GEMM. The first loop order was 3.7× *slower*; `conv2d` routes until 5b lands ([G2a]) |
+| 5b | the two **backward** convolutions | [G2a]: without them a training step cannot drop `cols`, so it regressed 0.88× and the forward kernel is routed around | kernel | |
 | 6 | threaded + fused elementwise loop, f32 path | [G3]: 7.9 GB/s against an order of magnitude more | kernel | |
 | 7 | `sauti` — wav, feature, transform, griffinlim | [G5]; the frontend already runs at 98× realtime | package | |
 | 8 | `btorch/nn.b` growth, then `btorch/gan.b` | [G6] | package | |
