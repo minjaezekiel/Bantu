@@ -9,6 +9,16 @@ All notable changes to the Bantu programming language are documented in this fil
 
 ### Fixed
 
+- **[bug fix] `numba_conv2d_test.b`'s speed gates measured the machine, not the kernel.** A flat
+  `> 2×` floor for the direct forward, written on a 12-thread machine, measured **1.748× on a
+  4-core CI runner** and went red for a kernel working exactly as designed. The reason is in the
+  win itself: the composed path is bound by `im2col`'s 151 MB of write-then-read-back, so the more
+  bandwidth there is to waste the more there is to save — **1.27× at one thread, ~1.75× at four,
+  4.95× at twelve.** The floors are now thread-aware: one that holds at any thread count (1.1× for
+  the forward, 1.4× for each gradient, all well under the single-thread measurements) plus the
+  strong ones (2.5× / 4× / 3×) only where there are ≥8 threads to show them. Still decisive — the
+  regressions these exist to catch are 0.27×, 0.70× and 0.50×, not marginal.
+
 - **[bug fix] CI was red on Linux and macOS, in six places, none of which were the thing under
   test.** `gh` could not read the job logs (they need admin auth), so each was reproduced locally
   from the annotations.

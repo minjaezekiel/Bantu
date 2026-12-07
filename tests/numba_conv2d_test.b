@@ -308,9 +308,32 @@ ok(bits($a) == bits($b),
    + "free of any numerical cost");
 ok($td < $tc,
    "and it is faster: " + str($td) + " ms against " + str($tc));
-ok(1.0 * $tc / (1.0 * $td) > 2.0,
-   "by more than 2x (" + str(1.0 * $tc / (1.0 * $td)) + "x) -- the 151 MB of "
-   + "column matrix that is no longer written and read back");
+// THE SIZE OF THE WIN SCALES WITH THE THREAD COUNT, so the floor has to as
+// well. A flat "> 2x" written on a 12-thread machine measured 1.748x on a
+// 4-core CI runner and went red for a kernel that was working exactly as
+// designed. The reason is in the win itself: the composed path is bound by
+// im2col's 151 MB of write-then-read-back, so the more bandwidth there is to
+// waste the more there is to save -- 1.27x at one thread, ~1.75x at four,
+// 4.95x at twelve. A floor that does not know the thread count is measuring
+// the machine, not the kernel.
+//
+// So: a floor that holds at ANY thread count, plus the strong one where there
+// are enough cores to show it. Both are floors well under what was measured,
+// so they report a REGRESSION rather than tracking hardware.
+$T = nd_hardware_threads();
+$sp = 1.0 * $tc / (1.0 * $td);
+// 1.1x, not 1.2x: the single-thread figure is 1.27x, and a floor 6% under the
+// measurement is a flake waiting to happen. It is still a decisive gate,
+// because the regressions it has to catch are not marginal -- the first
+// forward loop order was 0.27x and the two rejected dW orders were 0.70x and
+// 0.50x. `$td < $tc` is asserted separately, just above.
+ok($sp > 1.1,
+   "by more than 1.1x at any thread count (" + str($sp) + "x on " + str($T)
+   + " threads) -- the 151 MB of column matrix that is no longer written and "
+   + "read back");
+if ($T >= 8) {
+    ok($sp > 2.5, "and by more than 2.5x on " + str($T) + " threads (" + str($sp) + "x)");
+}
 nd_set_threads(1);
 } catch ($e) { section_threw("tier 4", $e); }
 
@@ -486,13 +509,21 @@ ok(bits($a) == bits($b), "dW at the real shape is still BIT-IDENTICAL");
 ok(bits($c) == bits($d), "dX at the real shape is still BIT-IDENTICAL");
 ok($tdw < $tcw, "dW is faster: " + str($tdw) + " ms against " + str($tcw));
 ok($tdx < $tcx, "dX is faster: " + str($tdx) + " ms against " + str($tcx));
-// A floor rather than the measured figure, so the gate reports a REGRESSION
-// rather than tracking the machine. Measured 11.3x and 6.2x at 12 threads;
-// single-threaded these are 1.9x and 2.0x, so 1.5x holds at any thread count.
-ok(1.0 * $tcw / (1.0 * $tdw) > 1.5,
-   "dW by more than 1.5x (" + str(1.0 * $tcw / (1.0 * $tdw)) + "x)");
-ok(1.0 * $tcx / (1.0 * $tdx) > 1.5,
-   "dX by more than 1.5x (" + str(1.0 * $tcx / (1.0 * $tdx)) + "x)");
+// Floors rather than the measured figures, so these report a REGRESSION rather
+// than tracking the machine -- and thread-aware, for the reason spelled out in
+// the forward's gate above. Measured 11.3x and 6.4x at 12 threads; at ONE
+// thread they are 1.91x and 2.04x, so 1.4x holds anywhere.
+$T = nd_hardware_threads();
+$spw = 1.0 * $tcw / (1.0 * $tdw);
+$spx = 1.0 * $tcx / (1.0 * $tdx);
+ok($spw > 1.4, "dW by more than 1.4x at any thread count (" + str($spw)
+   + "x on " + str($T) + " threads)");
+ok($spx > 1.4, "dX by more than 1.4x at any thread count (" + str($spx)
+   + "x on " + str($T) + " threads)");
+if ($T >= 8) {
+    ok($spw > 4.0, "dW by more than 4x on " + str($T) + " threads (" + str($spw) + "x)");
+    ok($spx > 3.0, "dX by more than 3x on " + str($T) + " threads (" + str($spx) + "x)");
+}
 nd_set_threads(1);
 } catch ($e) { section_threw("tier 4 backward", $e); }
 
