@@ -172,10 +172,11 @@ download.
 ## Raw binary file I/O
 
 ```bantu
-np.tofile($a, "weights.bin", null);                      // -> bytes written
+$w = np.reshape(np.arange(0.0, 12.0, 1.0), [3, 4]);      // 12 values, 96 bytes
+np.tofile($w, "weights.bin", null);                      // -> bytes written
 $a = np.fromfile("weights.bin", "f64", [3, 4], null);    // shape optional
 $rest = np.fromfile("weights.bin", "f64", null, null);   // whole file, one axis
-$t = np.fromfile("model.btw", "f64", [8000, 128], 164);  // a tensor after a header
+$t = np.fromfile("weights.bin", "f64", [2, 4], 32);      // a tensor after a header
 ```
 
 | | |

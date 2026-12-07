@@ -7,6 +7,77 @@ All notable changes to the Bantu programming language are documented in this fil
 
 ## [Unreleased]
 
+### Fixed
+
+- **[bug fix] CI was red on Linux and macOS, in six places, none of which were the thing under
+  test.** `gh` could not read the job logs (they need admin auth), so each was reproduced locally
+  from the annotations.
+
+  **1. `pillow/resample.b` ran the resize passes in the wrong order, and the comment explaining why
+  was wrong too.** Each pass rounds to the mode's precision, so which runs first is part of the
+  answer. The code chose, attributing the rule to Pillow:
+
+  ```
+  horizFirst = !((inH - outH) > 0 && (inH - outH) > (inW - outW) * 2)
+  ```
+
+  Pillow has no such rule — `ImagingResample` resizes width into a `[outW, inH]` intermediate and
+  then resizes that vertically, unconditionally. The predicate only fires when one axis shrinks
+  while the other grows, and the differential corpus has exactly one such geometry — **7×5 → 13×3**,
+  the height losing 2 rows while the width gains 6 — so it broke that one job and left the other
+  350 alone: **28 red assertions** (4 convolution filters × 7 modes, identical in every mode
+  including `I` and `F`). Now unconditionally horizontal-first: **378 of 378 byte-identical**, and
+  the `thumbnail` differential in `pillow_geometry_test.b` goes green with it. The fixtures were the
+  ground truth the whole time — re-generated under Pillow 12.3.0, all 378 reproduce exactly.
+  Horizontal-first is also *not* the cheaper order when an axis grows; it is the order Pillow uses,
+  and byte-identity with Pillow is the package's contract.
+
+  **2. `tests/pillow_jpeg_test.b` assumed a scratch directory existed.** `/tmp/pillow-jpeg-test/`
+  read as a constant for as long as the author's machine happened to have it lying around; on any
+  fresh checkout the first `Image.save` threw `Cannot write file` and took the suite down. Now
+  created with `sua.fs.mkdirp`.
+
+  **3. `tests/one_taylor_privacy_test.b` hard-failed on a binary without libsodium.**
+  `privacy.encryptField` is XChaCha20-Poly1305 and `crypto.b` fails closed — correctly — but a
+  throw at the top level produced `[FATAL] crypto: encryption not available` on both jobs that
+  build the default binary. The encryption-dependent suites are now wrapped and skipped there (8
+  assertions instead of 39), and the `linux-sodium` job names this file so the other 31 **still run
+  on every push**. A skip that no job un-skips is a fake-green, which is the trap that job already
+  exists to avoid.
+
+  **4. `tests/sua_workers_test.sh` asserted a Linux kernel guarantee on macOS.** On Linux each
+  worker has its own `SO_REUSEPORT` listener and the kernel load-balances accepts, so ">1 worker" is
+  a promise. On macOS the workers share one listening socket and all block in `accept`, so which
+  wins is a thundering-herd race. Opening the 16 WebSocket clients concurrently makes spreading
+  likely on a many-core machine — but a 3-core runner cannot put 16 connects in flight, the race
+  stays uncontended, one worker takes all 16, and two assertions went red for a property macOS never
+  offered. Now asserted on Linux, reported elsewhere, and the dependent "broadcast crossed the
+  worker boundary" is skipped when there is no boundary to cross. Unchanged: every client must still
+  receive the broadcast, and ids must still be unique across workers. Also fixed
+  `expect = max(2, min(WANT, cores))`, which demanded two workers even when one was asked for.
+
+  **5. `tests/webrtc_chat_stress.sh` assumed a generous descriptor limit.** Each of 300 peers costs
+  one fd in the server and one in the driver, both inheriting the shell's soft limit — 1,048,576 on
+  a dev machine, **256** on a macOS runner, so peer ~250 got `ECONNREFUSED` and "every peer was
+  accepted" blamed the room code. It now raises the soft limit toward the hard one and **scales the
+  peer count to what it actually got**, printing what it chose (96 peers under a 256-fd limit). It
+  also refuses to run when the port is already listening, because the health probe cannot tell a
+  fresh server from a stale one and would otherwise drive the wrong process.
+
+  **6. `docs/numba.md`'s file-I/O example could not run.** `run_doc_examples.sh` executes a doc's
+  `bantu` blocks in reading order as one program; this one wrote a 2×2 `$a` to `weights.bin` and
+  read it back as `[3, 4]` — 32 bytes against 96 — and referenced a `model.btw` that never exists.
+  The block is now self-contained and demonstrates `byteOffset` against a file it writes itself.
+
+- **[patch] CI could not report a `[FATAL]`, so three of the failures above were undiagnosable from
+  the API.** The suite steps ran each failing test a *second* time to collect lines matching `FAIL`
+  — which meant a non-deterministic failure could pass on the re-run and report no reason at all,
+  and a crash, which prints no such line, produced nothing but `did not report ALL GREEN`. Job logs
+  need admin auth to download, so annotations are the only channel that works from the API and they
+  have to carry the cause. Each test now runs **once**, and the annotation falls back through
+  assertions → `[FATAL]`/`[RUNTIME ERROR]`/`[FILE ERROR]`/`[PARSE ERROR]` → the output tail, so a
+  red build is never bare.
+
 ### Added
 
 - **[feature] `nd_conv2d_dw` / `nd_conv2d_dx` — the two backward convolutions, and the routing

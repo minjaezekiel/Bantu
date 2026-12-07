@@ -89,15 +89,33 @@ jobs:
           fail=0
           for t in tests/*.b; do
             [ "$t" = "tests/const_bad.b" ] && continue
-            if $BANTU "$t" 2>&1 | grep -q 'ALL GREEN'; then
+            # RUN EACH TEST ONCE, into a file. This used to run a failing test
+            # a second time to collect its FAIL lines, which had two costs: a
+            # non-deterministic failure could pass on the re-run and report no
+            # reason at all, and a FATAL -- which prints no line matching FAIL
+            # -- produced nothing but "did not report ALL GREEN". Three of the
+            # suites fixed in this change were diagnosed by running them
+            # locally because the annotations said nothing; job logs need admin
+            # auth to download, so annotations are the only channel that works
+            # from the API, and they have to carry the cause.
+            out="$(mktemp)"
+            $BANTU "$t" > "$out" 2>&1
+            if grep -q 'ALL GREEN' "$out"; then
               echo "  ok    $t"
             else
-              # The specific assertion, as an annotation -- logs need auth.
-              $BANTU "$t" 2>&1 | grep -E '^[[:space:]]*FAIL' | head -5 | while read -r line; do
-                echo "::error::$t -- $line"
+              cat "$out"
+              # Assertions first, then anything FATAL, then -- if neither
+              # matched -- the tail, so there is never a bare "did not report".
+              diag="$(grep -E '^[[:space:]]*FAIL' "$out" | head -5)"
+              [ -z "$diag" ] && diag="$(grep -E '\[FATAL\]|\[RUNTIME ERROR\]|\[FILE ERROR\]|\[PARSE ERROR\]' "$out" | head -5)"
+              [ -z "$diag" ] && diag="$(tail -3 "$out")"
+              echo "$diag" | while read -r line; do
+                [ -n "$line" ] && echo "::error::$t -- $line"
               done
-              echo "::error::$t did not report ALL GREEN"; $BANTU "$t" 2>&1 | tail -20; fail=1
+              echo "::error::$t did not report ALL GREEN"
+              fail=1
             fi
+            rm -f "$out"
           done
           # A negative test: this one MUST fail to compile.
           if $BANTU tests/const_bad.b >/dev/null 2>&1; then
@@ -182,7 +200,12 @@ jobs:
       - name: Crypto suites
         run: |
           BANTU=./bantu-src/compiler/build/bantu
-          for t in crypto_primitives crypto_differential webpush; do
+          # one_taylor_privacy belongs here and ONLY here. privacy.encryptField
+          # is XChaCha20-Poly1305, and crypto.b fails closed without libsodium,
+          # so the linux and macos jobs (default binary) skip its encryption
+          # suites -- 8 assertions instead of 39. This job is where the other 31
+          # actually run, which is what keeps that skip from being a fake-green.
+          for t in crypto_primitives crypto_differential webpush one_taylor_privacy; do
             if $BANTU "tests/${t}_test.b" 2>&1 | grep -q 'ALL GREEN'; then
               echo "  ok    $t"
             else
@@ -205,9 +228,16 @@ jobs:
           fail=0
           for t in tests/*.b; do
             case "$t" in */const_bad.b) continue;; esac
-            if out=$($BANTU "$t" 2>&1) && echo "$out" | grep -q 'ALL GREEN'; then :; else
-              echo "$out" | grep -E '^[[:space:]]*FAIL' | head -5 | while read -r line; do
-                echo "::error::$t -- $line"
+            # One run, and a FATAL has to reach the annotation -- see the note
+            # in the linux job's equivalent step.
+            out="$($BANTU "$t" 2>&1)"
+            if echo "$out" | grep -q 'ALL GREEN'; then :; else
+              echo "$out"
+              diag="$(echo "$out" | grep -E '^[[:space:]]*FAIL' | head -5)"
+              [ -z "$diag" ] && diag="$(echo "$out" | grep -E '\[FATAL\]|\[RUNTIME ERROR\]|\[FILE ERROR\]|\[PARSE ERROR\]' | head -5)"
+              [ -z "$diag" ] && diag="$(echo "$out" | tail -3)"
+              echo "$diag" | while read -r line; do
+                [ -n "$line" ] && echo "::error::$t -- $line"
               done
               echo "::error::$t did not report ALL GREEN"; fail=1
             fi

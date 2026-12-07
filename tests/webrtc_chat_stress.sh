@@ -31,6 +31,38 @@ case "$BANTU" in
 esac
 PORT="${PORT:-39971}"
 PEERS="${PEERS:-300}"
+
+# ── FIT THE TEST TO THE DESCRIPTOR LIMIT, don't assume one ────────────────
+#
+# Every peer costs one fd in the server and one in the Python driver, and both
+# inherit this shell's soft limit. A developer shell has a generous one (this
+# machine: 1,048,576) but a macOS CI runner starts at 256 -- so peer 250-odd
+# got ECONNREFUSED, "every peer was accepted" went red, and the cause had
+# nothing to do with WebRTC, the room or the server. It is the one failure in
+# this file that was purely about where it ran.
+#
+# So: raise the soft limit toward the hard one, then SCALE PEERS to what we
+# actually got rather than failing. A stress test that quietly runs smaller on
+# a small machine is still testing the thing; one that reports a server bug
+# because of ulimit is not. The count is printed either way.
+if [ -z "${PEERS_FIXED:-}" ]; then
+    for want in 8192 4096 1024; do
+        [ "$(ulimit -n)" != "unlimited" ] && [ "$(ulimit -n)" -ge "$want" ] && break
+        ulimit -n "$want" 2>/dev/null && break
+    done
+    FDS="$(ulimit -n)"
+    if [ "$FDS" != "unlimited" ]; then
+        # 64 for the server's listeners, logs, libraries and the driver's own
+        # pipes; 2 per peer because both processes hold one end.
+        CAP=$(( (FDS - 64) / 2 ))
+        [ "$CAP" -lt 25 ] && CAP=25
+        if [ "$PEERS" -gt "$CAP" ]; then
+            echo "  note  descriptor limit is $FDS, so running $CAP peers instead of $PEERS"
+            PEERS="$CAP"
+        fi
+    fi
+fi
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SAMPLE="$ROOT/samples/webrtc-chat"
 TMP="$(mktemp -d)"
@@ -46,6 +78,18 @@ trap cleanup EXIT
 # pid. Without it $! names the subshell, and the memory figure below reports
 # the wrapper shell's footprint instead of the server's -- it read 0.7 MB for
 # a server holding 300 connections.
+# REFUSE TO RUN AGAINST SOMEBODY ELSE'S SERVER. The health probe below cannot
+# tell our server from a stale one left on this port by an earlier run, so it
+# would happily drive the wrong process -- which surfaces as three red peer
+# assertions ("every peer was accepted", "the server counts them all", "none
+# were dropped") and points at the room code instead of at a leftover pid.
+# Cheap to detect, expensive to misread.
+if command -v lsof >/dev/null 2>&1 && lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "  FAIL  port $PORT is already in use -- a stale server would be tested instead of a fresh one"
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN | sed 's/^/          /'
+    exit 1
+fi
+
 ( cd "$SAMPLE" && PORT="$PORT" MAX_PEERS=$((PEERS + 100)) MAX_PER_IP=$((PEERS + 100)) \
     exec "$BANTU" run server.b ) > "$TMP/server.log" 2>&1 &
 SRV=$!

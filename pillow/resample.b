@@ -368,6 +368,38 @@ def _nearest($px, $outW, $outH, $box) {
 // layer does for LA and RGBA (convert to La/RGBa, resize, convert back) and
 // for forcing NEAREST on modes 1 and P -- image.b does both, because they
 // need the conversion matrix and this layer has no business knowing modes.
+//
+// ─── THE PASS ORDER: horizontal first, always ──────────────────────────
+//
+// Each pass rounds its result to the mode's precision, so WHICH PASS RUNS
+// FIRST IS PART OF THE ANSWER and not just of the cost. Pillow's
+// ImagingResample resizes width first into a [outW, inH] intermediate and then
+// resizes that vertically -- unconditionally, with no heuristic. So this does
+// too, and the differential corpus is byte-identical over all 378 jobs.
+//
+// THIS CODE USED TO CHOOSE, and the choice was wrong. It ran the vertical pass
+// first whenever the height shrank more than twice as much as the width,
+//
+//     horizFirst = !((inH - outH) > 0 && (inH - outH) > (inW - outW) * 2)
+//
+// attributed in a comment to Pillow. Pillow has no such rule. The predicate
+// only fires when one axis shrinks and the other grows or holds, and the corpus
+// has exactly one such geometry -- 7x5 -> 13x3, the height losing 2 rows while
+// the width gains 6 -- so it broke that one job and left the other 350 alone:
+// 28 red assertions, 4 convolution filters times 7 modes, identical in every
+// mode including I and F. That shape is the whole reason the corpus contains a
+// mixed up/down case, and it was the only thing holding the suite red.
+//
+// Two things make this worth keeping as a note rather than a silent deletion:
+//
+//   * a plausible rule with a citation outlived a corpus that contradicted it,
+//     because the suite had been red long enough to read as background. The
+//     fixtures were the ground truth the whole time -- re-generated here under
+//     Pillow 12.3.0, all 378 reproduce exactly;
+//   * horizontal-first is not the CHEAPER order when one axis grows (13x5 is a
+//     bigger intermediate than 7x3). It is the order Pillow uses, and
+//     byte-identity with Pillow is this package's contract, so the cost is the
+//     price of the contract rather than an oversight.
 def resize($px, $outW, $outH, $filter, $box) {
     if ($outW < 1 || $outH < 1) {
         throw "resample.resize: width and height must be at least 1 (got " +
@@ -406,31 +438,10 @@ def resize($px, $outW, $outH, $filter, $box) {
     $needV = ($outH != $inH || $b[1] != 0 || $b[3] != $inH);
     if (!$needH && !$needV) { return pxbuf.materialise($px, nd_dtype($px)); }
 
-    // THE PASS ORDER IS PART OF THE ANSWER, not just of the cost.
-    //
-    // Each pass rounds its result to the mode's precision, so the order
-    // decides where that rounding lands. Pillow runs the VERTICAL pass first
-    // when the height shrinks more than twice as much as the width, because
-    // then the horizontal pass has fewer rows to walk:
-    //
-    //     horizontal_first = !((inH - outH) > 0 &&
-    //                          (inH - outH) > (inW - outW) * 2)
-    //
-    // For 7x5 -> 13x3 that is false -- the height loses 2 rows while the
-    // width GAINS 6 columns -- so vertical runs first. Running horizontal
-    // first there gives answers that differ by one in about a quarter of the
-    // pixels, which is how this was found: every single pass matched Pillow
-    // exactly, and only the combination did not.
-    $horizFirst = !((($inH - $outH) > 0) && (($inH - $outH) > ($inW - $outW) * 2));
-
+    // Horizontal first, unconditionally -- see THE PASS ORDER above.
     $cur = $px;
-    if ($horizFirst) {
-        if ($needH) { $cur = _pass($cur, 1, precompute($inW, $b[0], $b[2], $outW, $filter), $kind); }
-        if ($needV) { $cur = _pass($cur, 0, precompute($inH, $b[1], $b[3], $outH, $filter), $kind); }
-    } else {
-        if ($needV) { $cur = _pass($cur, 0, precompute($inH, $b[1], $b[3], $outH, $filter), $kind); }
-        if ($needH) { $cur = _pass($cur, 1, precompute($inW, $b[0], $b[2], $outW, $filter), $kind); }
-    }
+    if ($needH) { $cur = _pass($cur, 1, precompute($inW, $b[0], $b[2], $outW, $filter), $kind); }
+    if ($needV) { $cur = _pass($cur, 0, precompute($inH, $b[1], $b[3], $outH, $filter), $kind); }
     return $cur;
 }
 
@@ -445,15 +456,10 @@ def resize_i32($px, $outW, $outH, $filter, $box) {
     $needH = ($outW != $inW || $b[0] != 0 || $b[2] != $inW);
     $needV = ($outH != $inH || $b[1] != 0 || $b[3] != $inH);
     if (!$needH && !$needV) { return pxbuf.materialise($px, nd_dtype($px)); }
-    $horizFirst = !((($inH - $outH) > 0) && (($inH - $outH) > ($inW - $outW) * 2));
+    // Horizontal first, for the reason given in THE PASS ORDER above.
     $cur = $px;
-    if ($horizFirst) {
-        if ($needH) { $cur = _pass($cur, 1, precompute($inW, $b[0], $b[2], $outW, $filter), "i32"); }
-        if ($needV) { $cur = _pass($cur, 0, precompute($inH, $b[1], $b[3], $outH, $filter), "i32"); }
-    } else {
-        if ($needV) { $cur = _pass($cur, 0, precompute($inH, $b[1], $b[3], $outH, $filter), "i32"); }
-        if ($needH) { $cur = _pass($cur, 1, precompute($inW, $b[0], $b[2], $outW, $filter), "i32"); }
-    }
+    if ($needH) { $cur = _pass($cur, 1, precompute($inW, $b[0], $b[2], $outW, $filter), "i32"); }
+    if ($needV) { $cur = _pass($cur, 0, precompute($inH, $b[1], $b[3], $outH, $filter), "i32"); }
     return $cur;
 }
 

@@ -65,7 +65,14 @@ def _rows($path) {
 }
 
 $JD = "tests/fixtures/pillow/reference/jpeg/";
+// A scratch directory for the Image.save round-trip below. It has to be
+// CREATED, not assumed: this read as a constant for as long as the author's
+// machine happened to have the directory lying around, and on any fresh
+// checkout -- every CI runner, every clone -- the first save threw
+// "Cannot write file" and took the whole suite down with it. mkdirp is
+// idempotent and returns true either way, so there is nothing to branch on.
 $TMP = "/tmp/pillow-jpeg-test/";
+sua.fs.mkdirp($TMP);
 
 print("");
 print("── the corpus, against libjpeg through Pillow ──");
