@@ -52,6 +52,37 @@ def section_threw($name, $e) {
 def sc($x) { return np.get(np.reshape($x, [1]), [0]); }
 def bits($a) { return nd_tobytes(np.ascontiguous($a), "f64"); }
 
+// A BIT-EQUALITY ASSERTION THAT SAYS WHY IT FAILED, because a bare
+// "not bit-identical" is nearly useless when the failure only happens on
+// another machine. The macOS CI runner failed exactly one of these while all
+// 360 local variations passed, and with no detail in the annotation there was
+// nothing to reason from.
+//
+// The discriminator that matters is in the first branch: if every value
+// compares EQUAL yet the bytes differ, the only possible difference is the
+// sign of a zero -- which would mean the signed-zero argument the kernels rest
+// on (an accumulator initialised to +0.0 can never become -0.0) is wrong.
+// If instead values differ by ~1 ULP it is a rounding or contraction
+// difference; if they differ grossly it is a logic bug. One line tells those
+// three apart, and the CI annotation carries it because it is on the FAIL line.
+def bitEq($a, $b, $name) {
+    if (bits($a) == bits($b)) { $R.pass = $R.pass + 1; print("  ok    " + $name); return true; }
+    $R.fail = $R.fail + 1;
+    $d = np.subtract($a, $b, null);
+    $nne = sc(np.sum(np.not_equal($a, $b, null), null, null));
+    $why = "";
+    if ($nne == 0.0) {
+        $why = "every value compares EQUAL but the bytes differ -- signed zeros, "
+             + "so the +0.0 accumulator argument is wrong";
+    }
+    if ($nne != 0.0) {
+        $why = str($nne) + " values differ, max |diff| " + str(sc(np.max(np.abs($d), null, null)))
+             + ", max |a| " + str(sc(np.max(np.abs($a), null, null)));
+    }
+    print("  FAIL  " + $name + " -- " + $why);
+    return false;
+}
+
 // ── the reference: the composed path, exactly as btorch's conv2d used to ────
 // im2col, matmul against the reshaped weight, reshape, permute. This is not a
 // reimplementation written for the test -- it is the path that shipped, whose
@@ -373,10 +404,10 @@ while ($i < len($cases)) {
                                      $c[3][4], $c[3][5]));
     $gr = np.randn([$c[1][0], $c[2][0], $o[0], $o[1]], 0.0, 1.0);
     $g  = $c[3];
-    ok(bits(comp_dw($x, $w, $gr, $g)) == bits(dirw($x, $w, $gr, $g)),
-       $c[0] + ": dW BIT-IDENTICAL to matmul(Gᵀ, im2col(x))");
-    ok(bits(comp_dx($x, $w, $gr, $g)) == bits(dirx($x, $w, $gr, $g)),
-       $c[0] + ": dX BIT-IDENTICAL to col2im(matmul(G, Wmat))");
+    bitEq(comp_dw($x, $w, $gr, $g), dirw($x, $w, $gr, $g),
+          $c[0] + ": dW BIT-IDENTICAL to matmul(Gᵀ, im2col(x))");
+    bitEq(comp_dx($x, $w, $gr, $g), dirx($x, $w, $gr, $g),
+          $c[0] + ": dX BIT-IDENTICAL to col2im(matmul(G, Wmat))");
     $i = $i + 1;
 }
 } catch ($e) { section_threw("backward bit-identity", $e); }
@@ -405,15 +436,15 @@ $gr  = np.maximum($raw, 0.0, null);           // roughly half of it exactly 0.0
 $zeros = np.sum(np.equal($gr, 0.0, null), null, null);
 ok(sc($zeros) > 400.0,
    "the fixture really is mostly zeros (" + str(sc($zeros)) + " of 1215)");
-ok(bits(comp_dw($x, $w, $gr, $g)) == bits(dirw($x, $w, $gr, $g)),
-   "dW is bit-identical on a relu'd gradient");
-ok(bits(comp_dx($x, $w, $gr, $g)) == bits(dirx($x, $w, $gr, $g)),
-   "dX is bit-identical on a relu'd gradient");
+bitEq(comp_dw($x, $w, $gr, $g), dirw($x, $w, $gr, $g),
+      "dW is bit-identical on a relu'd gradient");
+bitEq(comp_dx($x, $w, $gr, $g), dirx($x, $w, $gr, $g),
+      "dX is bit-identical on a relu'd gradient");
 // And with zeros in the WEIGHT too, which is the other operand nd_conv2d_dx
 // skips on.
 $wz = np.multiply($w, np.greater(np.randn([5, 4, 3, 3], 0.0, 1.0), 0.0, null), null);
-ok(bits(comp_dx($x, $wz, $gr, $g)) == bits(dirx($x, $wz, $gr, $g)),
-   "and with half the weight exactly zero as well");
+bitEq(comp_dx($x, $wz, $gr, $g), dirx($x, $wz, $gr, $g),
+      "and with half the weight exactly zero as well");
 } catch ($e) { section_threw("relu zeros", $e); }
 
 print("");

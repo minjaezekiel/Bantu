@@ -74,6 +74,25 @@ echo "-- from the repo root --"
 for f in samples/*/*.b; do
     [ -e "$f" ] || continue
     case "$f" in */server.b) echo "  skip  $f (starts a server; needs a port and a database)"; continue ;; esac
+    # THE MNIST GATES NEED A DATASET THAT IS NOT IN THE REPO, and shouldn't be:
+    # it is ~55 MB of IDX files that samples/btorch/get_mnist.sh fetches. Both
+    # samples fail with a clear, correct message when it is absent -- which on
+    # every CI runner is always -- so this skips them by name, the same way
+    # server.b is skipped and for the same reason: the sample is fine, the
+    # environment does not have what it needs.
+    #
+    # Skipped only when the data is genuinely MISSING, so a developer who HAS
+    # run get_mnist.sh still gets the >= 97% / >= 98% accuracy gates out of this
+    # suite rather than having them silently dropped.
+    case "$f" in
+        */mnist_*.b)
+            md="${BANTU_MNIST_DIR:-$HOME/.bantu/datasets/mnist}"
+            if [ ! -f "$md/train-images-idx3-ubyte" ]; then
+                echo "  skip  $f (no MNIST in $md -- run samples/btorch/get_mnist.sh)"
+                continue
+            fi
+            ;;
+    esac
     run_sample "$ROOT" "$f" "$f"
 done
 
@@ -82,6 +101,15 @@ echo "-- from each sample's own directory (what a user actually does) --"
 for f in samples/*/*.b; do
     [ -e "$f" ] || continue
     case "$f" in */server.b) continue ;; esac
+    # Same MNIST skip as the first pass -- see the note there. Without it this
+    # loop reported the identical failure a second time, which is why the CI
+    # annotation listed each mnist sample twice.
+    case "$f" in
+        */mnist_*.b)
+            md="${BANTU_MNIST_DIR:-$HOME/.bantu/datasets/mnist}"
+            if [ ! -f "$md/train-images-idx3-ubyte" ]; then continue; fi
+            ;;
+    esac
     d="$(dirname "$f")"
     run_sample "$ROOT/$d" "$(basename "$f")" "$f  [cd $d]"
 done

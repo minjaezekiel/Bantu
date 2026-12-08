@@ -29,7 +29,13 @@ BANTU="${BANTU:-bantu}"
 case "$BANTU" in
     */*) BANTU="$(cd "$(dirname "$BANTU")" && pwd)/$(basename "$BANTU")" ;;
 esac
-PORT="${PORT:-39971}"
+# ITS OWN PORT. This defaulted to 39971, which is also webrtc_chat_test.sh's
+# default -- and both CI job lists run that file immediately before this one.
+# So the busy-port guard below fired on the macOS runner and failed this suite
+# for the previous test's leftover listener. Two suites sharing a port makes
+# one an ordering dependency of the other; a distinct default removes that
+# rather than papering over it with a sleep.
+PORT="${PORT:-39973}"
 PEERS="${PEERS:-300}"
 
 # ── FIT THE TEST TO THE DESCRIPTOR LIMIT, don't assume one ────────────────
