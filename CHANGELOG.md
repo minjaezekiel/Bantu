@@ -88,6 +88,16 @@ All notable changes to the Bantu programming language are documented in this fil
   assertions → `[FATAL]`/`[RUNTIME ERROR]`/`[FILE ERROR]`/`[PARSE ERROR]` → the output tail, so a
   red build is never bare.
 
+  The first cut of that was **worse than what it replaced**, and the fix is the interesting part:
+  GitHub runs `run:` steps with **`bash -e`**, a crashing suite exits non-zero, and an empty `grep`
+  returns 1 — which `diag="$(grep …)"` propagates. So the step *died at the first non-green test
+  before emitting a single annotation*, and run 56 reported nothing but `Process completed with
+  exit code 1`. The original code was accidentally safe because every such command sat inside an
+  `if` condition, where `-e` is suspended. Now explicit: `|| true` on each tolerated failure, `if`
+  blocks instead of `[ -z … ] && x="$(…)"` (where the assignment *is* the command after the final
+  `&&`, so `-e` applies), and both step bodies extracted from the YAML and run under `bash -e`
+  against deliberately broken suites — one asserting, one crashing, one silent — before pushing.
+
 ### Added
 
 - **[feature] `nd_conv2d_dw` / `nd_conv2d_dx` — the two backward convolutions, and the routing

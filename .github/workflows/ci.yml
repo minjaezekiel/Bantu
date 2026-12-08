@@ -98,19 +98,31 @@ jobs:
             # locally because the annotations said nothing; job logs need admin
             # auth to download, so annotations are the only channel that works
             # from the API, and they have to carry the cause.
+            # EVERY `|| true` AND `if` BELOW IS LOAD-BEARING, because GitHub
+            # runs this with `bash -e`. A crashing suite exits non-zero, and an
+            # empty grep returns 1 -- and `diag="$(grep ...)"` propagates that
+            # status, so under -e the step DIED at the first non-green test
+            # before emitting a single annotation. That is worse than the bug
+            # this reporting was added to fix: run 56 reported nothing but
+            # "Process completed with exit code 1". Tested under `bash -e`
+            # against a deliberately failing suite before being pushed again.
             out="$(mktemp)"
-            $BANTU "$t" > "$out" 2>&1
+            $BANTU "$t" > "$out" 2>&1 || true
             if grep -q 'ALL GREEN' "$out"; then
               echo "  ok    $t"
             else
               cat "$out"
               # Assertions first, then anything FATAL, then -- if neither
               # matched -- the tail, so there is never a bare "did not report".
-              diag="$(grep -E '^[[:space:]]*FAIL' "$out" | head -5)"
-              [ -z "$diag" ] && diag="$(grep -E '\[FATAL\]|\[RUNTIME ERROR\]|\[FILE ERROR\]|\[PARSE ERROR\]' "$out" | head -5)"
-              [ -z "$diag" ] && diag="$(tail -3 "$out")"
-              echo "$diag" | while read -r line; do
-                [ -n "$line" ] && echo "::error::$t -- $line"
+              diag="$(grep -E '^[[:space:]]*FAIL' "$out" | head -5 || true)"
+              if [ -z "$diag" ]; then
+                diag="$(grep -E '\[FATAL\]|\[RUNTIME ERROR\]|\[FILE ERROR\]|\[PARSE ERROR\]' "$out" | head -5 || true)"
+              fi
+              if [ -z "$diag" ]; then
+                diag="$(tail -3 "$out" || true)"
+              fi
+              printf '%s\n' "$diag" | while IFS= read -r line; do
+                if [ -n "$line" ]; then echo "::error::$t -- $line"; fi
               done
               echo "::error::$t did not report ALL GREEN"
               fail=1
@@ -230,14 +242,18 @@ jobs:
             case "$t" in */const_bad.b) continue;; esac
             # One run, and a FATAL has to reach the annotation -- see the note
             # in the linux job's equivalent step.
-            out="$($BANTU "$t" 2>&1)"
-            if echo "$out" | grep -q 'ALL GREEN'; then :; else
-              echo "$out"
-              diag="$(echo "$out" | grep -E '^[[:space:]]*FAIL' | head -5)"
-              [ -z "$diag" ] && diag="$(echo "$out" | grep -E '\[FATAL\]|\[RUNTIME ERROR\]|\[FILE ERROR\]|\[PARSE ERROR\]' | head -5)"
-              [ -z "$diag" ] && diag="$(echo "$out" | tail -3)"
-              echo "$diag" | while read -r line; do
-                [ -n "$line" ] && echo "::error::$t -- $line"
+            out="$($BANTU "$t" 2>&1 || true)"
+            if printf '%s\n' "$out" | grep -q 'ALL GREEN'; then :; else
+              printf '%s\n' "$out"
+              diag="$(printf '%s\n' "$out" | grep -E '^[[:space:]]*FAIL' | head -5 || true)"
+              if [ -z "$diag" ]; then
+                diag="$(printf '%s\n' "$out" | grep -E '\[FATAL\]|\[RUNTIME ERROR\]|\[FILE ERROR\]|\[PARSE ERROR\]' | head -5 || true)"
+              fi
+              if [ -z "$diag" ]; then
+                diag="$(printf '%s\n' "$out" | tail -3 || true)"
+              fi
+              printf '%s\n' "$diag" | while IFS= read -r line; do
+                if [ -n "$line" ]; then echo "::error::$t -- $line"; fi
               done
               echo "::error::$t did not report ALL GREEN"; fail=1
             fi
