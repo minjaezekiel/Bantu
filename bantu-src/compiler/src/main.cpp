@@ -40,6 +40,8 @@
 #include <bitset>
 #include <cmath>
 #include <algorithm>
+#include <iterator>
+#include <set>
 #include <filesystem>     // C++17 — cross-platform mkdir/rm/cp (replaces POSIX shell calls)
 
 // ─── Platform-specific POSIX headers ───
@@ -1031,6 +1033,30 @@ int cmdEngine(int argc, char* argv[]) {
                          "baseline).\n          Run this from the repository root.\n";
             return 1;
         }
+        // The same list is EMBEDDED in engine_req.hpp, because an installed
+        // binary has no repository to read and `bantu engine <dir>` needs it
+        // too (ecosystem E26). Two copies of a fact drift; this is the one
+        // place that can see both, so it is the place that compares them.
+        if (baseline != bantu_engine::baselineV132()) {
+            std::cerr << "\n  [ERROR] " << used << " and baselineV132() in "
+                         "src/engine_req.hpp disagree.\n";
+            std::vector<std::string> onlyFile, onlyCode;
+            std::set_difference(baseline.begin(), baseline.end(),
+                                bantu_engine::baselineV132().begin(),
+                                bantu_engine::baselineV132().end(),
+                                std::back_inserter(onlyFile));
+            std::set_difference(bantu_engine::baselineV132().begin(),
+                                bantu_engine::baselineV132().end(),
+                                baseline.begin(), baseline.end(),
+                                std::back_inserter(onlyCode));
+            for (const std::string& n : onlyFile)
+                std::cerr << "          only in the file: " << n << "\n";
+            for (const std::string& n : onlyCode)
+                std::cerr << "          only in the code: " << n << "\n";
+            std::cerr << "\n          A released version's surface cannot change. "
+                         "One of the two is wrong.\n\n";
+            return 1;
+        }
         std::cout << "\n  Engine floor table\n  ════════════════════\n\n";
         std::cout << "  running:   " << BANTU_VERSION << "  (build "
                   << BANTU_BUILD_ID_STR << ")\n";
@@ -1097,7 +1123,17 @@ int cmdEngine(int argc, char* argv[]) {
         std::cerr << "  [ERROR] Not a directory: " << dir << "\n";
         return 1;
     }
-    bantu_engine::SourceFloor sf = bantu_pkg::sourceFloorOfDir(dir);
+    // The floor is only as complete as the table behind it. Handing the scan
+    // the set this binary actually registers is what lets it tell "a builtin
+    // with no floor" apart from "a word that is not a builtin" -- without it,
+    // a kernel nobody tabled is indistinguishable from `print` and the floor
+    // comes out confidently wrong (ecosystem E26).
+    std::set<std::string> registered;
+    {
+        Evaluator ev;
+        for (const std::string& n : ev.builtinNames()) registered.insert(n);
+    }
+    bantu_engine::SourceFloor sf = bantu_pkg::sourceFloorOfDir(dir, &registered);
     bantu_pkg::Manifest m = bantu_pkg::readManifest(bantu_pkg::join(dir, "package.json"));
     const bantu_engine::SemVer me = bantu_engine::parseSemVer(BANTU_VERSION_STR);
 
@@ -1113,6 +1149,17 @@ int cmdEngine(int argc, char* argv[]) {
         std::cout << ")";
     }
     std::cout << "\n";
+    if (!sf.unplaced.empty()) {
+        std::cout << "\n  [FAIL] " << sf.unplaced.size() << " builtin(s) this package "
+                     "calls have no entry in the floor table:\n\n";
+        for (const std::string& n : sf.unplaced) std::cout << "      " << n << "\n";
+        std::cout << "\n  This is the INTERPRETER's table, not a fault in the package. "
+                     "Until\n  every builtin it calls has a stated floor, the number "
+                     "below is derived\n  from an incomplete list and may be lower "
+                     "than the truth. Add them to\n  families() in src/engine_req.hpp, "
+                     "then run `bantu engine --check-table`.\n\n";
+        return 1;
+    }
     if (!sf.floor.ok) {
         std::cout << "  floor implied:           none (no native builtins, "
                      "no post-baseline syntax)\n";

@@ -23,7 +23,11 @@
 //
 //    nd_im2col, nd_col2im, nd_conv_outsize   btorch's convolution internals;
 //                                            the public surface is a Conv2d
-//                                            layer, not a lowering primitive
+//                                            layer, not a lowering primitive.
+//                                            The DIRECT convolution is a
+//                                            different case and IS wrapped:
+//                                            see conv2d / conv2d_dw /
+//                                            conv2d_dx (numba-suite N46)
 //    nd_from_column, nd_to_column,
 //    nd_from_frame                           arctic's zero-copy bridge
 //                                            between a DataFrame column and
@@ -315,6 +319,44 @@ def matrix_rank($a)  { return nd_matrix_rank($a); }
 def cond($a)         { return nd_cond($a); }
 def pinv($a)         { return nd_pinv($a); }
 def norm($a, $ord)   { return nd_norm($a, $ord); }
+
+// ── convolution ──────────────────────────────────────────────────────────
+// The DIRECT 2-d convolution and its two backward passes. These never
+// materialise the column matrix that im2col + matmul needs: for one 32->32
+// conv at 64x64 batch 16 that matrix is [65536, 288] = 151 MB written and
+// read back to perform 1.21 GFLOP, and that traffic -- not the arithmetic --
+// is why a convnet ran at 6.2 GFLOP/s while plain GEMM on the same threads
+// did 31.6 (docs/generative-architecture.md G2).
+//
+// The result is BIT-IDENTICAL to the composed path, by design rather than by
+// luck: the accumulation order here is the same order gemmContigT sums in
+// (G2a), so a saved checkpoint still predicts the same bits.
+//
+// These wrappers are why this layer exists. Every one of stride, padding and
+// dilation defaults, so the common call is two arguments:
+//
+//     $y = np.conv2d($x, $w);                    // stride 1, no pad, no dilation
+//     $y = np.conv2d($x, $w, 2, 2, 1, 1);        // stride 2, pad 1
+//
+// Shapes, which the kernels check and name in the error when they disagree:
+//
+//     x    [N, Cin, H, W]        w  [Cout, Cin, KH, KW]
+//     out  [N, Cout, OH, OW]     OH = (H + 2*ph - ((KH-1)*dh + 1)) / sh + 1
+//
+// conv2d_dw and conv2d_dx take the output gradient `g` [N, Cout, OH, OW] and
+// return the gradient of the weight and of the input respectively. dw needs
+// the kernel size because the weight it is computing is what it does not
+// have; dx needs the input shape for the same reason -- np.shape($x) is the
+// value to pass.
+def conv2d($x, $w, $sh, $sw, $ph, $pw, $dh, $dw) {
+    return nd_conv2d($x, $w, $sh, $sw, $ph, $pw, $dh, $dw);
+}
+def conv2d_dw($g, $x, $kh, $kw, $sh, $sw, $ph, $pw, $dh, $dw) {
+    return nd_conv2d_dw($g, $x, $kh, $kw, $sh, $sw, $ph, $pw, $dh, $dw);
+}
+def conv2d_dx($g, $w, $shape, $sh, $sw, $ph, $pw, $dh, $dw) {
+    return nd_conv2d_dx($g, $w, $shape, $sh, $sw, $ph, $pw, $dh, $dw);
+}
 
 // ════════════════════════════════════════════════════════════════════════
 //  COMPOSED HELPERS

@@ -196,6 +196,16 @@ machine and no Docker here, so only macOS has actually run.**
 > two of its nine examples failed — see the numba CHANGELOG. Both are fixed and the runner is in CI,
 > so the gate holds from that point, not before.
 
+> **The same correction, a second time (2026-12-16).** `tests/numba_surface_test.sh` was written to
+> assert that the façade reaches every kernel, and **nothing ran it either** — not CI, not any
+> runner. It had been reporting `nd_conv2d`, `nd_conv2d_dw` and `nd_conv2d_dx` as unreachable from
+> the package for as long as those kernels had existed. Both this suite and
+> `tests/engine_field_test.sh` are now steps in the linux **and** macOS jobs
+> (`docs/ecosystem-architecture.md` E27). The pattern is worth naming, since it is now twice: a
+> gate written and not wired is indistinguishable from a gate that passes, and the roadmap row
+> reads the same either way. **A row claiming a gate is not closed until something scheduled runs
+> it.**
+
 ## Phase 7 — Deferred, each needing its own justification
 
 Nothing here is scheduled. Each item lands only on a concrete measured wall, with its own gate.

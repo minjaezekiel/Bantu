@@ -31,7 +31,9 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install deps
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libcurl4-openssl-dev libffi-dev
+        # zsh is for tests/engine_field_test.sh and tests/numba_surface_test.sh,
+        # which are zsh scripts; ubuntu-24.04 does not ship it.
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libcurl4-openssl-dev libffi-dev zsh
 
       - name: Build
         run: bash bantu-src/compiler/build.sh
@@ -94,6 +96,46 @@ jobs:
         # filter, a sparse checkout -- the same command fetches them from a
         # pinned commit and verifies that instead.
         run: bash tools/get_pillow_reference.sh
+
+      - name: Engine floor table and package surfaces
+        # TWO GATES THAT EXISTED AND THAT NOTHING RAN. Both caught a real
+        # defect the moment they were first run from this file: eleven
+        # builtins with no floor (format and bkit's ten tree_* kernels) and
+        # three conv2d kernels no numba wrapper reached. See
+        # docs/ecosystem-architecture.md E26-E27.
+        #
+        # They run on BOTH platforms deliberately, even though the check looks
+        # platform-independent: the two builds do not register the same set of
+        # builtins. One behind an #ifdef, or one that appears only when
+        # libsodium is linked, is invisible to a gate that runs on one OS.
+        #
+        # zsh, because both scripts are zsh and bash produces fake syntax
+        # errors for them rather than results.
+        run: |
+          fail=0
+          for s in tests/engine_field_test.sh tests/numba_surface_test.sh; do
+            if out=$(zsh "$s" 2>&1); then
+              echo "$out"
+            else
+              echo "$out"
+              # Assertions first, then anything FATAL, then the tail -- the
+              # same ladder as the suite steps, and for the same reason: a
+              # suite that dies before printing a FAIL line otherwise emits
+              # no annotation at all, and job logs need admin auth to read.
+              diag="$(printf '%s\n' "$out" | grep -E '^[[:space:]]*FAIL' | head -5 || true)"
+              if [ -z "$diag" ]; then
+                diag="$(printf '%s\n' "$out" | grep -E '\[FATAL\]|\[ERROR\]|\[RUNTIME ERROR\]' | head -5 || true)"
+              fi
+              if [ -z "$diag" ]; then
+                diag="$(printf '%s\n' "$out" | tail -3 || true)"
+              fi
+              printf '%s\n' "$diag" | while IFS= read -r line; do
+                if [ -n "$line" ]; then echo "::error::$s -- $line"; fi
+              done
+              fail=1
+            fi
+          done
+          exit $fail
 
       - name: Language and library suites
         run: |
@@ -258,6 +300,46 @@ jobs:
         # filter, a sparse checkout -- the same command fetches them from a
         # pinned commit and verifies that instead.
         run: bash tools/get_pillow_reference.sh
+
+      - name: Engine floor table and package surfaces
+        # TWO GATES THAT EXISTED AND THAT NOTHING RAN. Both caught a real
+        # defect the moment they were first run from this file: eleven
+        # builtins with no floor (format and bkit's ten tree_* kernels) and
+        # three conv2d kernels no numba wrapper reached. See
+        # docs/ecosystem-architecture.md E26-E27.
+        #
+        # They run on BOTH platforms deliberately, even though the check looks
+        # platform-independent: the two builds do not register the same set of
+        # builtins. One behind an #ifdef, or one that appears only when
+        # libsodium is linked, is invisible to a gate that runs on one OS.
+        #
+        # zsh, because both scripts are zsh and bash produces fake syntax
+        # errors for them rather than results.
+        run: |
+          fail=0
+          for s in tests/engine_field_test.sh tests/numba_surface_test.sh; do
+            if out=$(zsh "$s" 2>&1); then
+              echo "$out"
+            else
+              echo "$out"
+              # Assertions first, then anything FATAL, then the tail -- the
+              # same ladder as the suite steps, and for the same reason: a
+              # suite that dies before printing a FAIL line otherwise emits
+              # no annotation at all, and job logs need admin auth to read.
+              diag="$(printf '%s\n' "$out" | grep -E '^[[:space:]]*FAIL' | head -5 || true)"
+              if [ -z "$diag" ]; then
+                diag="$(printf '%s\n' "$out" | grep -E '\[FATAL\]|\[ERROR\]|\[RUNTIME ERROR\]' | head -5 || true)"
+              fi
+              if [ -z "$diag" ]; then
+                diag="$(printf '%s\n' "$out" | tail -3 || true)"
+              fi
+              printf '%s\n' "$diag" | while IFS= read -r line; do
+                if [ -n "$line" ]; then echo "::error::$s -- $line"; fi
+              done
+              fail=1
+            fi
+          done
+          exit $fail
 
       - name: Suites
         run: |

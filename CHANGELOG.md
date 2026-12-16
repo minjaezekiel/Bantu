@@ -9,6 +9,66 @@ All notable changes to the Bantu programming language are documented in this fil
 
 ### Fixed
 
+- **[bug fix] A builtin the engine floor table did not know was skipped, not reported.** `bantu
+  engine <dir>` derives the interpreter version a package needs from the builtins its sources call.
+  The scan asked `familyFor(word)` which release first provided a name and, on `nullptr`, moved on
+  — but `nullptr` means two unrelated things: a name that needs no floor because v1.3.2 already
+  shipped it (`print`, `abs`, `len`), and a name that needs one that nobody wrote down. It could
+  not tell them apart, so the second kind was treated as the first.
+
+  What that cost: `bantu engine bkit` printed `floor implied: 1.4.0 (by nd)` and `[OK]` while
+  listing 69 of the builtins bkit calls and **none of the eight `tree_*` kernels** its decision
+  trees are built on — 41 call sites across `tree.b` and `ensemble.b`, invisible. The number was
+  right by coincidence: `tree_*` first shipped in the same release as `nd`, so the maximum came out
+  the same. Had those kernels landed in 1.5.0, bkit would have declared `>=1.4.0`, installed on a
+  1.4.0 binary and died inside `tree.b` on `Undefined variable: tree_hist` — the exact failure the
+  engine field exists to abolish.
+
+  Fixed at the root rather than by filling in the table: the v1.3.2 baseline is now embedded in
+  `engine_req.hpp` (a frozen historical fact, and an installed binary has no repository to read it
+  from), the scan takes the set of builtins the running binary registers, and a called name the
+  binary provides that the table cannot place lands in `SourceFloor::unplaced`. `bantu engine
+  <dir>` fails on a non-empty one and says plainly that the **interpreter's** table is incomplete,
+  not the package — because the package author cannot fix it. `--check-table` now also compares the
+  embedded list against `builtins_v1.3.2.txt`, so the two copies cannot drift in silence. Verified
+  by deleting the `tree_` entry and rebuilding: the same command that printed `[OK]` refuses and
+  names all eight. Full account:
+  [`docs/ecosystem-architecture.md`](docs/ecosystem-architecture.md) E26.
+
+- **[bug fix] The package scan read one directory and stopped.** `bantu engine <dir>` derived a
+  package's floor from the `.b` files at its top level only. pillow keeps six of its thirty-four
+  sources in `pillow/codecs/`, so **18% of the package was never scanned** — and `codecs/png.b` is
+  where the only calls to `bp_crc32` and `bp_zlib` live. pillow depends on **bplot's** native raster
+  family and the tool whose whole job is to find a package's dependencies reported neither. The one
+  place those names appear at the top level is three comments in `deflate.b`, which the scan
+  correctly ignores, so there was no second source of evidence. Right floor, wrong reason: `bp_` is
+  1.4.0 as well. `bantu engine pillow` now sees 95 builtins where it saw 91 — the two above plus
+  `has_native` and `nd_all`. The walk now recurses, and deliberately does **not** descend
+  into `bantu_modules` (installed dependencies, whose calls belong to them — attributing numba's
+  `nd_*` to pillow would be a floor derived from someone else's code) or dot-directories, with depth
+  bounded at 8 so a symlink loop cannot turn a version check into a hang. See E26 part 4.
+
+- **[bug fix] Eleven builtins had no stated floor.** `format` and the ten `tree_*` kernels. A
+  package calling one had no version it could require. Added to `families()` in
+  `src/engine_req.hpp` at 1.4.0, which is where they first ship.
+
+- **[bug fix] Two gates were written and nothing ran them.** `tests/engine_field_test.sh` and
+  `tests/numba_surface_test.sh` both existed to catch exactly the two defects above, both
+  reproduced in under a second, and **neither was a step in CI** — the macOS job runs a
+  hand-maintained list of 25 shell suites that does not include them, and the linux job ran no
+  shell suite at all. Both are now steps in both jobs (`zsh` joins the linux apt line; they are zsh
+  scripts, and bash produces fake syntax errors for them rather than results). They run on both
+  platforms deliberately: the two builds do not register the same set of builtins, so one behind an
+  `#ifdef` or gated on libsodium is invisible to a gate that runs on one OS. See E27.
+
+- **[bug fix] `engine_field_test.sh` checked eleven packages by name and bkit was not one of
+  them** — the single package whose builtins were missing from the table. The list is now derived:
+  every top-level directory holding a `package.json` whose `main` is a `.b` file, with an assertion
+  that the discovery found at least ten, because a derived list that comes out empty passes every
+  check after it. Twelve packages, bkit included. Its failure message also now distinguishes "the
+  table is incomplete" (the interpreter's fault, which the author cannot fix) from "the declared
+  floor is too low" (the author's), having previously reported the first as the second.
+
 - **[bug fix] A C-style `for` loop silently stopped after 100,000 iterations.** `evalFor` carried
   `int safety = 0;` and looped only while `cond && safety < 100000`. There was no error, no
   warning and no diagnostic of any kind: the loop simply ended and the program carried on with
@@ -25,6 +85,18 @@ All notable changes to the Bantu programming language are documented in this fil
   [`docs/interpreter-performance.md`](docs/interpreter-performance.md) §7.7.
 
 ### Added
+
+- **[feature] `np.conv2d`, `np.conv2d_dw`, `np.conv2d_dx` — the direct convolution reaches the
+  package surface.** The three kernels had no wrapper in `numba.b`, so the fastest convolution in
+  the repository (forward **3.65x** over `im2col` + `matmul`, `dw` **7.95x**, `dx` **5.08x** at
+  G2's shape on 12 threads, and bit-identical to it) could only be called by naming the raw
+  builtin and bypassing the package. Each wrapper defaults stride to 1, padding to 0 and dilation
+  to 1, so `np.conv2d($x, $w)` is the common call where the builtin takes eight arguments — which
+  is the whole reason the façade is Bantu rather than a table of aliases.
+  `tests/numba_conv2d_test.b` 109 → **114**, the new assertions bit-comparing each wrapper against
+  the raw builtin and against its own defaults. See
+  [`numba-suite/DECISIONS.md`](numba-suite/DECISIONS.md) N46 and the new *Convolution* section of
+  [`docs/numba.md`](docs/numba.md).
 
 - **[feature] `tools/differential_regression.sh` — does the new interpreter still answer what the
   old one answered?** A suite says the new build passes its own assertions; it does not say that a

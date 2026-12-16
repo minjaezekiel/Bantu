@@ -4,7 +4,10 @@
 //
 //  A Bantu package does not only depend on other packages. It depends on the
 //  INTERPRETER, because its libraries are written on native builtins — numba on
-//  nd_*, pillow on raster_*, arctic on col_*. Nothing in a manifest could say
+//  nd_*, arctic on col_*, bplot on bp_*, bkit on tree_*. (This line used to say
+//  "pillow on raster_*". There is no raster_ family and there never was --
+//  pillow is pure Bantu over nd_*, which `bantu engine pillow` has said all
+//  along.) Nothing in a manifest could say
 //  so, and the failure mode was the worst kind: the package installs happily,
 //  and then a program using it dies on `Undefined variable: nd_zeros` with no
 //  hint that the binary is the problem.
@@ -31,6 +34,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -233,6 +237,7 @@ inline const std::vector<Family>& families() {
         { "has_",       "1.4.0", "the capability probes", false },
         { "pwhash",     "1.4.0", "the password-hash primitives", false },
         { "sodium_",    "1.4.0", "the libsodium probe", false },
+        { "tree_",      "1.4.0", "bkit's histogram tree kernels", false },
 
         // ── exact names, which belong to no prefix family ─────────────────
         // The 32-bit integer operations exist for hashing and checksums; the
@@ -312,6 +317,7 @@ inline const std::vector<Family>& families() {
         { "isnan",      "1.4.0", "the float predicates", true },
         { "isinf",      "1.4.0", "the float predicates", true },
         { "isfinite",   "1.4.0", "the float predicates", true },
+        { "format",     "1.4.0", "the string formatter", true },
     };
     return f;
 }
@@ -328,6 +334,43 @@ inline const Family* familyFor(const std::string& builtin) {
         }
     }
     return nullptr;
+}
+
+// ── the released baseline ───────────────────────────────────────────────────
+// The 49 builtins v1.3.2 registered, taken from git at commit 7f4b2aa and not
+// from memory -- the same list as bantu-src/compiler/tests/builtins_v1.3.2.txt,
+// which generated it and which --check-table still compares against, so the
+// two cannot drift apart in silence.
+//
+// IT IS EMBEDDED rather than read from that file because the file lives in the
+// repository and the check has to work for someone who has the binary and no
+// clone. A released version's surface is a frozen historical fact: nothing can
+// make v1.3.2 register a fiftieth builtin now. The list only grows when a NEW
+// release adds a new baseline beside this one.
+//
+// What it is FOR: familyFor() returns nullptr for two unrelated things -- a
+// name that needs no floor because 1.3.2 already shipped it, and a name that
+// needs one that nobody wrote down. Without this list those are the same
+// answer, and the second kind gets silently treated as the first.
+inline const std::set<std::string>& baselineV132() {
+    static const std::set<std::string> b = {
+        "abs", "appendfile", "ceil", "chr", "clock", "close", "contains", "cos",
+        "db", "entries", "env", "fetch", "floor", "func", "http", "indexOf",
+        "json", "keys", "len", "loadlib", "log", "max", "min", "num", "open",
+        "pow", "random", "range", "read", "readfile", "readline", "readlines",
+        "replace", "round", "self", "sin", "sleep", "split", "sqrt", "str",
+        "sua", "substr", "tan", "this", "trim", "type", "values", "write",
+        "writefile"
+    };
+    return b;
+}
+
+// A builtin whose floor cannot be derived: this binary registers it, the last
+// release did not, and no family claims it. A package calling one of these has
+// no version it can require, which is the exact hole the engine field exists
+// to close -- so it must be reported rather than skipped (ecosystem E26).
+inline bool needsFloorEntry(const std::string& builtin) {
+    return baselineV132().count(builtin) == 0 && familyFor(builtin) == nullptr;
 }
 
 // ── the syntax floor ────────────────────────────────────────────────────────
@@ -424,6 +467,10 @@ struct SourceFloor {
     std::string reason;                     // what set it: a builtin or a feature
     std::vector<std::string> builtins;      // every native builtin seen, sorted
     std::vector<std::string> syntax;        // every post-baseline feature seen
+    // Builtins this binary registers that the floor table cannot place. Empty
+    // is the only acceptable value: a non-empty one means the floor reported
+    // above is derived from an incomplete picture of what the code calls.
+    std::vector<std::string> unplaced;
 };
 
 // Raise the floor, keeping what caused it. Both scans funnel through here so
@@ -445,7 +492,13 @@ inline bool identChar(char c) {
 // containing "nd_max(" would otherwise raise a package's declared floor to a
 // version it does not need -- conservative, and still wrong, and reported to
 // the author as a fact about their code.
-inline void scanSourceFloor(const std::string& text, SourceFloor& out) {
+// `registered`, when given, is the set of builtins the RUNNING binary provides.
+// Without it the scan can only see names the floor table already knows, which
+// is how eight of bkit's kernels went unreported for the whole life of the
+// subsystem (ecosystem E26). With it, a called name the binary registers and
+// the table cannot place lands in `out.unplaced` instead of vanishing.
+inline void scanSourceFloor(const std::string& text, SourceFloor& out,
+                            const std::set<std::string>* registered = nullptr) {
     size_t i = 0;
     const size_t n = text.size();
     while (i < n) {
@@ -480,11 +533,27 @@ inline void scanSourceFloor(const std::string& text, SourceFloor& out) {
         if (start > 0 && (text[start - 1] == '$' || text[start - 1] == '.')) continue;
         const std::string word = text.substr(start, i - start);
         const Family* f = familyFor(word);
-        if (!f) continue;
+        // Two reasons to keep looking at this word: the table places it, or
+        // the binary registers it and the table CANNOT place it.
+        const bool unplaced = (f == nullptr) && registered != nullptr &&
+                              registered->count(word) != 0 && needsFloorEntry(word);
+        if (f == nullptr && !unplaced) continue;
         // It must be CALLED: the next non-space character is '('.
         size_t j = i;
         while (j < n && (text[j] == ' ' || text[j] == '\t')) j++;
         if (j >= n || text[j] != '(') continue;
+
+        if (unplaced) {
+            // Deliberately NOT added to out.builtins and deliberately NOT
+            // raising the floor: there is no floor to raise it to. Recording
+            // it as "called at 1.4.0" would invent the very number that is
+            // missing, which is worse than the silence it replaces.
+            if (std::find(out.unplaced.begin(), out.unplaced.end(), word) ==
+                out.unplaced.end()) {
+                out.unplaced.push_back(word);
+            }
+            continue;
+        }
 
         if (std::find(out.builtins.begin(), out.builtins.end(), word) == out.builtins.end()) {
             out.builtins.push_back(word);
@@ -492,6 +561,7 @@ inline void scanSourceFloor(const std::string& text, SourceFloor& out) {
         raiseFloor(out, parseSemVer(f->floor), word);
     }
     std::sort(out.builtins.begin(), out.builtins.end());
+    std::sort(out.unplaced.begin(), out.unplaced.end());
 }
 
 // ── the grammar scan ────────────────────────────────────────────────────────
@@ -620,8 +690,9 @@ inline void scanSyntaxFloor(const std::string& text, SourceFloor& out) {
 
 // Everything a source file implies: the builtins it calls and the grammar it
 // uses, whichever is higher.
-inline void scanSource(const std::string& text, SourceFloor& out) {
-    scanSourceFloor(text, out);
+inline void scanSource(const std::string& text, SourceFloor& out,
+                       const std::set<std::string>* registered = nullptr) {
+    scanSourceFloor(text, out, registered);
     scanSyntaxFloor(text, out);
 }
 

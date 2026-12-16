@@ -115,15 +115,49 @@ cd "$ROOT"
 
 # ── 4. every package here declares what it needs ────────────────────────────
 print ""
-for p in hash crypto uuid random numba arctic pillow btorch bplot orm lugha; do
-  [[ -d "$p" ]] || continue
+# THE LIST IS DERIVED, NOT TYPED. It used to be eleven directory names written
+# out by hand, and bkit -- finished, and the heaviest user of native kernels
+# here -- was not among them, which is how the tree_* family stayed out of the
+# floor table unnoticed (ecosystem E26, E27). Every top-level directory holding a
+# package.json whose `main` is a .b file is a Bantu package and is checked; that
+# condition is what keeps vscode-extension's npm manifest out.
+#
+# awk, not grep: grep on the development machine is a wrapper that has twice
+# returned nothing where a match existed.
+pkgs=()
+for d in */; do
+  d="${d%/}"
+  [[ -f "$d/package.json" ]] || continue
+  awk '/"main"/ { if ($0 ~ /\.b"/) found = 1 } END { exit found ? 0 : 1 }' \
+      "$d/package.json" || continue
+  pkgs+=("$d")
+done
+# A derived list that comes out empty passes every check below and proves
+# nothing, which is the failure mode of deriving it at all.
+if [[ ${#pkgs} -ge 10 ]]; then
+  ok "found ${#pkgs} Bantu packages to check: ${pkgs}"
+else
+  bad "only ${#pkgs} packages found -- the discovery is broken, not the packages"
+fi
+
+for p in $pkgs; do
   out=$("$B" engine "$p" 2>&1)
   if print -r -- "$out" | grep -q "\[OK\]"; then
     declared=$(print -r -- "$out" | awk '/floor declared:/ {print $3}')
     ok "$p declares $declared and its sources agree"
   else
-    bad "$p: declared floor is below what its sources need"
-    print -r -- "$out" | grep -E "floor|FAIL"
+    # TWO FAILURES WITH DIFFERENT OWNERS, and reporting one as the other sends
+    # the reader to the wrong file. A floor declared too low is the package
+    # author's to fix; a builtin with no table entry is the interpreter's, and
+    # the author cannot fix it at all. The generic message used to claim the
+    # first in both cases.
+    if print -r -- "$out" | awk '/have no entry in the floor table/ { f = 1 }
+                                 END { exit f ? 0 : 1 }'; then
+      bad "$p calls builtins with no floor -- the TABLE is incomplete, not the package"
+    else
+      bad "$p: declared floor is below what its sources need"
+    fi
+    print -r -- "$out" | awk '/floor|FAIL|^      [a-z_]+$/ { print }'
   fi
 done
 

@@ -435,6 +435,116 @@ they are registered through a helper the pattern did not know about. The binary
 knew. A gate that reads the sources is a gate on the sources; a gate that asks
 the binary is a gate on what users get.
 
+### E26 — a builtin the floor table does not know is skipped, not reported
+
+`--check-table` found eleven builtins with no floor: `format` and the ten
+`tree_*` kernels that bkit's histogram trees are built on. That is the finding.
+**The defect is what happened to them on the other side of the subsystem.**
+
+`bantu engine bkit` printed this, and it is wrong in a way nothing flagged:
+
+```
+  native builtins called:  69
+  floor implied:           1.4.0   (by nd)
+  floor declared:          ">=1.4.0"  -> >= 1.4.0
+  [OK]
+```
+
+bkit calls eight distinct `tree_*` kernels across 41 call sites in `tree.b` and
+`ensemble.b`. **Not one of them appears in that list of 69.** The scan is
+
+```cpp
+const Family* f = familyFor(word);
+if (!f) continue;                      // ← here
+```
+
+and `familyFor` returns `nullptr` for two completely different things: a name
+that needs no floor because v1.3.2 already shipped it (`print`, `abs`, `len`),
+and a name that needs one and nobody wrote it down. The scanner cannot tell
+them apart, so it treats both as "not my problem" and moves on.
+
+The floor it derived is right, and it is right **by coincidence**: `tree_*`
+first shipped in the same release as `nd`, so the maximum came out the same.
+Had the tree kernels landed in 1.5.0, bkit would have declared `>=1.4.0`,
+installed happily on a 1.4.0 binary, and died inside `tree.b` on
+`Undefined variable: tree_hist` — which is, word for word, the failure the
+engine field was built to abolish. The subsystem's own header says a
+requirement nobody can parse must not quietly become "any version". A builtin
+nobody has placed must not quietly become "needs nothing" for the same reason.
+
+So the skip is closed rather than the table merely filled. Three parts:
+
+1. **The v1.3.2 baseline moves into the header** as `baselineV132()`. It was
+   only ever readable from `bantu-src/compiler/tests/builtins_v1.3.2.txt`,
+   relative to the working directory, which is why only `--check-table` could
+   use it — an installed binary has no repository to read. The list is a frozen
+   historical fact (49 names, released 2026-09-06, commit `7f4b2aa`), so
+   embedding it costs nothing and makes the check work for a user who has
+   `bantu` and no clone. `--check-table` now cross-checks the file against the
+   embedded copy, so the two cannot drift apart silently.
+
+2. **The scan records what it cannot place.** `scanSourceFloor` takes the set
+   of builtins the running binary registers. A called name that the binary
+   registers, that is absent from the baseline, and that no family claims goes
+   into `SourceFloor::unplaced` instead of being dropped.
+
+3. **`bantu engine <dir>` fails on a non-empty `unplaced`**, and says plainly
+   that the interpreter's table is incomplete rather than blaming the package —
+   because it is the interpreter's table that is wrong, and the package author
+   cannot fix it.
+
+4. **The scan reads every source file the package owns.** Looking for the first
+   three, a fourth turned up: `sourceFloorOfDir` listed ONE directory and
+   stopped. pillow keeps six of its thirty-four `.b` files in `pillow/codecs/`,
+   so the scan read 82% of the package. `codecs/png.b` holds the only calls to
+   `bp_crc32` and `bp_zlib` in all of pillow: the package depends on **bplot's**
+   raster family, and the tool whose entire job is to find a package's
+   dependencies reported neither. The names do appear at the top level, in
+   three comments in `deflate.b` — which the scan correctly ignores, since a
+   floor must come from what the code CALLS, so there was no second source of
+   evidence to catch it. Right floor again, coincidence again: `bp_` is also
+   1.4.0. The count went 91 → 95.
+
+   It now descends, and what it refuses to descend into carries as much weight:
+   `bantu_modules` holds installed dependencies whose calls belong to *them*,
+   and attributing numba's `nd_*` to pillow would be a floor derived from
+   someone else's code. Dot-directories are tooling. Depth is bounded at 8 so a
+   symlink loop cannot turn a version check into a hang.
+
+The order matters: filling in `tree_` and `format` makes today's eleven go
+away, and only closing the skip stops the twelfth from being silent.
+
+**Three of the four were the same mistake** — a check whose picture of the
+subject is incomplete, and which reports on the part it can see with the same
+confidence it would report on the whole. The table could not place a name, so it
+skipped it; the walk could not see a directory, so it ignored it; the suite's
+package list was typed, so it covered what somebody remembered. None of the
+three had a way to say "I did not look at everything", and a check that cannot
+say that will eventually say "[OK]" about nothing in particular.
+
+### E27 — the gate that no scheduled thing ran
+
+Both of these failures were sitting in the working tree, reproducible in under
+a second, for as long as the kernels had existed. `tests/engine_field_test.sh`
+and `tests/numba_surface_test.sh` were written precisely to catch them and
+**neither is run by CI**. The macOS job runs a hand-maintained list of 25
+shell suites; these two are not on it. The linux job runs no shell suite at all.
+
+A gate nobody runs is documentation. Both are added to the macOS job and to
+the linux job — to *both*, deliberately, even though the check looks
+platform-independent: the two builds do not register the same set. A builtin
+that exists only behind `#ifdef __linux__`, or only when libsodium is linked,
+is invisible to a gate that runs on one platform. `zsh` joins the linux job's
+apt line, because both suites are zsh scripts and running them under bash
+produces fake syntax errors rather than results.
+
+The hand-maintained list is itself the smaller version of this bug, and
+`engine_field_test.sh` had caught it in its own way: its package loop was
+eleven directory names typed out by hand, and **bkit was not among them** —
+the one package whose builtins were missing from the table. The loop now
+derives the list from the filesystem: every directory holding a `package.json`
+whose `main` ends in `.b`. A new package is covered the day it exists.
+
 ### E20 — stage 1 is resequenced: value-ordered, not completion-ordered
 **The original order inside stage 1 was wrong, and re-deriving it from
 dependencies rather than from tidiness is what showed it.**
@@ -709,7 +819,7 @@ Recorded rather than guessed, with the measurement that would settle each.
 | **D3a** threaded matmul | ✅ done — `parallel.hpp` as a reusable primitive, `nd_set_threads`; **1024³ matmul 5.95 → 30.25 GFLOP/s (5.09x)**, fwd1 4.5x, bwd1 4.0x, MNIST epoch 1.56x; bit-identical at 1/2/3/4/8/16 threads, `tests/numba_threading_test.b` 57/57. TSan on the **integrated** interpreter found a lifetime bug the determinism suite could not see (N33) |
 | **D3b** threaded element-wise ufuncs | ✅ done — only the compute-bound ops, measured: **`exp` 4.83x, `log` 5.51x, `power` 5.06x at n=1M**, while `add` is 0.83x threaded and so is left sequential (N34). `tests/numba_elemwise_threads_test.b` 376/376; the pool now rethrows a body's exception by lowest chunk index (N35) |
 | **D3c** reductions | ✅ mostly done, and it turned out not to be about threads at all. Measuring first found a **27x loop-order defect**: `nd_sum` axis 0 took 66 ms where axis 1 took 2.4 ms. Inverting the loops is bit-identical and gives **sum 13.3x, max 16.1x, min 17.1x**, plus 1.83x on the contiguous `max` whose NaN early-return blocked vectorisation (N37). After that the fused sum is at the memory bus (12.46 GB/s), so threading it would buy nothing — only the compute-bound `nd_var`/`nd_std` (0.92 GB/s, a division per element) is still worth threads. `tests/numba_reduce_axis_test.b` 79/79 |
-| **stage 2** the engine field | ✅ done — `"bantu": ">=1.4.0"` parsed and enforced before any file is written; `bantu engine` computes a package's floor from the builtins its sources call; the floor table checked against the running binary, not the sources (E22–E24). The finding that forced it: **v1.3.2 contains no native builtins at all**, so all 11 packages required a binary that had never been released |
+| **stage 2** the engine field | ✅ done — `"bantu": ">=1.4.0"` parsed and enforced before any file is written; `bantu engine` computes a package's floor from the builtins its sources call; the floor table checked against the running binary, not the sources (E22–E24). The finding that forced it: **v1.3.2 contains no native builtins at all**, so all 11 packages required a binary that had never been released. **Completed 2026-12-16 (E26–E27):** the table was missing `format` and bkit's ten `tree_*` kernels, a builtin the table could not place was being silently skipped rather than reported, the package loop was eleven names typed by hand with bkit not among them, and neither gate was run by CI |
 | **stage 3 (`bkit`)** | **next** — moved earlier than originally planned (E21) |
 | **D4** packed GEMM (skinny shapes) | deferred — helps convolution only |
 | **D2b** generic ufunc functors | deferred — helps f32 element-wise only; its benefit was gated behind D4 (E20) |

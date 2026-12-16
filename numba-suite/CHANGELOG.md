@@ -1097,3 +1097,27 @@ threads reported), Apple Clang, `-O3 -ftree-vectorize` for `ndarray_native.cpp`.
   one at a time, and the adjoint-identity test passes at any speed — so when one half of a pair is
   made fast, the other half is a thing to go and measure. `nd_index_add` had had its typed slab
   path for the embedding gradient since A5; `nd_take` never got one.
+
+---
+
+## The package surface reaches the direct convolution (2026-12-16)
+
+- **[bug fix]** `nd_conv2d`, `nd_conv2d_dw` and `nd_conv2d_dx` had **no wrapper in `numba.b`**, so
+  the fastest convolution in the repository was reachable only by naming the raw builtin and
+  bypassing the package. `tests/numba_surface_test.sh` had been reporting all three since the
+  kernels landed; nothing ran it. Added `np.conv2d`, `np.conv2d_dw` and `np.conv2d_dx`, each
+  defaulting stride to 1, padding to 0 and dilation to 1 — so `np.conv2d($x, $w)` is the common
+  call where the builtin wants eight arguments. [N46]
+- **[test]** `tests/numba_conv2d_test.b` **109 → 114**: nine assertions that the wrappers are
+  *callable and correct*, not merely written. Each is bit-compared against the raw builtin with all
+  arguments given, then against the same call with the tail dropped, because the defaults are the
+  only thing the wrapper contributes and a wrapper that silently reorders two arguments passes a
+  name diff. One more asserts a bad shape through the wrapper still carries the kernel's own
+  diagnosis (`nd_conv2d: expected a 4-d [N, Cin, H, W] input`) rather than a bare failure.
+- **[docs]** `docs/numba.md` gained a *Convolution* section with the measured table — forward
+  3.65x, `dw` 7.95x, `dx` 5.08x against the composed path at G2's shape on 12 threads — and its
+  examples are executed by `tests/run_doc_examples.sh`, which rejected the first draft because its
+  gradient came from the strided convolution and was pushed back through the unstrided one.
+- **[docs]** Corrected a false claim in the same file: *Deliberately not included* still listed
+  **float32**, and said numba has three dtypes. `f32` shipped with D4's GEMM half, `nd_matmul`
+  preserves it with an f64 accumulator, and btorch trains in it on half the memory. There are four.

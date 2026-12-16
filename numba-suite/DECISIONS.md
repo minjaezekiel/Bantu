@@ -1156,3 +1156,47 @@ together, tested together — `numba_index_add_test.b` asserts the adjoint
 identity between these two — and then optimised one at a time. A test that
 checks `take` against `index_add` passes at any speed. Whenever one half of a
 pair is made fast, the other half is now a thing to go and measure.
+
+### N46 — the fastest convolution in the system was reachable only by raw builtin
+
+`tests/numba_surface_test.sh` has one job: diff `numba.b`'s wrappers against
+what the binary registers, because a kernel that nobody wrapped is invisible
+from both sides. It was reporting three:
+
+```
+  FAIL  3 kernels are unreachable from the package surface:
+          nd_conv2d  nd_conv2d_dw  nd_conv2d_dx
+```
+
+These are not plumbing. `nd_conv2d` is the direct convolution from G2 — the
+one that never materialises the column matrix, that is **bit-identical** to
+`im2col + matmul` by design, and that exists because a convnet ran at
+6.2 GFLOP/s while plain GEMM on the same threads did 31.6. `nd_conv2d_dw` and
+`nd_conv2d_dx` are its two backward passes, written so a training step stops
+paying im2col's memory traffic as well.
+
+`numba.b`'s header already lists seven exemptions and `nd_im2col`,
+`nd_col2im`, `nd_conv_outsize` are three of them, with a stated reason: they
+are a lowering primitive, and the public surface for lowering is btorch's
+`Conv2d` layer. **The direct convolution is the opposite case.** It is not a
+step inside someone else's algorithm; it is the operation itself, the fastest
+one in the repository, and the only way to call it was to bypass the package
+and name the builtin. Someone using `numba` for a convnet, for image
+filtering, for cross-correlation, had the slow composed path or nothing.
+
+So these three get wrappers, which is what the file's own rule says
+("every builtin gets a wrapper even when the wrapper looks like it does
+nothing"), and here the wrapper does not look like it does nothing:
+
+```bantu
+def conv2d($x, $w, $sh, $sw, $ph, $pw, $dh, $dw)
+```
+
+Bantu binds a missing argument to null and `convGeom` already reads null as
+the default, so `np.conv2d($x, $w)` is stride 1, no padding, dilation 1 —
+the overwhelmingly common call — while the raw builtin needs eight arguments
+or a careful count of how many may be dropped. That gap *is* the layer's
+reason to exist.
+
+The exemption list stays at seven and gains no member. A kernel is exempt
+because something else is its public face, not because wrapping it was missed.

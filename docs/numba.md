@@ -99,6 +99,43 @@ $x = np.solve($A, $b);
 print(np.get(np.max(np.abs(np.subtract(np.matmul($A, $x), $b, null), null), null, null), []));
 ```
 
+### Convolution
+
+The direct 2-d convolution, and the two backward passes that train with it. Stride, padding and
+dilation all default, so the common call is two arguments.
+
+```bantu
+$x = np.randn([16, 3, 64, 64], null, null);     // [N, Cin, H, W]
+$w = np.randn([32, 3, 3, 3], null, null);       // [Cout, Cin, KH, KW]
+
+$y       = np.conv2d($x, $w);                    // stride 1, no pad -> [16, 32, 62, 62]
+$strided = np.conv2d($x, $w, 2, 2, 1, 1);        // stride 2, pad 1  -> [16, 32, 32, 32]
+
+$g  = np.ones(np.shape($y), null);               // a gradient for the first one
+$dw = np.conv2d_dw($g, $x, 3, 3);                // -> the shape of $w
+$dx = np.conv2d_dx($g, $w, np.shape($x));        // -> the shape of $x
+```
+
+None of the three builds the column matrix that `im2col` + `matmul` needs. For the first call above
+that matrix is `[61504, 27]`; for a 32→32 conv at 64x64 batch 16 it is `[65536, 288]` — 151 MB
+written and read straight back to perform 1.21 GFLOP, and that traffic, not the arithmetic, is why
+a convnet ran at 6.2 GFLOP/s while plain `matmul` on the same threads did 31.6.
+
+Measured against the composed path at that shape, 12 threads, by `tests/numba_conv2d_test.b`:
+
+| | composed | direct | |
+|---|---|---|---|
+| forward | 179 ms (6.7 GFLOP/s) | **49 ms (24.7 GFLOP/s)** | 3.65x |
+| `conv2d_dw` | 294 ms (4.1 GFLOP/s) | **37 ms (32.6 GFLOP/s)** | 7.95x |
+| `conv2d_dx` | 188 ms (6.4 GFLOP/s) | **37 ms (32.6 GFLOP/s)** | 5.08x |
+
+The suite gates floors rather than these figures — 1.4x at any thread count, 4x and 3x above eight
+threads — so it reports a regression instead of tracking the machine it runs on.
+
+The result is **bit-identical** to `im2col` + `matmul`, not merely close: the accumulation order is
+the same, which is what lets a checkpoint trained one way keep predicting the same bits the other
+way. `tests/numba_conv2d_test.b` asserts it byte for byte over every geometry.
+
 ---
 
 ## How it works, with real numbers
@@ -291,7 +328,10 @@ This is a language-wide issue, not a numba one, but numba is where people hit it
   A fragile `eig` is worse than none, and `eigh` already covers covariance matrices, PCA and graph
   Laplacians.
 - **`expm`, `schur`, FFT, sparse matrices.**
-- **float32 and complex dtypes.** Three dtypes — `f64`, `i64`, `bool` — cover what people write.
+- **Complex dtypes.** Four dtypes — `f64`, `f32`, `i64`, `bool` — cover what people write.
+  (`f32` was on this list until it shipped: `nd_matmul` and `nd_dot` preserve it with an f64
+  accumulator, and btorch trains in it on half the memory. See
+  [`numba-dtype-architecture.md`](numba-dtype-architecture.md).)
 - **A GPU backend.** An element-wise add is memory-bound, and moving the data across PCIe costs more
   than doing the work on the CPU. See [`numba-acceleration.md`](numba-acceleration.md) §2.
 - **BLAS.** See above.

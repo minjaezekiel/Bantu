@@ -559,6 +559,56 @@ nd_set_threads(1);
 } catch ($e) { section_threw("tier 4 backward", $e); }
 
 print("");
+print("== the PACKAGE surface, not just the builtin ==");
+// numba_surface_test.sh proves a wrapper is WRITTEN. It diffs names; it cannot
+// tell a correct wrapper from one that drops an argument or reorders two.
+// These assertions prove the wrappers are CALLABLE and that they pass what
+// they were given through unchanged -- and, more importantly, that the
+// defaults they exist for are the right defaults (numba-suite N46).
+try {
+np.seed(11);
+$x = np.randn([2, 3, 8, 8], 0.0, 1.0);
+$w = np.randn([4, 3, 3, 3], 0.0, 1.0);
+
+// 1. the wrapper is the builtin, argument for argument
+bitEq(np.conv2d($x, $w, 1, 1, 0, 0, 1, 1), nd_conv2d($x, $w, 1, 1, 0, 0, 1, 1),
+      "np.conv2d with all eight arguments is nd_conv2d");
+bitEq(np.conv2d($x, $w, 2, 2, 1, 1, 1, 1), nd_conv2d($x, $w, 2, 2, 1, 1, 1, 1),
+      "np.conv2d strided and padded is nd_conv2d");
+
+// 2. THE DEFAULTS, which are the whole reason the wrapper exists: a two-
+//    argument call must mean stride 1, no padding, no dilation.
+bitEq(np.conv2d($x, $w), nd_conv2d($x, $w, 1, 1, 0, 0, 1, 1),
+      "np.conv2d(x, w) defaults to stride 1, pad 0, dilation 1");
+bitEq(np.conv2d($x, $w, 2, 2, 1, 1), nd_conv2d($x, $w, 2, 2, 1, 1, 1, 1),
+      "np.conv2d stops after padding and dilation still defaults to 1");
+
+// 3. both backward wrappers, against the builtin and against their defaults
+$y  = np.conv2d($x, $w);
+$gr = np.randn(np.shape($y), 0.0, 1.0);
+bitEq(np.conv2d_dw($gr, $x, 3, 3, 1, 1, 0, 0, 1, 1),
+      nd_conv2d_dw($gr, $x, 3, 3, 1, 1, 0, 0, 1, 1),
+      "np.conv2d_dw with every argument is nd_conv2d_dw");
+bitEq(np.conv2d_dw($gr, $x, 3, 3), nd_conv2d_dw($gr, $x, 3, 3, 1, 1, 0, 0, 1, 1),
+      "np.conv2d_dw(g, x, kh, kw) takes the same defaults");
+bitEq(np.conv2d_dx($gr, $w, np.shape($x), 1, 1, 0, 0, 1, 1),
+      nd_conv2d_dx($gr, $w, np.shape($x), 1, 1, 0, 0, 1, 1),
+      "np.conv2d_dx with every argument is nd_conv2d_dx");
+bitEq(np.conv2d_dx($gr, $w, np.shape($x)),
+      nd_conv2d_dx($gr, $w, np.shape($x), 1, 1, 0, 0, 1, 1),
+      "np.conv2d_dx(g, w, shape) takes the same defaults");
+
+// 4. and the wrapper does not swallow the kernel's diagnosis. A layer that
+//    turns "expected a 4-d input, got [3, 8, 8]" into a bare failure is worse
+//    than no layer, because the caller now has to go and find the builtin.
+$threw = "";
+try { np.conv2d(np.randn([3, 8, 8], 0.0, 1.0), $w); }
+catch ($e) { $threw = str($e); }
+ok(contains($threw, "nd_conv2d") && contains($threw, "4-d"),
+   "a bad shape through the wrapper still names the kernel and the reason");
+} catch ($e) { section_threw("the package surface", $e); }
+
+print("");
 print("========================================");
 print("  PASS: " + str($R.pass) + "   FAIL: " + str($R.fail));
 print("========================================");

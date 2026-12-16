@@ -141,6 +141,41 @@ inline bool copyFile(const std::string& src, const std::string& dst) {
 // Used by the engine floor scan, which wants a package's own .b files and not
 // its subdirectories' -- a package's native surface is in the files it ships,
 // and recursing would pull in bantu_modules/ copies of its dependencies.
+// The same walk as listFilesIn, keeping the DIRECTORIES instead. Needed
+// because a package's sources are not all in one directory -- pillow keeps six
+// of its thirty-four .b files in pillow/codecs/ -- and a scan that stops at the
+// top level silently reads 82% of the package (ecosystem E26).
+inline std::vector<std::string> listSubdirsIn(const std::string& dir) {
+    std::vector<std::string> out;
+    if (!isDir(dir)) return out;
+#ifdef _WIN32
+    std::string pattern = dir + "\\*";
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        std::string name = fd.cFileName;
+        if (name == "." || name == "..") continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) out.push_back(name);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR* d = opendir(dir.c_str());
+    if (!d) return out;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != nullptr) {
+        std::string name = ent->d_name;
+        if (name == "." || name == "..") continue;
+        struct stat st;
+        if (stat(join(dir, name).c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) out.push_back(name);
+    }
+    closedir(d);
+#endif
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 inline std::vector<std::string> listFilesIn(const std::string& dir) {
     std::vector<std::string> out;
     if (!isDir(dir)) return out;
@@ -1423,13 +1458,39 @@ inline bool publishPackage(const std::string& publishDir, const std::string& asN
 // DECLARES, what the sources IMPLY, and what is RUNNING. A declaration that is
 // lower than the implication is the dangerous case -- it installs on a binary
 // that cannot run it -- so it is called out rather than listed.
-inline bantu_engine::SourceFloor sourceFloorOfDir(const std::string& dir) {
-    bantu_engine::SourceFloor sf;
-    std::vector<std::string> files = listFilesIn(dir);
-    for (const std::string& f : files) {
+// EVERY .b FILE THE PACKAGE OWNS, not only the ones at the top. This walked a
+// single directory and stopped, so `bantu engine pillow` read 28 of pillow's 34
+// sources and saw none of the bp_* calls in pillow/codecs/ -- the package's
+// dependency on bplot's raster family was invisible to the thing whose entire
+// job is to find a package's dependencies (ecosystem E26).
+//
+// What it does NOT descend into is as load-bearing as what it does:
+// bantu_modules holds INSTALLED DEPENDENCIES, whose calls belong to them and
+// not to this package, and attributing numba's nd_* to pillow would be a floor
+// derived from somebody else's code. A dot-directory is tooling, not sources.
+inline void sourceFloorOfDirInto(const std::string& dir,
+                                 bantu_engine::SourceFloor& sf,
+                                 const std::set<std::string>* registered,
+                                 int depth) {
+    for (const std::string& f : listFilesIn(dir)) {
         if (f.size() < 3 || f.compare(f.size() - 2, 2, ".b") != 0) continue;
-        bantu_engine::scanSource(readFile(join(dir, f)), sf);
+        bantu_engine::scanSource(readFile(join(dir, f)), sf, registered);
     }
+    // A package nests a couple of levels at most; the bound is there so a
+    // symlink loop cannot turn a version check into a hang.
+    if (depth >= 8) return;
+    for (const std::string& sub : listSubdirsIn(dir)) {
+        if (sub == "bantu_modules" || sub == "node_modules") continue;
+        if (!sub.empty() && sub[0] == '.') continue;
+        sourceFloorOfDirInto(join(dir, sub), sf, registered, depth + 1);
+    }
+}
+
+inline bantu_engine::SourceFloor sourceFloorOfDir(
+        const std::string& dir,
+        const std::set<std::string>* registered = nullptr) {
+    bantu_engine::SourceFloor sf;
+    sourceFloorOfDirInto(dir, sf, registered, 0);
     return sf;
 }
 
