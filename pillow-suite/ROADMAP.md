@@ -27,6 +27,22 @@ Status legend: `[ ]` todo · `[~]` in progress · `[x]` done (feature **and** st
 5. Every codec read is bounds-checked against the buffer length before it happens, and every failure
    is a catchable Bantu error naming the format and the byte offset. No read ever runs off the end.
 
+**Rule 6, added 2026-12-08: the corpus is pinned to one Pillow, and the generator owns its
+filenames.** Tier 2 rests on ~2,900 checked-in files, so `tools/gen_pillow_reference.py` is not
+scaffolding — it is where the expectations come from. Everything it writes goes through `emit()`,
+which refuses two filenames that differ only in case and, under `--check`, compares instead of
+writing. Before regenerating anything, run `--check` under the Pillow the corpus records
+(**13.0.0**, except the JPEG corpus at 12.3.0) and expect `0 differing, 0 missing`; a version
+mismatch is refused unless you pass `--force`, and `--force` across versions rewrites every suite's
+expectations. `tests/pillow_corpus_test.b` re-checks the corpus with no Python at all, on every
+platform. Full account: `docs/pillow-architecture.md` §10.1–10.2, decision **PW21**.
+
+**Known latent, deliberately left:** `gen_geometry` still runs one `random.seed(60606)` stream
+across all of its sections, so adding a case there rewrites every fixture after it. `gen_resample`
+was fixed (keyed on `(mode, shape)`; an added job now touches only what it adds). Geometry was
+left because nothing needed adding to it — this line is the record that it is known, not an
+oversight.
+
 ---
 
 ## Phase P0 — Design of record ✅
