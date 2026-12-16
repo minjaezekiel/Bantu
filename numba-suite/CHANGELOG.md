@@ -1048,3 +1048,52 @@ threads reported), Apple Clang, `-O3 -ftree-vectorize` for `ndarray_native.cpp`.
   machine's instantaneous load, not its capability. The threshold is unchanged — a build that
   really regressed below 4 GFLOP/s still fails all three — and the two extra matmuls cost about a
   second.
+
+---
+
+## D3d — the width guard on the fused axis reduction ([N44])
+
+- **[perf]** `nd_sum`, `nd_mean`, `nd_min`, `nd_max`, `nd_prod`, `nd_any`, `nd_all`,
+  `nd_var`, `nd_std`, `nd_ptp`, `nd_argmin`, `nd_argmax` and `nd_count_nonzero` over a **strided**
+  axis now take D3c's inverted loops at **every** innermost width. They were refused below 8
+  (`outerShape[last] < 8` in `outerFusedApplies` and `outerSimpleApplies`), on the argument that a
+  narrower axis had too little width to pay for the tiling — but the path that refusal falls back
+  to is the per-output walk D3c exists to replace, so the guard reinstated the 27x asymmetry
+  rather than avoiding a cost. **8.4x at W = 3**, measured on `[R, 257, W]` f64 over axis 1 at
+  ~41,600 elements a shape, 400 reps, MacBook x86_64: 275 → 37 us at W = 3, 272 → 35 at W = 4,
+  272 → 32 at W = 7, and unchanged at 8 and above. The constant is now `kFusedMinWidth`, named,
+  with the table beside it.
+- **[test]** `tests/numba_reduce_axis_test.b` 125 → **171 assertions**, and its method changed. It
+  reached the old path *through the guard* — a seven-column slice fell back while the full array
+  did not — so lowering the threshold would have left every one of those 42 assertions passing
+  with nothing on the other side of the comparison ([K89]'s tautology, reached by editing a header).
+  The probe is now structural: a **step-2** column slice has a strided innermost remaining axis and
+  cannot be fused whatever a threshold says. 46 new assertions walk widths 1 through 9 for sum,
+  mean, min, max and count_nonzero, plus a ragged 13-deep reduce at width 3.
+- **[test]** Bit-identity checked **old binary against new**, not path against path within one
+  build: 155,655 f64 results across 9 widths and 11 reductions, written as raw bytes by both
+  binaries and compared with `cmp`. Zero differences, inf and NaN placement included.
+- **[docs]** [N44] in `DECISIONS.md`: a fast path's guard has to be measured against the path it
+  falls back to, not against zero. Found from bkit, whose `[features, bins, 3]` histogram is 3
+  wide and paid the fallback once a node.
+
+---
+
+## D3e — `nd_take`, the gather every training step runs ([N45])
+
+- **[perf]** `nd_take` rewritten: indices move to the OUTER loop (they were innermost, so a row
+  gather read down a column), the innermost remaining axis becomes an explicit strided loop with a
+  `memcpy` when both sides are contiguous, and the element copy is typed instead of going through
+  `getAsDouble`/`setFromDouble` between two arrays of identical dtype. The pre-pass that walked the
+  output's lanes into a heap vector is gone — one odometer over both arrays gives both bases.
+  Measured old binary against new, same machine, same script: a `[54, 257, 3]` channel gather
+  **165.5 → 18.5 us (8.9x)**, a 128-row embedding lookup off a 50,000-row table **80 → 14 us
+  (5.7x)**, and a 1024 x 784 MNIST minibatch **10,570 → 980 us (10.8x)**, which is 1.22 ns an
+  element.
+- **[test]** All 19 numba suites green, `numba_index_add_test.b`'s adjoint identity included.
+  `nd_sort` and `nd_argsort` re-measured paired and alternating, best of seven, to rule out a
+  shift from sharing the translation unit: equal within `clock()`'s millisecond resolution.
+- **[docs]** [N45]: an operation and its adjoint are written and tested together and then optimised
+  one at a time, and the adjoint-identity test passes at any speed — so when one half of a pair is
+  made fast, the other half is a thing to go and measure. `nd_index_add` had had its typed slab
+  path for the embedding gradient since A5; `nd_take` never got one.

@@ -519,26 +519,59 @@ Design in [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) §16.
 
 ---
 
+## Phase K13 — The constant-feature draw ([K91]) ✅
+
+The one open item K12 left that was work rather than a finding: §16.6's
+`max_features` gap, closed and measured.
+
+- [x] `bkit/tree.b` — `TreeGrower.set_constant_retry`, the known-constant mask
+      carried down the frontier, and the draw computed as a prefix of ONE
+      permutation rather than a retry loop (no extra randomness, [C4] intact)
+- [x] `bkit/tree.b` — `_binsUsed`, constancy read off the node's own histogram
+      in one `nd_count_nonzero`; no second pass over X
+- [x] `bkit/ensemble.b` — `constant_retry`, a forest parameter, default **true**,
+      validated like every other switch
+- [x] `samples/bkit/gate_covertype.b` — `BKIT_COV_MF` and `BKIT_CONST_RETRY`, so
+      the measurement below is re-runnable rather than quoted
+- [x] `tests/bkit_tree_test.b` 232 → **251 assertions** (suite 1,820 → **1,839**)
+- [x] two numba defects the measurement exposed, fixed at root: [N44] (an axis
+      reduction refusing its fused path below width 8 — **8.4x**) and [N45]
+      (`nd_take`, the gather under every minibatch — **8.9–10.8x**)
+
+| `max_features` | `constant_retry` | accuracy | nodes | fit |
+|---|---|---|---|---|
+| `"sqrt"` (7 of 54) | false | 83.5884% | 305,111 | 124.7 s |
+| `"sqrt"` (7 of 54) | **true** | **87.6688%** | 505,877 | 291.0 s |
+| 0.6 (32 of 54) | false | **88.5689%** | 429,441 | 190.4 s |
+| 0.6 (32 of 54) | true | 88.4388% | 388,675 | 304.5 s |
+
+Both `false` rows reproduce K12's published numbers to four decimal places,
+which is what makes the other two readable. **+4.08 points where the draw is
+narrow** — which is the classifiers' default — and −0.13 where it is wide, inside
+the noise of two models that do not share a bootstrap. Against the matched
+scikit-learn forest at `"sqrt"`, bkit goes from 2.9 points behind to **1.2
+ahead**. Full reasoning and cost: architecture §17.
+
 ## Where to resume
 
-**bkit is COMPLETE. K0–K12 are all done**, and there is no next phase in this
+**bkit is COMPLETE. K0–K13 are all done**, and there is no next phase in this
 roadmap. The package is 12 modules and 10,645 lines of Bantu over numba's `nd_*`
 and the `tree_` family, 37 leaf estimators and 2 composites, all 39 of which
-save and load bit-identically, gated by 13 test files and **1,820 assertions**,
+save and load bit-identically, gated by 13 test files and **1,839 assertions**,
 all green, plus six accuracy gates on real data.
 
 **What is open, and deliberately so:**
 
-1. **The `max_features` gap on covertype** ([K88]). bkit is 0.1 points behind
-   scikit-learn at `max_features` 0.6 and 2.9 points behind at `"sqrt"` on an
-   identical split. The gap closing as the draw grows is the signature of
-   scikit-learn's rule that a **constant feature does not count against the
-   draw** — it keeps drawing until it has `max_features` features that *can*
-   split, up to a bounded number of attempts. The naive version of that rule
-   was implemented and measured **worse** (a single tree grew from 1,277 to
-   1,400 leaves, the forest fell 0.5905 → 0.5803), so the real rule is the
-   bounded-retry one, and it needs its own differential test before it lands.
-   Do not change the draw without re-running `samples/bkit/gate_covertype.b`.
+1. ~~**The `max_features` gap on covertype**~~ — **CLOSED by K13** ([K91]).
+   The hypothesis was right and in the predicted shape: a constant feature no
+   longer consumes a draw slot, which is worth **+4.08 points** at `"sqrt"`
+   (83.5884% → 87.6688%) and −0.13 at 0.6, so the gap really was a function of
+   the draw size. bkit is now 1.2 points *ahead* of the matched scikit-learn
+   forest at `"sqrt"` rather than 2.9 behind. The rule is on by default and
+   costs 2.3x the fit at `"sqrt"`; pass `constant_retry: false` if
+   `max_features` is tuned high, where it buys nothing. §16.6's stronger rule
+   stays rejected — it was never scikit-learn's rule. Measurement, cost and
+   re-run instructions: architecture §17.
 2. **Leaf-wise growth loses on real data** and the architecture doc expected it
    to win. On adult, depth-wise at depth 6 scores 87.26% in 2.84 s; leaf-wise
    with 31 leaves scores 87.23% in 3.36 s — a fraction of a point worse and 18%
@@ -569,7 +602,7 @@ is working on real data in under three seconds of fit.
 
 ```sh
 B=./bantu-src/compiler/build/bantu
-for t in tests/bkit_*_test.b; do $B run "$t" | tail -2; done   # 1,820 assertions
+for t in tests/bkit_*_test.b; do $B run "$t" | tail -2; done   # 1,839 assertions
 BANTU=$B bash tests/bkit_samples_test.sh        # samples + 61 doc blocks (37 s)
 bash samples/bkit/get_datasets.sh               # 79 MB on disk, SHA-256 verified
 BKIT_RUN_GATES=1 BANTU=$B bash tests/bkit_samples_test.sh   # + covertype (~4 min)

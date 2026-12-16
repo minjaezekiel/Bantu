@@ -111,3 +111,53 @@ bantu-codesign.*
 
 # v1.4.0 release staging (built artifacts, uploaded to GitHub Release)
 release/
+
+# ── Run artifacts: written by running the thing, never by writing it ─────────
+# Nothing here is tracked today, so these rules are preventive, and they are
+# deliberately NARROW. The notes above record four separate times that a broad
+# rule (`samples/*`) stopped git descending into a directory and silently
+# dropped real files from the commit that claimed to add them, so an extension
+# is banned here only where nothing of that extension is tracked AND something
+# in the repository writes one. `*.csv` is NOT banned for that reason: no CSV is
+# tracked yet, but a fixture is a plausible thing to add, and it would vanish.
+#
+# A saved model. bkit and btorch both write `.btsd`, and the covertype gate's is
+# 23 MiB -- so one stray `bantu run` of a documented example, from the
+# repository root instead of a scratch directory, would otherwise put a binary
+# model in the history. The samples themselves write to ~/.bantu/datasets and
+# tests/bkit_samples_test.sh runs every doc block inside `mktemp -d`; this is
+# for the reader who copies the block and runs it where they stand.
+*.btsd
+# The one fixture tests/bkit_samples_test.sh's preamble writes for the arctic
+# examples. It lands in $WORK, except when a reader runs the block by hand.
+doc_fixture.csv
+
+# Profiling, coverage and crash output. The build writes none of these -- they
+# appear when someone measures or debugs, which this project asks for on every
+# performance change, so they appear often.
+*.o
+*.obj
+*.dSYM/
+*.gcda
+*.gcno
+*.gcov
+*.profraw
+*.profdata
+perf.data
+perf.data.old
+core
+core.*
+
+# Editor and merge leftovers. `sed -i.bak` is used in the shell suites (which
+# delete their own .bak), and a conflict leaves .orig and .rej behind.
+*.bak
+*.orig
+*.rej
+
+# macOS metadata on non-APFS volumes -- copying the tree to a USB stick or a
+# share creates one `._name` per file, 300-odd of them in tests/fixtures alone.
+._*
+
+# Claude Code's machine-local settings: tool permissions and paths for THIS
+# checkout. The shared settings.json is tracked when there is one; this is not.
+.claude/settings.local.json

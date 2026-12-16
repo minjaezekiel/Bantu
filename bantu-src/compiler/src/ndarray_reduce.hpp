@@ -361,6 +361,26 @@ inline auto extremeFast(const NdArray& A, const ReducePlan& p, bool wantMax) {
 
 inline constexpr size_t kOuterTile = 1024;      // 1024 outputs x ~12 levels = 96 KB
 
+// The narrowest innermost remaining axis the inverted loops will take. It was
+// 8 -- "enough width to pay for the tiling" -- and that reasoning had the
+// comparison backwards: the path it falls back to is the one this whole section
+// exists to replace, so the guard did not save the tiling's cost, it bought the
+// 27x asymmetry back for every array whose innermost axis is narrow. Measured
+// on [R, 257, W] f64 reduced over axis 1, ~41,600 elements at every width:
+//
+//     W      1      2      3      4      7      8     12
+//   before  272    275    275    272    272     32     30    us
+//   after    30     30     30     30     30     32     30    us
+//
+// An 8.4x step at exactly the old threshold, and nothing below it that the
+// fused path handles worse -- a tile is min(W, kOuterTile) wide and a tile of
+// 3 is still one pass over the input in memory order, against one pass PER
+// OUTPUT. bkit's [features, bins, 3] histogram is the case that found it: the
+// count channel is 3 wide, so every per-node constancy test (bkit §17.3) paid
+// the fallback. 1 rather than 2 because a width-1 axis measured identically and
+// a threshold that excludes it would need its own justification.
+inline constexpr size_t kFusedMinWidth = 1;
+
 // Scratch for the partials, allocated once per thread and reused. A reduction
 // must not heap-allocate per call (invariant 5): nditer doing exactly that cost
 // ~450,000 allocations in one pooling layer.
@@ -626,7 +646,7 @@ inline bool outerSimpleApplies(const NdArray& a, const ReducePlan& p) {
     if (p.outerShape.empty()) return false;
     const size_t last = p.outerShape.size() - 1;
     if (p.outerStrides[last] != 1) return false;
-    if (p.outerShape[last] < 8 || p.innerCount < 2) return false;
+    if (p.outerShape[last] < kFusedMinWidth || p.innerCount < 2) return false;
     if (a.buf == nullptr || a.buf->data == nullptr) return false;
     return true;
 }
@@ -648,7 +668,7 @@ inline bool outerFusedApplies(const NdArray& a, const ReducePlan& p) {
     if (p.outerShape.empty()) return false;
     const size_t last = p.outerShape.size() - 1;
     if (p.outerStrides[last] != 1) return false;
-    if (p.outerShape[last] < 8 || p.innerCount < 4) return false;
+    if (p.outerShape[last] < kFusedMinWidth || p.innerCount < 4) return false;
     return true;
 }
 

@@ -19,9 +19,19 @@
 //
 //  So every assertion here is EXACT equality against the old code path -- and
 //  the old path is still reachable, which is what makes that testable: the
-//  inverted loops need at least 8 outputs to pay for themselves, so a narrow
-//  column slice of the same array takes the old path while the full array
-//  takes the new one. Same data, same order, two implementations.
+//  inverted loops need the innermost REMAINING axis to have stride 1, so a
+//  STEP-2 column slice of the same array takes the old path while the full
+//  array takes the new one. Same data, same order, two implementations.
+//
+//  It used to be a narrow slice rather than a strided one -- the inverted loops
+//  also demanded at least 8 outputs, so seven columns fell back. That width
+//  guard was the defect [D3d] removed: it cost 8.4x on every array whose
+//  innermost axis is narrower than eight (bkit's [features, bins, 3] histogram,
+//  among others) to avoid a tiling cost that never existed. Had these
+//  assertions been left as they were they would all still PASS and none of them
+//  would still compare two paths -- the same tautology [K89] found in bkit's
+//  PCA gate, and the reason the probe here is structural: a strided innermost
+//  axis cannot be fused by construction, whatever a threshold says.
 //
 //  Run:  bantu run tests/numba_reduce_axis_test.b
 // ════════════════════════════════════════════════════════════════════════
@@ -63,15 +73,17 @@ while ($si < len($shapes)) {
     $sh = $shapes[$si];
     $m  = nd_random_uniform($sh, -1.0, 1.0);
     $tag = str($sh);
-    $cols = 7;
-    if ($sh[1] < 7) { $cols = $sh[1]; }
-    $narrow = nd_slice($m, [null, [0, $cols, 1]]);        // fewer than 8 outputs: old path
-    same(nd_slice(nd_sum($m, 0, null, null), [[0, $cols, 1]]),
+    // Every other column: 7 outputs whose stride is 2, so the fused path cannot
+    // take it and the generic one does. The same 7 columns of the full
+    // reduction took the fused path, and each output saw its elements in the
+    // same order, so the two must agree to the bit.
+    $narrow = nd_slice($m, [null, [0, 14, 2]]);           // strided: old path
+    same(nd_slice(nd_sum($m, 0, null, null), [[0, 14, 2]]),
          nd_sum($narrow, 0, null, null), "sum axis 0 " + $tag);
-    same(nd_slice(nd_mean($m, 0, null), [[0, $cols, 1]]),
+    same(nd_slice(nd_mean($m, 0, null), [[0, 14, 2]]),
          nd_mean($narrow, 0, null), "mean axis 0 " + $tag);
-    // a single column also takes the old path, and must agree element-wise
-    $one = nd_sum(nd_slice($m, [null, [5, 6, 1]]), 0, null, null);
+    // a single strided column also takes the old path, element for element
+    $one = nd_sum(nd_slice($m, [null, [5, 7, 2]]), 0, null, null);
     ok(nd_get($one, 0) == nd_get(nd_sum($m, 0, null, null), 5), "sum column 5 " + $tag);
     ok(nd_shape(nd_sum($m, 0, null, null)) == [$sh[1]], "sum axis 0 shape " + $tag);
     ok(nd_shape(nd_sum($m, 0, true, null)) == [1, $sh[1]], "keepdims " + $tag);
@@ -86,22 +98,22 @@ $di = 0;
 while ($di < len($dts)) {
     $dt = $dts[$di];
     $m   = nd_astype(nd_multiply(nd_random_uniform([300, 97], -1.0, 1.0), 100.0, null), $dt);
-    $nar = nd_slice($m, [null, [0, 7, 1]]);
-    same(nd_slice(nd_max($m, 0, null), [[0, 7, 1]]),  nd_max($nar, 0, null),  "max " + $dt);
-    same(nd_slice(nd_min($m, 0, null), [[0, 7, 1]]),  nd_min($nar, 0, null),  "min " + $dt);
-    same(nd_slice(nd_prod($m, 0, null, null), [[0, 7, 1]]),
+    $nar = nd_slice($m, [null, [0, 14, 2]]);   // strided: the generic path
+    same(nd_slice(nd_max($m, 0, null), [[0, 14, 2]]),  nd_max($nar, 0, null),  "max " + $dt);
+    same(nd_slice(nd_min($m, 0, null), [[0, 14, 2]]),  nd_min($nar, 0, null),  "min " + $dt);
+    same(nd_slice(nd_prod($m, 0, null, null), [[0, 14, 2]]),
          nd_prod($nar, 0, null, null), "prod " + $dt);
-    same(nd_slice(nd_any($m, 0, null), [[0, 7, 1]]),  nd_any($nar, 0, null),  "any " + $dt);
-    same(nd_slice(nd_all($m, 0, null), [[0, 7, 1]]),  nd_all($nar, 0, null),  "all " + $dt);
+    same(nd_slice(nd_any($m, 0, null), [[0, 14, 2]]),  nd_any($nar, 0, null),  "any " + $dt);
+    same(nd_slice(nd_all($m, 0, null), [[0, 14, 2]]),  nd_all($nar, 0, null),  "all " + $dt);
     ok(nd_dtype(nd_max($m, 0, null)) == nd_dtype(nd_max($nar, 0, null)), "max dtype " + $dt);
     ok(nd_dtype(nd_any($m, 0, null)) == "bool", "any is bool " + $dt);
     $di = $di + 1;
 }
 $b = nd_greater(nd_random_uniform([200, 50], -1.0, 1.0), 0.0, null);
-same(nd_slice(nd_any($b, 0, null), [[0, 7, 1]]),
-     nd_any(nd_slice($b, [null, [0, 7, 1]]), 0, null), "any on a bool array");
-same(nd_slice(nd_all($b, 0, null), [[0, 7, 1]]),
-     nd_all(nd_slice($b, [null, [0, 7, 1]]), 0, null), "all on a bool array");
+same(nd_slice(nd_any($b, 0, null), [[0, 14, 2]]),
+     nd_any(nd_slice($b, [null, [0, 14, 2]]), 0, null), "any on a bool array");
+same(nd_slice(nd_all($b, 0, null), [[0, 14, 2]]),
+     nd_all(nd_slice($b, [null, [0, 14, 2]]), 0, null), "all on a bool array");
 
 // ── 3. NaN, inf and the first-NaN-wins rule ─────────────────────────────────
 // The rule is "the first NaN in index order wins, with its payload". Inverting
@@ -115,10 +127,10 @@ nd_set($z, [17, 5], $nan);
 nd_set($z, [39, 7], $nan);
 nd_set($z, [12, 9], $inf);
 nd_set($z, [4, 11], 0.0 - $inf);
-same(nd_slice(nd_max($z, 0, null), [[0, 7, 1]]),
-     nd_max(nd_slice($z, [null, [0, 7, 1]]), 0, null), "max with NaNs in rows 0, 17 and 39");
-same(nd_slice(nd_min($z, 0, null), [[0, 7, 1]]),
-     nd_min(nd_slice($z, [null, [0, 7, 1]]), 0, null), "min with the same NaNs");
+same(nd_slice(nd_max($z, 0, null), [[0, 14, 2]]),
+     nd_max(nd_slice($z, [null, [0, 14, 2]]), 0, null), "max with NaNs in rows 0, 17 and 39");
+same(nd_slice(nd_min($z, 0, null), [[0, 14, 2]]),
+     nd_min(nd_slice($z, [null, [0, 14, 2]]), 0, null), "min with the same NaNs");
 ok(nd_get(nd_isnan(nd_max($z, 0, null), null), 3), "a NaN in the FIRST row propagates");
 ok(nd_get(nd_isnan(nd_max($z, 0, null), null), 5), "a NaN in the middle propagates");
 ok(nd_get(nd_isnan(nd_max($z, 0, null), null), 7), "a NaN in the LAST row propagates");
@@ -155,25 +167,25 @@ print("");
 print("-- 3-D, strided views, reversed axes --");
 $c = nd_random_uniform([9, 11, 37], -1.0, 1.0);
 for $ax in [0, 1] {
-    same(nd_slice(nd_sum($c, $ax, null, null), [null, [0, 4, 1]]),
-         nd_sum(nd_slice($c, [null, null, [0, 4, 1]]), $ax, null, null),
+    same(nd_slice(nd_sum($c, $ax, null, null), [null, [0, 8, 2]]),
+         nd_sum(nd_slice($c, [null, null, [0, 8, 2]]), $ax, null, null),
          "3-D sum axis " + str($ax));
-    same(nd_slice(nd_max($c, $ax, null), [null, [0, 4, 1]]),
-         nd_max(nd_slice($c, [null, null, [0, 4, 1]]), $ax, null),
+    same(nd_slice(nd_max($c, $ax, null), [null, [0, 8, 2]]),
+         nd_max(nd_slice($c, [null, null, [0, 8, 2]]), $ax, null),
          "3-D max axis " + str($ax));
 }
 $v = nd_slice(nd_random_uniform([400, 400], -1.0, 1.0), [[10, 300, 3], [5, 390, 2]]);
-same(nd_slice(nd_sum($v, 0, null, null), [[0, 7, 1]]),
-     nd_sum(nd_slice($v, [null, [0, 7, 1]]), 0, null, null), "a strided view's sum");
-same(nd_slice(nd_max($v, 0, null), [[0, 7, 1]]),
-     nd_max(nd_slice($v, [null, [0, 7, 1]]), 0, null), "a strided view's max");
-same(nd_slice(nd_prod($v, 0, null, null), [[0, 7, 1]]),
-     nd_prod(nd_slice($v, [null, [0, 7, 1]]), 0, null, null), "a strided view's prod");
+same(nd_slice(nd_sum($v, 0, null, null), [[0, 14, 2]]),
+     nd_sum(nd_slice($v, [null, [0, 14, 2]]), 0, null, null), "a strided view's sum");
+same(nd_slice(nd_max($v, 0, null), [[0, 14, 2]]),
+     nd_max(nd_slice($v, [null, [0, 14, 2]]), 0, null), "a strided view's max");
+same(nd_slice(nd_prod($v, 0, null, null), [[0, 14, 2]]),
+     nd_prod(nd_slice($v, [null, [0, 14, 2]]), 0, null, null), "a strided view's prod");
 // a reversed axis has a negative stride, which the new path declines; it must
 // still produce the old answer through the old code.
 $rev = nd_slice(nd_random_uniform([100, 40], -1.0, 1.0), [[99, 0 - 1, 0 - 1], null]);
-same(nd_slice(nd_sum($rev, 0, null, null), [[0, 7, 1]]),
-     nd_sum(nd_slice($rev, [null, [0, 7, 1]]), 0, null, null), "a reversed axis still agrees");
+same(nd_slice(nd_sum($rev, 0, null, null), [[0, 14, 2]]),
+     nd_sum(nd_slice($rev, [null, [0, 14, 2]]), 0, null, null), "a reversed axis still agrees");
 
 // ── 4b. the accumulators that carry more than one number ────────────────────
 // var and std (Welford's mean and m2), argmin/argmax (the extremum and its
@@ -188,14 +200,14 @@ $dj = 0;
 while ($dj < len($dts2)) {
     $dt = $dts2[$dj];
     $m   = nd_astype(nd_multiply(nd_random_uniform([300, 97], -1.0, 1.0), 100.0, null), $dt);
-    $nar = nd_slice($m, [null, [0, 7, 1]]);
-    same(nd_slice(nd_var($m, 0, null, null), [[0, 7, 1]]), nd_var($nar, 0, null, null), "var " + $dt);
-    same(nd_slice(nd_var($m, 0, null, 1.0), [[0, 7, 1]]), nd_var($nar, 0, null, 1.0), "var ddof=1 " + $dt);
-    same(nd_slice(nd_std($m, 0, null, null), [[0, 7, 1]]), nd_std($nar, 0, null, null), "std " + $dt);
-    same(nd_slice(nd_argmax($m, 0, null), [[0, 7, 1]]), nd_argmax($nar, 0, null), "argmax " + $dt);
-    same(nd_slice(nd_argmin($m, 0, null), [[0, 7, 1]]), nd_argmin($nar, 0, null), "argmin " + $dt);
-    same(nd_slice(nd_ptp($m, 0, null), [[0, 7, 1]]), nd_ptp($nar, 0, null), "ptp " + $dt);
-    same(nd_slice(nd_count_nonzero($m, 0, null), [[0, 7, 1]]),
+    $nar = nd_slice($m, [null, [0, 14, 2]]);   // strided: the generic path
+    same(nd_slice(nd_var($m, 0, null, null), [[0, 14, 2]]), nd_var($nar, 0, null, null), "var " + $dt);
+    same(nd_slice(nd_var($m, 0, null, 1.0), [[0, 14, 2]]), nd_var($nar, 0, null, 1.0), "var ddof=1 " + $dt);
+    same(nd_slice(nd_std($m, 0, null, null), [[0, 14, 2]]), nd_std($nar, 0, null, null), "std " + $dt);
+    same(nd_slice(nd_argmax($m, 0, null), [[0, 14, 2]]), nd_argmax($nar, 0, null), "argmax " + $dt);
+    same(nd_slice(nd_argmin($m, 0, null), [[0, 14, 2]]), nd_argmin($nar, 0, null), "argmin " + $dt);
+    same(nd_slice(nd_ptp($m, 0, null), [[0, 14, 2]]), nd_ptp($nar, 0, null), "ptp " + $dt);
+    same(nd_slice(nd_count_nonzero($m, 0, null), [[0, 14, 2]]),
          nd_count_nonzero($nar, 0, null), "count_nonzero " + $dt);
     ok(nd_dtype(nd_argmax($m, 0, null)) == "i64", "argmax is i64 " + $dt);
     $dj = $dj + 1;
@@ -208,19 +220,19 @@ nd_set($ti, [19, 1], 9.0);
 nd_set($ti, [11, 2], $nan);
 nd_set($ti, [3, 3], $nan);
 nd_set($ti, [25, 3], 100.0);
-same(nd_slice(nd_argmax($ti, 0, null), [[0, 7, 1]]),
-     nd_argmax(nd_slice($ti, [null, [0, 7, 1]]), 0, null), "argmax ties and NaNs vs the old path");
+same(nd_slice(nd_argmax($ti, 0, null), [[0, 14, 2]]),
+     nd_argmax(nd_slice($ti, [null, [0, 14, 2]]), 0, null), "argmax ties and NaNs vs the old path");
 ok(nd_get(nd_argmax($ti, 0, null), 1) == 7, "a tie goes to the lowest index");
 ok(nd_get(nd_argmax($ti, 0, null), 2) == 11, "a NaN takes the index where it sits");
 ok(nd_get(nd_argmax($ti, 0, null), 3) == 3, "a NaN beats a later maximum");
 $c2 = nd_random_uniform([9, 11, 37], -1.0, 1.0);
-same(nd_slice(nd_var($c2, 1, null, null), [null, [0, 4, 1]]),
-     nd_var(nd_slice($c2, [null, null, [0, 4, 1]]), 1, null, null), "3-D var axis 1");
-same(nd_slice(nd_argmax($c2, 0, null), [null, [0, 4, 1]]),
-     nd_argmax(nd_slice($c2, [null, null, [0, 4, 1]]), 0, null), "3-D argmax axis 0");
+same(nd_slice(nd_var($c2, 1, null, null), [null, [0, 8, 2]]),
+     nd_var(nd_slice($c2, [null, null, [0, 8, 2]]), 1, null, null), "3-D var axis 1");
+same(nd_slice(nd_argmax($c2, 0, null), [null, [0, 8, 2]]),
+     nd_argmax(nd_slice($c2, [null, null, [0, 8, 2]]), 0, null), "3-D argmax axis 0");
 $v2 = nd_slice(nd_random_uniform([300, 300], -1.0, 1.0), [[3, 290, 4], [1, 290, 3]]);
-same(nd_slice(nd_var($v2, 0, null, null), [[0, 7, 1]]),
-     nd_var(nd_slice($v2, [null, [0, 7, 1]]), 0, null, null), "a strided view's var");
+same(nd_slice(nd_var($v2, 0, null, null), [[0, 14, 2]]),
+     nd_var(nd_slice($v2, [null, [0, 14, 2]]), 0, null, null), "a strided view's var");
 
 // ── 4c. the contiguous inner loops, written over the stored type ─────────────
 // any, all, count_nonzero and argmin/argmax over a contiguous run used to go
@@ -276,6 +288,48 @@ while ($ci <= 20) {
     $ci = $ci + 1;
 }
 ok($cok == 1, "count_nonzero agrees with the flat count for every length 1..20");
+
+// ── 4d. every innermost width, across the guard that was removed ([D3d]) ────
+// The inverted loops used to demand an innermost remaining axis of 8 or more.
+// Below that the reduction fell back to one output at a time, which is the 27x
+// asymmetry this whole section exists to remove -- so the guard cost 8.4x on a
+// [features, bins, 3] histogram to save a tiling cost that was never there.
+// Measured on [R, 257, W] f64 over axis 1, ~41,600 elements at every width:
+// 272 us at W=7 and 32 us at W=8 before; 37 and 32 after.
+//
+// Removing a guard is removing a code path, so each width is asserted against
+// the generic one on the same data: a step-2 slice of the last axis cannot be
+// fused (its innermost remaining stride is 2) whatever the width, so the two
+// are reachable side by side at W = 1 as well as W = 9.
+print("");
+print("-- the fused path at every innermost width 1..9 --");
+$wi = 1;
+while ($wi <= 9) {
+    // 2W channels, of which every other one is the comparison's subject.
+    $a3 = nd_divide(nd_random_uniform([13, 257, 2 * $wi], 0.0 - 4.0, 4.0), 7.0, null);
+    $pickSpec = [null, null, [0, 2 * $wi, 2]];
+    $gen = nd_slice($a3, $pickSpec);                  // stride 2: the old path
+    same(nd_slice(nd_sum($a3, 1, null, null), [null, [0, 2 * $wi, 2]]),
+         nd_sum($gen, 1, null, null), "sum axis 1, innermost width " + str($wi));
+    same(nd_slice(nd_mean($a3, 1, null), [null, [0, 2 * $wi, 2]]),
+         nd_mean($gen, 1, null), "mean axis 1, innermost width " + str($wi));
+    same(nd_slice(nd_max($a3, 1, null), [null, [0, 2 * $wi, 2]]),
+         nd_max($gen, 1, null), "max axis 1, innermost width " + str($wi));
+    same(nd_slice(nd_min($a3, 1, null), [null, [0, 2 * $wi, 2]]),
+         nd_min($gen, 1, null), "min axis 1, innermost width " + str($wi));
+    same(nd_slice(nd_count_nonzero($a3, 1, null), [null, [0, 2 * $wi, 2]]),
+         nd_count_nonzero($gen, 1, null),
+         "count_nonzero axis 1, innermost width " + str($wi));
+    // The shape bkit's constancy test actually reduces: the count channel of a
+    // [features, bins, 3] histogram is 3 wide and 257 bins deep (§17.3).
+    $wi = $wi + 1;
+}
+// A ragged reduced axis at a narrow width -- 13 bins is no whole group of
+// eight, so the sum path's tail runs with a 3-wide tile.
+$rg = nd_divide(nd_random_uniform([7, 13, 6], 0.0 - 1.0, 1.0), 3.0, null);
+same(nd_slice(nd_sum($rg, 1, null, null), [null, [0, 6, 2]]),
+     nd_sum(nd_slice($rg, [null, null, [0, 6, 2]]), 1, null, null),
+     "a ragged 13-deep reduce at width 3");
 
 // ── 5. reducing everything, and the degenerate shapes ───────────────────────
 print("");

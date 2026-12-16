@@ -12,13 +12,19 @@
 //  published number is measured at.
 //
 //  WHY max_features IS 0.6 AND NOT "sqrt". sqrt(54) = 7, which is the default
-//  for a classifier and the usual recommendation, and on this dataset it is
-//  simply worse: 83.6% against 88.6% at 0.6, measured on the same split. 44 of
-//  covertype's 54 columns are binary indicators (4 wilderness areas, 40 soil
-//  types) and most of them are constant within any deep node, so a draw of 7
-//  often contains nothing that can split -- and the measured gap to
-//  scikit-learn's matched forest closes from 2.9 points at sqrt to 0.1 at 0.6,
-//  which is the same observation from the other side ([K88]).
+//  for a classifier and the usual recommendation. 44 of covertype's 54 columns
+//  are binary indicators (4 wilderness areas, 40 soil types) and most of them
+//  are constant within any deep node, so a draw of 7 often contained nothing
+//  that could split: 83.59% against 88.57% at 0.6, a five-point rout, with the
+//  gap to scikit-learn's matched forest closing from 2.9 points at sqrt to 0.1
+//  at 0.6 -- the same observation from the other side ([K88]).
+//
+//  [K91] then fixed the cause instead of working around it: a constant feature
+//  no longer consumes a draw slot (architecture §17), and "sqrt" now scores
+//  87.67% against 0.6's 88.44% -- 0.8 points, for a third fewer nodes. 0.6 is
+//  still the better number and this gate keeps it, so it is a preference now
+//  rather than a rout. The two environment switches below reproduce all four
+//  rows of that measurement.
 //
 //  The subset is a SEEDED RANDOM SAMPLE, not a prefix: covtype.data is ordered
 //  by cover type in long runs, so the first 50,000 rows hold three of the seven
@@ -37,8 +43,19 @@ $ROWS  = 50000;
 $TREES = 25;
 if (env("BKIT_COV_ROWS")  != "") { $ROWS  = num(env("BKIT_COV_ROWS")); }
 if (env("BKIT_COV_TREES") != "") { $TREES = num(env("BKIT_COV_TREES")); }
-$PARAMS = {"n_estimators": $TREES, "max_depth": 30, "max_features": 0.6,
+$MF = 0.6;
+if (env("BKIT_COV_MF") != "") {
+    $MF = env("BKIT_COV_MF");
+    if ($MF != "sqrt" && $MF != "log2" && $MF != "all") { $MF = num($MF); }
+}
+$PARAMS = {"n_estimators": $TREES, "max_depth": 30, "max_features": $MF,
            "bootstrap": true};
+// The §17 draw, on by default. These two switches are what makes the
+// measurement in §17.6 re-runnable rather than a number in a document:
+//   BKIT_COV_MF=sqrt BKIT_CONST_RETRY=0  is the §16.3 row that was 2.9 points
+//   behind scikit-learn, and dropping CONST_RETRY is the same row with the
+//   constant-feature rule in place.
+if (env("BKIT_CONST_RETRY") == "0") { $PARAMS.constant_retry = false; }
 
 print("");
 print("  Covertype — RandomForestClassifier (gate: >= " + str($GATE * 100.0) + "% accuracy)");

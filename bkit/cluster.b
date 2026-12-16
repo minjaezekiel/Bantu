@@ -27,7 +27,7 @@
 //  same mistake as forming the Gram matrix in §6.
 //
 //  numba exposes no triangular solve (`nd_solve_triangular` is listed in its
-//  architecture doc and does not exist -- numba N42), so this uses `nd_solve`
+//  architecture doc and does not exist -- numba N43), so this uses `nd_solve`
 //  on the triangular factor: more flops than back-substitution, exact to the
 //  same precision, and it still never forms the inverse, which is the property
 //  that matters.
@@ -557,7 +557,7 @@ def DBSCAN($params) { return new _DBSCAN($params); }
 // printed digit.
 //
 // numba exposes no triangular solve (its architecture doc listed one and it
-// does not exist -- numba N42), so this uses nd_solve on the triangular factor.
+// does not exist -- numba N43), so this uses nd_solve on the triangular factor.
 // More flops than back-substitution, exact to the same precision, and it still
 // never forms the inverse, which is the property that matters.
 //

@@ -1291,7 +1291,7 @@ package where forming an inverse is correct is the test that proves the
 implementation does not.
 
 **numba has no triangular solve.** Its architecture doc listed one; it does not
-exist (numba N42). So the quadratic form goes through `nd_solve` on the
+exist (numba N43). So the quadratic form goes through `nd_solve` on the
 triangular factor rather than through back-substitution: more flops than a
 triangular solver would need, exact to the same precision, and — the property
 that actually matters — still never forming the inverse. A triangular-solve
@@ -1961,6 +1961,11 @@ estimators, depth 30):
 | 0.33 (17 of 54) | 87.84% | 88.37% | −0.5 points |
 | 0.6 (32 of 54) | **88.57%** | 88.69% | **−0.1 points** |
 
+**This table is the BEFORE.** §17 closes it: with the constant-feature rule in
+place bkit scores **87.6688%** at `"sqrt"`, 1.2 points *ahead* of scikit-learn
+rather than 2.9 behind. What the two paragraphs below conclude is what these
+numbers supported at the time, and the first of them no longer holds.
+
 Two things follow. The gate uses 0.6, because on this dataset `"sqrt"` is
 simply worse for both implementations — 44 of covertype's 54 columns are binary
 indicators, and most are constant inside any deep node. And **the discrepancy
@@ -2063,3 +2068,170 @@ is considered, and the one measurement against it was on too few test rows to
 resolve a point of accuracy. The faithful version, and a fixture large enough to
 measure it, is the work; a change made on the strength of this evidence would be
 a guess.
+
+---
+
+## 17. The constant-feature draw ([K91]) — closing §16.6
+
+§16.6 left one item open with a hypothesis and no fix: **scikit-learn does not
+let a constant feature consume a `max_features` slot the way bkit does**, and
+the accuracy table in §16.3 has exactly the shape that predicts — a 2.9-point
+gap where the draw is 7 features of 54, and 0.1 points where it is 32 of 54.
+This section settles it: what scikit-learn's rule actually is, why the rule
+measured in §16.6 was *not* that rule, and how the faithful one is computed
+here in six native calls per node and no loop.
+
+### 17.1 What scikit-learn's splitter actually does
+
+`BestSplitter.node_split` draws features one at a time, Fisher–Yates style, from
+the features **not already known to be constant**, and its loop condition is
+
+```
+while f_i > n_total_constants and (n_visited_features < max_features
+          or n_visited_features <= n_found_constants + n_drawn_constants):
+```
+
+Three separate behaviours hide in that condition, and only the first two matter
+to accuracy:
+
+1. **Known constants are excluded from the draw.** A feature that was constant
+   at an ancestor is constant in every descendant — that is arithmetic, not an
+   approximation — so the splitter remembers it and never draws it again below
+   that node. At depth, where most of covertype's 44 binary indicators are
+   constant inside a node, this makes the *same* `max_features` draw land on
+   far more features that can actually split.
+2. **A draw of nothing but constants is extended.** The second clause is true
+   exactly while every feature visited so far was constant, so the loop runs
+   past `max_features` until the first non-constant feature appears. The
+   guarantee is only that **at least one** splittable feature is considered —
+   not that `max_features` of them are.
+3. The `f_i > n_total_constants` clause is a termination guard: when every
+   remaining feature is known-constant the node becomes a leaf.
+
+### 17.2 Why §16.6's measurement was of a different rule
+
+The rule implemented and rejected in §16.6 was **draw only among features that
+can split** — always exactly `max_features` usable candidates. That is strictly
+stronger than behaviour 2, and the difference is not cosmetic: under
+scikit-learn's rule the usable candidate count at a node is somewhere between
+1 and `max_features`, and that shortfall is *regularisation*. Removing it grew a
+single tree from 1,277 to 1,400 leaves and cost the forest a point. So the
+§16.6 measurement does not refute the hypothesis; it refutes an overshoot of it.
+The faithful rule has to keep the shortfall and only guarantee the floor of one.
+
+### 17.3 Constancy is already in the histogram
+
+bkit never has to re-read X to find out whether a feature is constant in a node.
+`tree_hist` returns `[features, bins, 3]` and every feature's bins sum to the
+same row count, so a feature is constant in this node exactly when **one bin
+holds all of its rows**:
+
+```
+cnt      = take(hist, [2], axis 2)          // [f, bins, 1]
+nonzero  = sum(cnt > 0, axis 1)             // [f, 1]
+nonconst = nonzero >= 2                     // [f, 1]
+```
+
+Three native calls on the histogram the node already built, and it is exact —
+including the NaN bin, so a feature whose only variation is missing-vs-present
+counts as non-constant, which is right, because that is a cut the scan can make.
+
+### 17.4 The draw, with no retry loop
+
+A literal retry loop would draw, test, and draw again, consuming an unpredictable
+number of random values per node and breaking [C4] — reproducibility from
+`nd_seed` alone, across a change in tree count. The same result comes out of
+**one** draw of `n_features` uniforms, because a retry that proceeds in a fixed
+random order is just a longer prefix of that order:
+
+```
+u     = random(ncol) + known * 2.0     // known constants sort to the back
+rank  = argsort(argsort(u))            // a uniform permutation (K18)
+rmin  = min(rank where nonconst)       // first splittable feature in draw order
+limit = k   if rmin < k   else rmin + 1
+mask  = rank < limit
+```
+
+`limit` is the whole rule. When the first `k` drawn contain something splittable,
+`rmin < k` and the mask is the ordinary `max_features` draw. When they do not,
+the prefix extends to exactly the first splittable feature and stops — behaviour
+2, with no loop and with the RNG consuming **one** `random(ncol)` per node under
+either policy.
+
+That last property is weaker than it first looks, and the weaker statement is
+the true one. Per node the consumption is fixed, so the stream never becomes
+data-dependent and [C4] holds under both policies — the same seed grows the same
+forest, and ten trees then twenty still give the same first ten. But the policy
+changes how many nodes a tree has, and a forest's bootstrap for tree *t+1* is
+drawn after tree *t* has grown, so the two policies' forests diverge in their
+row samples too, from the first tree that grows a different number of nodes.
+**The comparison in §17.6 is therefore between two models, not between two
+spellings of one model** — which is why it is run on the full gate split at two
+`max_features` settings rather than on one configuration, and why a difference
+of a fraction of a point there would mean nothing.
+
+The known-constant mask for the children is the parent's plus the constants this
+node actually drew — *drawn*, not all of them, because scikit-learn only learns
+about features it visited, and that partial knowledge is part of the rule:
+
+```
+known_child = min(known + mask * (1 - nonconst), 1.0)
+```
+
+It rides on the frontier entry next to the histogram, `ncol` doubles a node —
+432 bytes at covertype's 54 features, against the 331 KB histogram already there
+([K84]), so it is not what decides the grow's memory.
+
+### 17.5 What this does not touch
+
+The draw is per NODE and only a forest sets it ([K63]), so a booster's
+`colsample` and a single decision tree are unaffected by construction: `featK_`
+is null for both, and the whole computation is skipped. A node that is a leaf
+for depth or `min_samples_leaf` never scans, never draws, and passes its parent's
+known set through unchanged.
+
+### 17.6 The measurement, and what it decided
+
+The rule is implemented behind `TreeGrower.set_constant_retry` and the forest
+parameter `constant_retry`, and it was made switchable before it was made
+default-on, because §16.6's lesson is that the plausible version of this change
+was the wrong one. The gate is `samples/bkit/gate_covertype.b`'s own split —
+50,000 rows, 40,001/9,999 stratified, 25 estimators of depth 30, every number
+read back from a **reloaded** `.btsd` — at both `max_features` settings, which
+is the configuration §16.3's gap was measured on and the only one large enough
+to resolve a point of accuracy.
+
+| `max_features` | `constant_retry` | accuracy | nodes | fit |
+|---|---|---|---|---|
+| `"sqrt"` (7 of 54) | false | 83.5884% | 305,111 | 124.7 s |
+| `"sqrt"` (7 of 54) | **true** | **87.6688%** | 505,877 | 291.0 s |
+| 0.6 (32 of 54) | false | **88.5689%** | 429,441 | 190.4 s |
+| 0.6 (32 of 54) | true | 88.4388% | 388,675 | 304.5 s |
+
+**The hypothesis was right, and right in the shape §16.3 predicted.** Both
+`false` rows reproduce the numbers this document already published, to four
+decimal places (83.59% and 88.5689%), which is what makes the other two
+readable. Where the draw is narrow the rule is worth **+4.08 points**; where it
+is wide it is worth −0.13, which is inside the noise of two models that do not
+share a bootstrap (§17.4). A gap that is large at 7 features of 54 and gone at
+32 is exactly what "a constant feature does not consume a draw slot" predicts,
+and nothing else on §16.3's list of rejected hypotheses predicts it at all.
+
+**It is on by default**, because `"sqrt"` is the classifiers' default here and in
+scikit-learn, so the default path is the one that gains four points. Against the
+matched scikit-learn forest the position inverts: at `"sqrt"` bkit was 2.9 points
+**behind** at 83.59% and is now **1.2 ahead**, 87.67% against 86.47%.
+
+**What it costs, said plainly.** 2.3x the fit at `"sqrt"` and 1.6x at 0.6 — the
+rule grows the trees it was always meant to grow (505,877 nodes against 305,111)
+and adds about 86 µs a node for the constancy test. At a wide draw that buys
+nothing, so a caller who has tuned `max_features` up should pass
+`constant_retry: false`. The default is deliberately **not** adaptive on the
+draw width: a guard of the form "not worth it below N" is the defect numba [N44]
+was in this same change, and scikit-learn applies the rule unconditionally too.
+
+**And the 0.6 rationale weakens.** The gate chose 0.6 because `"sqrt"` was
+"simply worse" — 83.6% against 88.6%, five points. With the rule it is 87.67%
+against 88.44%, **0.8 points**, for a third fewer nodes. 0.6 is still the better
+number and the gate keeps it, but the reason is now a preference rather than a
+rout.

@@ -962,7 +962,14 @@ def _forestDefaults() {
         "min_child_weight": 0.0,
         "max_features":     null,    // set per task by the subclass
         "bootstrap":        true,
-        "max_leaves":       null     // leaf-wise growth, inside the shared grower
+        "max_leaves":       null,    // leaf-wise growth, inside the shared grower
+        // §17's constant-feature draw ([K91]), ON by default because that is
+        // what scikit-learn does and what measured better on covertype. It is a
+        // parameter rather than unconditional behaviour for one reason: the
+        // roadmap's standing rule is that the draw is not changed without
+        // re-running gate_covertype.b, and a measurement you cannot re-run is
+        // an anecdote. false restores the plain draw of §16.3.
+        "constant_retry":   true
     };
 }
 
@@ -1024,6 +1031,10 @@ class _ForestBase extends Estimator {
         if (type($p.bootstrap) != "bool") {
             throw this.name_ + ": bootstrap must be true or false, got "
                   + str($p.bootstrap);
+        }
+        if (type($p.constant_retry) != "bool") {
+            throw this.name_ + ": constant_retry must be true or false, got "
+                  + str($p.constant_retry);
         }
         return null;
     }
@@ -1112,6 +1123,9 @@ class _ForestBase extends Estimator {
         $G.reset_importance();
         $G.set_random_cuts(this._randomCuts());
         $G.set_max_leaves(this.params_.max_leaves);
+        // Only a forest sets this, because only a forest draws per node ([K63]):
+        // the booster's colsample is a per-tree mask and never reaches it.
+        $G.set_constant_retry(this.params_.constant_retry);
 
         // Out-of-bag coverage, counted while the samples are drawn. A row that
         // no tree left out cannot be scored out of bag, and a caller who asks

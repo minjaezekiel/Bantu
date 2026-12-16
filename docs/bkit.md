@@ -462,6 +462,24 @@ Three things a forest here does on purpose:
 - **Each tree draws from one seeded stream in tree order**, so fitting 10 trees
   and then 20 gives the same first 10. A per-tree seed derived from
   `n_estimators` would look reproducible until `n_estimators` changed.
+- **A constant feature does not consume a draw slot** (`constant_retry`, default
+  `true`). A feature that cannot split — every row of this node in one bin —
+  wastes one of the `max_features` candidates, and a node whose whole draw is
+  constant becomes a leaf with nothing learned. scikit-learn's splitter avoids
+  both: a feature found constant at an ancestor leaves the draw for good, and a
+  draw of nothing but constants is extended until one splittable feature appears
+  (just one — the shortfall below `max_features` is deliberate, and removing it
+  entirely measures *worse*). It costs about 86 us a node and it is worth far
+  more than that where the draw is narrow:
+
+  | covertype, 50,000 rows, 25 estimators, depth 30 | `constant_retry` false | true |
+  |---|---|---|
+  | `max_features` `"sqrt"` (7 of 54) | 83.5884% | **87.6688%** |
+  | `max_features` 0.6 (32 of 54) | **88.5689%** | 88.4388% |
+
+  Where the draw is wide the rule has nothing to correct and costs 1.6x the fit
+  for it, so set it `false` if you have tuned `max_features` up. Nothing else in
+  the package reads it: only a forest draws per node.
 
 `n_in_bag()` reports how many rows were left out of at least one bootstrap: a
 row that no tree left out cannot be scored out of bag, and a caller who asks

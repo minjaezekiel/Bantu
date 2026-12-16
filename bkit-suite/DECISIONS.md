@@ -2323,7 +2323,7 @@ Recorded with them, from the same battery:
   iteration well conditioned. The fixture is correct and the count is recorded
   rather than padded.
 - **numba has no triangular solve.** Its architecture doc listed one; it does
-  not exist (numba N42). The quadratic form therefore goes through `nd_solve` on
+  not exist (numba N43). The quadratic form therefore goes through `nd_solve` on
   the triangular factor: more flops than back-substitution, exact to the same
   precision, and still never forming the inverse — which is the property that
   matters. A triangular-solve kernel would make this cheaper and change no
@@ -3183,3 +3183,69 @@ requiring a verdict from a program that checks nothing is a verdict nobody
 earned. And a dataset-dependent block carries `// NEEDS-DATASETS` and is skipped
 *loudly* when the data is absent, on the same condition as the gate it mirrors —
 a silent skip is how a suite reports green for work it never did.
+---
+
+### K91 — the constant-feature draw, and the 8.4x the fix was hiding
+
+§16.6 left `max_features` open with a hypothesis: scikit-learn's forest is 2.9
+points ahead at `"sqrt"` and 0.1 behind at 0.6 on an identical covertype split,
+and a gap that closes as the draw widens is what you would see if **a constant
+feature did not consume a draw slot**. Closing it needed three things that the
+roadmap named and one that it did not.
+
+**1. The rule is weaker than the one §16.6 measured.** `BestSplitter.node_split`
+loops while
+
+```
+f_i > n_total_constants and (n_visited_features < max_features
+     or n_visited_features <= n_found_constants + n_drawn_constants)
+```
+
+The second clause is true exactly while *every* feature visited so far was
+constant, so the loop runs past `max_features` only until the first splittable
+feature appears. The guarantee is **at least one**, not `max_features`. §16.6
+implemented and rejected "draw only among features that can split", which
+always yields `max_features` usable candidates — strictly stronger, and the
+shortfall it removes is regularisation: the tree grew from 1,277 to 1,400 leaves
+and the forest lost a point. That measurement refutes an overshoot of the
+hypothesis, not the hypothesis.
+
+**2. Constancy is already in the histogram.** `tree_hist` returns
+`[features, bins, 3]` and every feature's bins sum to the node's row count, so a
+feature is constant here exactly when one bin holds all of its rows. No second
+pass over X, and the NaN bin counts — a feature whose only variation is
+missing-vs-present has a cut the scan can make.
+
+**3. There is no retry loop.** A literal one would draw, test and draw again,
+consuming a data-dependent number of random values and breaking [C4]. The same
+answer comes from **one** draw of `n_features` uniforms, because a retry in a
+fixed random order is a longer prefix of that order: rank the draw, find the
+lowest rank among the splittable features, and the limit is `max_features` or
+that rank plus one, whichever is larger. Known constants are pushed to the back
+of the permutation by adding 2 to their uniforms. One `random(ncol)` a node
+under either policy, so the stream never becomes data-dependent and [C4] holds
+for both. It does **not** make the two forests seed-matched: a policy that grows
+more nodes consumes more of the stream, and the next tree's bootstrap is drawn
+after it, so the models diverge in their row samples as well. §17.6 compares two
+models, which is why it is measured at two `max_features` settings on the full
+gate split instead of on one configuration.
+
+**4. And the fix looked 5.9x too slow, which was not the fix's fault.** The
+first measurement had the right accuracy and a fit of 34.3 s against 5.8 s. The
+cause was `nd_sum` refusing its fused path when the innermost remaining axis is
+narrower than 8 — and bkit's histogram is 3 wide. That is numba [N44], an 8.4x
+defect on every array of that shape, and it had been sitting under this package
+since D3c. Then `nd_take` turned out to cost 160 us on that histogram however
+little it gathers, so the constancy test was rewritten to use one
+`nd_count_nonzero` over all three channels and pick the count channel with a
+mask-and-sum — 269 to 86 us a node — and `nd_take` itself was fixed in numba
+([N45]). The fit went 34.3 -> 15.9 -> 11.2 s with the node count and the
+accuracy unchanged at every step, which is how you know the three changes were
+all performance and none of them behaviour.
+
+**The parameter exists for the measurement.** `constant_retry` is a forest
+parameter, default true, and scikit-learn has no such switch. It is here because
+the roadmap's standing rule is that the draw is not changed without re-running
+`gate_covertype.b`, and a measurement nobody can re-run is an anecdote:
+`BKIT_COV_MF` and `BKIT_CONST_RETRY` on that gate reproduce all four rows of the
+table in §17.6.

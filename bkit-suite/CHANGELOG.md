@@ -1160,7 +1160,7 @@ Machine: 12 hardware threads, f64, numba's default 1 thread.
   refuses — `inv` and `slogdet`, the one place in this package where forming an
   inverse is correct. Worst difference: **5.7e-14**.
 - **[design]** numba has **no triangular solve** — its architecture doc listed
-  one and it does not exist (numba N42) — so the quadratic form uses `nd_solve`
+  one and it does not exist (numba N43) — so the quadratic form uses `nd_solve`
   on the triangular factor: more flops than back-substitution, the same
   precision, and still no inverse, which is the property that matters.
 - **[design]** `N_k` is **floored at 1e-300, not guarded**. A component that
@@ -1978,3 +1978,63 @@ number from a reloaded model. What K12 found is the argument for its own
 existence: **1,749 unit assertions all passed while the library could not finish
 a job on real data** — four of the five defects were found by a sample reaching
 for an accessor the tests had never called.
+
+---
+
+## Phase K13 — the constant-feature draw ([K91])
+
+K12 closed with four open items. The first was the only one that was *work*
+rather than a recorded finding, and this phase closes it.
+
+- **[feature]** A constant feature no longer consumes a `max_features` slot.
+  `TreeGrower.set_constant_retry` plus the forest parameter `constant_retry`
+  (default **true**) implement scikit-learn's two behaviours: a feature found
+  constant at an ancestor leaves the draw for good, and a draw of nothing but
+  constants is extended until **one** splittable feature appears — one, not
+  `max_features`, because the shortfall is regularisation and removing it
+  entirely is the rule §16.6 measured and rejected.
+- **[design]** No retry loop. A loop would consume a data-dependent number of
+  random values and break [C4]; the same answer is a longer *prefix* of one
+  permutation, so the draw is still exactly one `random(ncol)` a node. Known
+  constants leave the draw by having 2 added to their uniforms, which sorts them
+  past anything a fresh uniform can be.
+- **[design]** Constancy is read off the node's own histogram — every feature's
+  bins sum to the node's row count, so one bin holding all the rows *is*
+  constancy. X is never re-read.
+
+| covertype, 50,000 rows, 25 estimators, depth 30 | `constant_retry` false | true |
+|---|---|---|
+| `max_features` `"sqrt"` (7 of 54) | 83.5884% | **87.6688%** |
+| `max_features` 0.6 (32 of 54) | **88.5689%** | 88.4388% |
+
+  Both `false` cells reproduce K12's published numbers to four decimal places.
+  **+4.08 points** where the draw is narrow — the classifiers' default — and
+  −0.13 where it is wide. Against the matched scikit-learn forest at `"sqrt"`,
+  bkit moves from 2.9 points behind to **1.2 ahead**. Cost: 2.3x the fit at
+  `"sqrt"`, 1.6x at 0.6, which is the bigger trees the rule was always meant to
+  grow plus ~86 µs a node for the constancy test.
+
+- **[perf]** Two numba defects the measurement exposed, both fixed at root
+  rather than worked around in Bantu. The first fit looked **5.9x** too slow and
+  the new code was not the cause: [N44], an axis reduction refusing its fused
+  path when the innermost remaining axis is narrower than 8 — and a histogram's
+  count channel is 3 wide (**8.4x**). Then [N45], `nd_take` costing 165 µs on
+  that histogram however little it gathers (**8.9x**, and **10.8x** on an MNIST
+  minibatch). The fit went 34.3 → 15.9 → 11.2 s on the calibration case with the
+  node count and the accuracy unchanged at every step, which is how you know all
+  three changes were performance and none of them behaviour.
+- **[test]** `tests/bkit_tree_test.b` 232 → **251 assertions**; the suite 1,820 →
+  **1,839**, all green. The fixture that separates the policies is 20 features of
+  which one carries the signal: with `max_features` 1 the plain draw splits the
+  root on 1 seed in 20 and the constant-aware draw on 20 of 20. Also asserted:
+  a node with nothing splittable stays a leaf under both (scikit-learn's
+  termination guard), known constants are never drawn, the children inherit
+  exactly the constants their parent *drew*, and a node past `max_depth` learns
+  nothing because it drew nothing.
+- **[test]** `samples/bkit/gate_covertype.b` takes `BKIT_COV_MF` and
+  `BKIT_CONST_RETRY`, so the four rows above are re-runnable rather than quoted.
+  The roadmap's standing rule is that the draw is not changed without re-running
+  that gate, and a measurement nobody can re-run is an anecdote.
+- **[docs]** Architecture §17 (six subsections) and [K91]. §16.3's table is
+  labelled as the BEFORE, since its first conclusion no longer holds: `"sqrt"`
+  was "simply worse" by five points and is now worse by 0.8.

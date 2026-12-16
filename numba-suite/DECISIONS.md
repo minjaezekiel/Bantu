@@ -1015,7 +1015,7 @@ by mutation and neither by review.
 
 ---
 
-### N42 — the architecture doc claimed four builtins that were never implemented
+### N43 — the architecture doc claimed four builtins that were never implemented
 
 Found from bkit, not from numba. K9's Gaussian mixture wants
 `(x−μ)ᵀ Σ⁻¹ (x−μ)` without forming `Σ⁻¹`, which is a triangular solve against
@@ -1056,3 +1056,103 @@ The doc row is corrected, with the four names called out rather than quietly
 deleted: a surface that *shrank* in a document is worth a sentence, because
 anyone who read the old row and wrote code against it deserves to find out why
 it does not bind.
+---
+
+### N44 — a guard that bought back the 27x asymmetry it was there to remove
+
+[N37] inverted the loops for strided-axis reductions and measured 13–17x. It
+shipped with a width guard: the fused path only ran when the innermost
+*remaining* axis was 8 wide or more, on the argument that a narrower one had
+"not enough width to pay for the tiling". That argument compares the tiling
+against nothing. The thing it falls back to is the one-output-at-a-time loop
+that [N37] exists to replace, so the guard did not avoid a cost — it reinstated
+a 27x asymmetry for every array whose innermost axis is narrow.
+
+Found from bkit, which is where numba's defects keep coming from. bkit's
+histogram is `[features, bins, 3]` and its new constant-feature draw (bkit
+[K91]) reduces it over the bin axis once a node, so the innermost remaining axis
+is **3** and every one of those reductions took the fallback. A 7-million-node
+forest fit looked 5.9x slower than it should, and the new code was not the cause.
+
+Measured on this machine, `[R, 257, W]` f64 reduced over axis 1, ~41,600
+elements at every width, 400 reps:
+
+| innermost width W | 1 | 2 | 3 | 4 | 7 | 8 | 12 |
+|---|---|---|---|---|---|---|---|
+| before | 272 | 275 | 275 | 272 | 272 | **32** | 30 |
+| after | 30 | 42 | 37 | 35 | 32 | 32 | 30 |
+
+An **8.4x step at exactly the old threshold**, and nothing below it that the
+fused path handles worse — a tile is `min(W, kOuterTile)` wide, so a tile of 3
+is still one pass over the input in memory order against one pass *per output*.
+The constant was replaced by `kFusedMinWidth = 1`, named rather than inline,
+with the measurement next to it.
+
+**The dangerous part was not the constant, it was the test.** The strided-axis
+battery reached the old path *through that guard* — "a narrow column slice of
+the same array takes the old path while the full array takes the new one" —
+so lowering it would have left 42 assertions passing and none of them comparing
+two code paths: [K89]'s tautology, arrived at by editing a header file instead
+of a test. The probe is now **structural**: a step-2 column slice has a strided
+innermost remaining axis, which cannot be fused whatever a threshold says, so
+generic and fused are reachable side by side at W = 1 as well as W = 9. 46 new
+assertions cover every width from 1 to 9 for sum, mean, min, max and
+count_nonzero; the suite went 125 → 171.
+
+Bit-identity was checked the only way that settles it: the **old binary against
+the new one**, same script, 155,655 f64 results over 9 widths and 11 reductions
+written as raw bytes and compared with `cmp`. Zero differences.
+
+The lesson generalises past this constant: **a fast path's guard must be
+measured against the path it falls back to, not against zero.** Every threshold
+of the form "not worth it below N" is an unproven claim that the alternative is
+cheaper, and here the alternative was 8x more expensive.
+---
+
+### N45 — the gather was the only one of the pair that was never optimised
+
+`nd_take` is the kernel a training step calls most after GEMM: a minibatch is
+`nd_take(X, batch)` and an embedding lookup is `nd_take(table, ids)`. Its
+inverse, `nd_index_add`, already had a typed contiguous-slab fast path written
+for exactly the embedding-gradient shape. `nd_take` had none of it, and nobody
+noticed because the two live forty lines apart in the same file and only one of
+them had ever been measured.
+
+Three separate defects, found by benchmarking bkit's histogram gather:
+
+1. **The loop nest was inverted.** The index loop was *innermost*, so gathering
+   rows off a C-contiguous table read down a column: consecutive reads 784
+   doubles apart, every one its own cache line. Indices belong outside and the
+   remaining axes inside — which is the order `nd_index_add` already scatters in.
+2. **The innermost remaining axis went through `nditer` one element at a time**,
+   a lambda call and a position vector per element. It is now an explicit
+   strided loop, and a `memcpy` when both sides of it are contiguous, which is
+   precisely the row-gather case.
+3. **The copy went through `getAsDouble`/`setFromDouble`** — a dtype switch, a
+   widen to double and a narrow back, per element, between two arrays whose
+   dtype is identical *by construction* (`out` is made with `a->dtype`).
+
+It also walked the output's lanes into a heap vector to pair them with the
+input's — one `push_back` per lane, 13,878 of them for a `[54, 257, 3]` axis-2
+gather, plus two more vectors inside each `forEachLane`. One odometer over both
+arrays' strides gives both bases.
+
+Measured, same machine, same script, old binary against new:
+
+| gather | before | after | |
+|---|---|---|---|
+| channel 2 of a `[54, 257, 3]` histogram (bkit, once a node) | 165.5 µs | 18.5 µs | **8.9x** |
+| 128 rows x 128 of a 50,000-row table (an embedding lookup) | 80 µs | 14 µs | **5.7x** |
+| 1024 x 784 of a 60,000 x 784 matrix (an MNIST minibatch) | 10,570 µs | 980 µs | **10.8x** |
+
+The last row is 1.22 ns an element, or 6.5 GB/s for a random-row gather, which
+is the same order as the reduction path's 12.46 GB/s on a sequential stream.
+All 19 numba suites are green, and `nd_sort`/`nd_argsort` were re-measured
+best-of-seven, paired and alternating, to confirm the shared translation unit
+did not shift: equal within `clock()`'s millisecond resolution.
+
+**The lesson is the pairing.** An operation and its adjoint get written
+together, tested together — `numba_index_add_test.b` asserts the adjoint
+identity between these two — and then optimised one at a time. A test that
+checks `take` against `index_add` passes at any speed. Whenever one half of a
+pair is made fast, the other half is now a thing to go and measure.

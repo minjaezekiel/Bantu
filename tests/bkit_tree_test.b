@@ -1446,6 +1446,180 @@ print("        live after the grow: " + str(nd_live_bytes() / 1048576.0)
 } catch ($e) { section_threw("tier 4: the grower releases what it has finished with", $e); }
 
 print("");
+print("== the constant-feature draw (K91, §17) ==");
+try {
+// THE FIXTURE THAT SEPARATES THE TWO POLICIES. Twenty features, of which one
+// carries the whole signal and nineteen are globally constant. With
+// max_features = 1 the plain rule draws one column of twenty and makes a leaf
+// of the root unless it happened to draw the informative one -- 5% of seeds.
+// scikit-learn's rule (§17.1) extends a draw of nothing but constants to the
+// first splittable feature, so the root splits on EVERY seed. The 19 constant
+// columns are what covertype's 44 binary indicators look like inside a deep
+// node, which is why this fixture and not a random one.
+$k91n = 40;
+$k91f = 20;
+$k91rows = [];
+$k91y = [];
+$k91i = 0;
+while ($k91i < $k91n) {
+    $k91row = [1.0 * $k91i];
+    $k91j = 1;
+    while ($k91j < $k91f) { append($k91row, 0.0); $k91j = $k91j + 1; }
+    append($k91rows, $k91row);
+    // A step, so the signal is in feature 0 and a split on it is a real gain.
+    if ($k91i < $k91n / 2) { append($k91y, 0.0 - 1.0); }
+    if ($k91i >= $k91n / 2) { append($k91y, 1.0); }
+    $k91i = $k91i + 1;
+}
+$k91X = np.array($k91rows, "f64");
+$k91B = tree_bin($k91X, 64);
+$k91g = np.multiply(np.array($k91y, "f64"), 0.0 - 1.0, null);
+$k91h = np.ones([$k91n], "f64");
+
+def k91_splits($retry, $seed) {
+    $G = tree.TreeGrower(3, 1, 64, 0.0, 0.0, 0.0);
+    $G.known_features($k91f);
+    $G.set_features_per_split(1);
+    $G.set_constant_retry($retry);
+    np.seed($seed);
+    return np.shape($G.grow($k91B, $k91g, $k91h, null))[0];
+}
+$k91onSplit = 0;
+$k91offSplit = 0;
+$k91s = 0;
+while ($k91s < 20) {
+    if (k91_splits(true,  1000 + $k91s) > 1) { $k91onSplit = $k91onSplit + 1; }
+    if (k91_splits(false, 1000 + $k91s) > 1) { $k91offSplit = $k91offSplit + 1; }
+    $k91s = $k91s + 1;
+}
+eq($k91onSplit, 20,
+   "with the retry on, a draw of nothing but constants still splits: 20 seeds "
+   + "of 20");
+ok($k91offSplit < 20,
+   "with it off, the same draws make a leaf of the root -- " + str($k91offSplit)
+   + " of 20 seeds found the one informative column");
+ok($k91onSplit > $k91offSplit,
+   "which is the gap §16.3 predicted from the draw size, in a fixture small "
+   + "enough to count by hand");
+
+// EVERY feature constant must still be a leaf under both policies -- that is
+// scikit-learn's f_i > n_total_constants guard (§17.1), and without it the
+// extension would run off the end of the permutation looking for a feature
+// that does not exist.
+$k91flat = np.zeros([$k91n, $k91f], "f64");
+$k91Bf = tree_bin($k91flat, 64);
+def k91_flat($retry) {
+    $G = tree.TreeGrower(3, 1, 64, 0.0, 0.0, 0.0);
+    $G.known_features($k91f);
+    $G.set_features_per_split(1);
+    $G.set_constant_retry($retry);
+    np.seed(5);
+    return np.shape($G.grow($k91Bf, $k91g, $k91h, null));
+}
+eq(k91_flat(true),  [1, 7], "a node with NO splittable feature is a leaf, retry on");
+eq(k91_flat(false), [1, 7], "and a leaf with it off: the policy cannot invent a cut");
+
+// Reproducible from the seed alone, under the new policy too ([C4]). The draw
+// consumes one random(ncol) per node either way (§17.4), so this holds for the
+// same reason it held before: nothing about the stream depends on the data.
+np.seed(77);
+$k91a = k91_splits(true, 31337);
+$k91b = k91_splits(true, 31337);
+eq($k91a, $k91b, "the same seed grows the same tree with the retry on");
+
+// _binsUsed, against a count done by hand. Feature 0 takes 40 distinct values
+// and bins into many; feature 1 is one value in one bin. This is the whole
+// constancy test (§17.3), so it is checked directly rather than inferred from a
+// tree that happens to come out right.
+$k91G = tree.TreeGrower(3, 1, 64, 0.0, 0.0, 0.0);
+$k91G.known_features($k91f);
+$k91hist = tree_hist($k91B, $k91g, $k91h, null);
+$k91used = $k91G._binsUsed($k91hist, $k91f);
+ok(np.get($k91used, [0]) >= 2.0,
+   "_binsUsed: the informative feature puts rows in two bins or more");
+eq(np.get($k91used, [1]), 1, "and a constant feature in exactly one");
+eq(np.get(np.sum(np.astype(np.greater_equal($k91used, 2.0, null), "f64"),
+                 null, false), []),
+   1, "so exactly one of the twenty columns reads as non-constant");
+
+// KNOWN CONSTANTS LEAVE THE DRAW (§17.4's +2 trick), tested white-box on
+// _evalNode because the effect is on WHICH features are considered and not on
+// which one wins -- a constant feature could never win a split under either
+// policy, so a grown tree cannot show the difference.
+$k91vary = [];
+$k91i = 0;
+while ($k91i < $k91n) {
+    $k91row = [];
+    $k91j = 0;
+    while ($k91j < $k91f) {
+        // Columns 0..9 vary, 10..19 are constant.
+        if ($k91j < 10) { append($k91row, 1.0 * (($k91i + $k91j) % 7)); }
+        if ($k91j >= 10) { append($k91row, 3.0); }
+        $k91j = $k91j + 1;
+    }
+    append($k91vary, $k91row);
+    $k91i = $k91i + 1;
+}
+$k91Bv = tree_bin(np.array($k91vary, "f64"), 64);
+$k91Gv = tree.TreeGrower(3, 1, 64, 0.0, 0.0, 0.0);
+$k91Gv.known_features($k91f);
+$k91Gv.set_features_per_split(5);
+$k91Gv.set_constant_retry(true);
+// Ten features declared known-constant up front: the draw must land entirely in
+// the other ten, because five is fewer than ten and the extension never fires.
+$k91known = np.array([0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,
+                      1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0], "f64");
+np.seed(11);
+$k91ev = $k91Gv._evalNode($k91Bv, $k91g, $k91h, null, 0, null, $k91f, null,
+                          $k91known);
+$k91sel = np.reshape($k91Gv.featMask_, [$k91f]);
+eq(np.get(np.sum(np.multiply($k91sel, $k91known, null), null, false), []), 0,
+   "a known-constant feature is never drawn: zero of the ten selected");
+eq(np.get(np.sum($k91sel, null, false), []), 5,
+   "and the draw is still exactly max_features wide");
+// The known set handed to the children is the parent's plus the constants THIS
+// node drew -- drawn, not all of them (§17.4). With every constant already
+// known and none drawable, it comes back unchanged.
+eq(nd_tobytes($k91ev[6]), nd_tobytes($k91known),
+   "the children inherit the parent's known set, unchanged when its draw found "
+   + "no new constant");
+// And with nothing known, the draw DOES find constants, which the children
+// then inherit: whatever it drew from columns 10..19.
+np.seed(11);
+$k91ev2 = $k91Gv._evalNode($k91Bv, $k91g, $k91h, null, 0, null, $k91f, null,
+                           null);
+$k91sel2 = np.reshape($k91Gv.featMask_, [$k91f]);
+$k91const = np.array([0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,
+                      1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0], "f64");
+eq(nd_tobytes($k91ev2[6]),
+   nd_tobytes(np.multiply($k91sel2, $k91const, null)),
+   "and with nothing known it learns exactly the constants it drew, no more");
+ok(np.sum($k91ev2[6], null, false) > 0.0,
+   "which on this fixture is at least one of the ten constant columns");
+
+// A node that never scans learns nothing, because it drew nothing: the known
+// set passes straight through. max_depth 0 makes the root such a node.
+$k91Gz = tree.TreeGrower(1, 1, 64, 0.0, 0.0, 0.0);
+$k91Gz.known_features($k91f);
+$k91Gz.set_features_per_split(5);
+$k91Gz.set_constant_retry(true);
+$k91evz = $k91Gz._evalNode($k91Bv, $k91g, $k91h, null, 1, null, $k91f, null,
+                           $k91known);
+eq(nd_tobytes($k91evz[6]), nd_tobytes($k91known),
+   "a node past max_depth passes its parent's known set through untouched");
+
+// The switch itself, validated like every other one ([K68]).
+raises(def() { return $k91Gv.set_constant_retry(1); },
+       "set_constant_retry refuses a number: a policy switch is true or false");
+raises(def() { return $k91Gv.set_constant_retry("yes"); },
+       "and refuses a string");
+$k91Gv.set_constant_retry(null);
+ok(!$k91Gv.constRetry_, "null turns it off, like every other null in a setter");
+$k91Gv.set_constant_retry(true);
+ok($k91Gv.constRetry_, "and true turns it back on");
+} catch ($e) { section_threw("the constant-feature draw (K91)", $e); }
+
+print("");
 print("========================================");
 print("  PASS: " + str($R.pass) + "   FAIL: " + str($R.fail));
 print("========================================");

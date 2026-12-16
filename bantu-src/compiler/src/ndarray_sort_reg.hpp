@@ -6,6 +6,7 @@
  * docs/numba-architecture.md §4.10-4.11.
  */
 
+#include <cstring>
 #include "ndarray_reduce.hpp"
 #include "ndarray_api.hpp"
 
@@ -354,15 +355,79 @@ inline void registerSorting(const DefineFn& define) {
         if (out->size() == 0) return wrap(out);
 
         const NdArray& A = *a; NdArray& O = *out;
-        std::vector<size_t> lanePos;
-        forEachLane(O, axis, [&](size_t b, size_t, ptrdiff_t) { lanePos.push_back(b); });
-        size_t li = 0;
-        const ptrdiff_t ost = O.strides[axis];
-        forEachLane(A, axis, [&](size_t base, size_t, ptrdiff_t st) {
-            const size_t ob = lanePos[li++];
-            for (size_t i = 0; i < idx.size(); i++) {
-                const double x = getAsDouble(A, (size_t)((ptrdiff_t)base + idx[i] * st));
-                setFromDouble(O, (size_t)((ptrdiff_t)ob + (ptrdiff_t)i * ost), x);
+        if (A.buf == nullptr || A.buf->data == nullptr ||
+            O.buf == nullptr || O.buf->data == nullptr) return wrap(out);
+
+        // THE GATHER ON THE HOT SIDE OF EVERY TRAINING LOOP. A minibatch is
+        // `nd_take(X, batch)` and an embedding lookup is one too, so this is
+        // the kernel a training step calls most after GEMM. It had three
+        // separate problems, and its own inverse -- `nd_index_add`, forty lines
+        // below -- already avoided all three, which is how they survived.
+        //
+        //  1. THE LOOP NEST WAS INVERTED. The index loop was innermost, so a
+        //     row gather off a C-contiguous table read down a column: 1024
+        //     rows of a 60,000 x 784 matrix took 10.7 ms, 13.3 ns an element,
+        //     because consecutive reads were 784 doubles apart and every one
+        //     was its own cache line. Indices go OUTSIDE, remaining axes
+        //     inside, which is the order `nd_index_add` scatters in.
+        //  2. The innermost remaining axis went through `nditer` one element at
+        //     a time -- a lambda and a position vector per element. It is now
+        //     an explicit strided loop, and a `memcpy` when both sides of it
+        //     are contiguous, which is exactly the row-gather case.
+        //  3. The copy went through getAsDouble/setFromDouble: a dtype switch,
+        //     a widen to double and a narrow back, per element, between two
+        //     arrays whose dtype is the same BY CONSTRUCTION (`out` is made
+        //     with `a->dtype` twenty lines up). It is typed now.
+        //
+        // It also walked the output's lanes into a heap vector first (one
+        // push_back per lane, 13,878 of them for a [54, 257, 3] axis-2 gather)
+        // to pair them with the input's; one odometer over both arrays' strides
+        // gives both bases and the vector is gone.
+        std::vector<size_t>    outer;
+        std::vector<ptrdiff_t> astr, ostr;
+        for (size_t d = 0; d < A.ndim(); d++) {
+            if (d == axis) continue;
+            outer.push_back(A.shape[d]);
+            astr.push_back(A.strides[d]);
+            ostr.push_back(O.strides[d]);
+        }
+        const ptrdiff_t ast = A.strides[axis];
+        const ptrdiff_t osx = O.strides[axis];
+        const size_t    kk  = idx.size();
+        const ptrdiff_t* ip = idx.data();
+
+        // The innermost remaining axis is peeled off and run as a loop; what is
+        // left above it drives the odometer. `W == 0` means there is no
+        // remaining axis at all, i.e. one element per index.
+        const size_t    W   = outer.empty() ? 0 : outer.back();
+        const ptrdiff_t aW  = outer.empty() ? 0 : astr.back();
+        const ptrdiff_t oW  = outer.empty() ? 0 : ostr.back();
+        std::vector<size_t>    mid(outer.begin(),
+                                   outer.empty() ? outer.end() : outer.end() - 1);
+        std::vector<ptrdiff_t> amid(astr.begin(),
+                                    astr.empty() ? astr.end() : astr.end() - 1);
+        std::vector<ptrdiff_t> omid(ostr.begin(),
+                                    ostr.empty() ? ostr.end() : ostr.end() - 1);
+        const bool tight = (aW == 1 && oW == 1);
+
+        NB_DISPATCH_STORAGE(A.dtype, T, {
+            const T* src = static_cast<const T*>(A.buf->data);
+            T*       dst = static_cast<T*>(O.buf->data);
+            auto run = [&](ptrdiff_t ab, ptrdiff_t ob) {
+                if (W == 0) { dst[ob] = src[ab]; return; }
+                if (tight) std::memcpy(dst + ob, src + ab, W * sizeof(T));
+                else for (size_t w = 0; w < W; w++)
+                        dst[ob + (ptrdiff_t)w * oW] = src[ab + (ptrdiff_t)w * aW];
+            };
+            for (size_t i = 0; i < kk; i++) {
+                const ptrdiff_t ab = (ptrdiff_t)A.offset + ip[i] * ast;
+                const ptrdiff_t ob = (ptrdiff_t)O.offset + (ptrdiff_t)i * osx;
+                if (mid.empty()) run(ab, ob);
+                else nditer(mid, { amid, omid },
+                            { (size_t)ab, (size_t)ob },
+                            [&](const size_t* o) {
+                                run((ptrdiff_t)o[0], (ptrdiff_t)o[1]);
+                            });
             }
         });
         return wrap(out);

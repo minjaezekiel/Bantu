@@ -151,6 +151,17 @@ class _TreeBase extends Estimator {
         // alone ([C4]) and the kernel stays deterministic given its argument,
         // which is what makes it testable against a known vector ([K65]).
         this.randomCuts_ = false;
+        // The constant-feature draw of §17. false is the plain rule -- draw
+        // max_features and let a node whose draw holds nothing splittable
+        // become a leaf. true adds scikit-learn's two behaviours: a feature
+        // found constant at an ancestor leaves the draw for good, and a draw of
+        // nothing but constants extends to the first splittable feature
+        // ([K91]). Both consume ONE random(ncol) per node, so the two policies
+        // are differentially measurable on one seed.
+        this.constRetry_ = false;
+        // The count channel's picker, built once: multiplying a [features, 3]
+        // reduction by it and summing selects channel 2 without a gather.
+        this.chanN_ = np.reshape(np.array([0.0, 0.0, 1.0], "f64"), [1, 3]);
     }
 
     // The parameter checks, in ONE place so the constructor and set_params
@@ -333,13 +344,34 @@ class _TreeBase extends Estimator {
     // optimisation bolted on afterwards: the two conditions are exactly the
     // ones the depth-wise loop already tested before scanning, so skipping them
     // here keeps the work identical rather than adding any.
-    def _evalNode($B, $g, $h, $idx, $depth, $hist0, $ncol, $vbins) {
+    // How many bins each feature actually puts rows in, read off the node's own
+    // histogram ([K91], §17.3). Every feature's bins sum to the node's row
+    // count, so one bin means the feature is CONSTANT here and two or more
+    // means it has a cut to offer -- the NaN bin included, which is right,
+    // because missing-vs-present is a cut the scan can make. Three native calls
+    // on an array the node already built; X is never re-read.
+    def _binsUsed($hist, $ncol) {
+        // ONE native reduction, over all three channels at once, and the count
+        // channel picked out of the [features, 3] result by a mask-and-sum.
+        // The obvious spelling -- take the count channel, then reduce it -- is
+        // three times slower: nd_take costs 160 us on a [54, 257, 3] histogram
+        // whatever it gathers, against 51 us for the whole reduction, so
+        // reducing G and H as well and throwing them away is the cheap way
+        // round. Measured 269 -> 86 us a node ([K91]).
+        $c = np.astype(nd_count_nonzero($hist, 1, null), "f64");
+        return np.sum(np.multiply($c, this.chanN_, null), 1, false);
+    }
+
+    def _evalNode($B, $g, $h, $idx, $depth, $hist0, $ncol, $vbins, $known) {
         $hist = $hist0;
         if ($hist == null) { $hist = tree_hist($B, $g, $h, $idx); }
         $tot = this._totals($hist);
         $G = $tot[0];  $H = $tot[1];  $n = $tot[2];
         $bs   = null;
         $gain = 0.0 - 1.0;              // "this node cannot split"
+        // Passed through unchanged for a node that never scans: a leaf learns
+        // nothing about which features are constant, because it drew none.
+        $knownOut = $known;
         if ($depth < this.params_.max_depth
             && $n >= 2.0 * this.params_.min_samples_leaf) {
             // Redrawn per node when featK_ is set. Built with three native
@@ -347,11 +379,48 @@ class _TreeBase extends Estimator {
             // permutation, so "rank < k" selects k features without
             // replacement (K18's construction).
             if (this.featK_ != null) {
-                $rk = np.argsort(np.argsort(np.random([$ncol], 0.0, 1.0),
-                                            null), null);
-                this.featMask_ = np.reshape(
-                    np.astype(np.less($rk, this.featK_, null), "f64"),
-                    [$ncol, 1, 1]);
+                // ONE random(ncol) per node under either policy (§17.4). A
+                // literal retry loop would draw again per constant feature and
+                // make the stream depend on the data, which breaks [C4] and
+                // makes the two policies impossible to compare on one seed.
+                $u = np.random([$ncol], 0.0, 1.0);
+                if (this.constRetry_ && $known != null) {
+                    // A feature already known constant sorts to the back of the
+                    // permutation, which is how it leaves the draw: +2 is past
+                    // every value a fresh uniform can take.
+                    $u = np.add($u, np.multiply($known, 2.0, null), null);
+                }
+                $rk = np.astype(np.argsort(np.argsort($u, null), null), "f64");
+                $limit = 1.0 * this.featK_;
+                if (this.constRetry_) {
+                    $BIG  = 1.0e9;          // past any rank, so "none found"
+                    $nzb  = this._binsUsed($hist, $ncol);
+                    $nc   = np.astype(np.greater_equal($nzb, 2.0, null), "f64");
+                    $cst  = np.astype(np.less($nzb, 2.0, null), "f64");
+                    // The first splittable feature in draw order. If it is
+                    // inside the first k the draw is the ordinary one; if it is
+                    // not, the prefix extends to exactly it and stops -- the
+                    // guarantee is one splittable feature, not k of them
+                    // (§17.2). If there is none, limit stays k and the node
+                    // becomes a leaf, which is the termination guard.
+                    $rmin = np.get(np.min(np.where(np.greater($nc, 0.0, null),
+                                                   $rk, $BIG), null, false), []);
+                    if ($rmin >= $limit && $rmin < $BIG) { $limit = $rmin + 1.0; }
+                    $sel = np.astype(np.less($rk, $limit, null), "f64");
+                    // DRAWN constants only. scikit-learn learns about a feature
+                    // by visiting it, and that partial knowledge is part of the
+                    // rule: marking every constant here would be the stronger
+                    // rule §16.6 measured and rejected.
+                    $kc = np.multiply($sel, $cst, null);
+                    if ($known != null) { $kc = np.add($kc, $known, null); }
+                    $knownOut = np.minimum($kc, 1.0, null);
+                    this.featMask_ = np.reshape($sel, [$ncol, 1, 1]);
+                }
+                if (!this.constRetry_) {
+                    this.featMask_ = np.reshape(
+                        np.astype(np.less($rk, $limit, null), "f64"),
+                        [$ncol, 1, 1]);
+                }
             }
             $scan = $hist;
             if (this.featMask_ != null) {
@@ -385,7 +454,7 @@ class _TreeBase extends Estimator {
                 $gain = np.get($bs, [2]);
             }
         }
-        return [$hist, $G, $H, $n, $bs, $gain];
+        return [$hist, $G, $H, $n, $bs, $gain, $knownOut];
     }
 
     // Grows one tree over (g, h) and returns the [n_nodes, 7] node array.
@@ -433,8 +502,11 @@ class _TreeBase extends Estimator {
         // forest passes a BOOTSTRAP sample -- an index array with repeats, which
         // tree_hist counts once per occurrence, i.e. bootstrap semantics with no
         // kernel change (§8.5).
+        // The root knows nothing is constant yet -- null, not a zero mask, so a
+        // grow with the policy off allocates nothing per node for it.
         append($pend,  [$rootIdx, 0, 0,
-                        this._evalNode($B, $g, $h, $rootIdx, 0, null, $ncol, $vbins)]);
+                        this._evalNode($B, $g, $h, $rootIdx, 0, null, $ncol,
+                                       $vbins, null)]);
         $qi = 0;
         $maxDepth = 0;
         $leaves = 0;
@@ -575,12 +647,18 @@ class _TreeBase extends Estimator {
                         // the frontier by gain. Depth-wise does exactly the same
                         // evaluations in the same order; it just never consults
                         // the ranking.
+                        // Both children inherit THIS node's known-constant
+                        // set, which is the parent's plus whatever its own draw
+                        // found constant ([K91]): a feature constant in a node
+                        // is constant in both of its children, so the knowledge
+                        // is sound in either direction.
+                        $kOut = $ev[6];
                         append($pend, [$L, $depth + 1, $li,
                                        this._evalNode($B, $g, $h, $L, $depth + 1,
-                                                      $hL, $ncol, $vbins)]);
+                                                      $hL, $ncol, $vbins, $kOut)]);
                         append($pend, [$R, $depth + 1, $ri,
                                        this._evalNode($B, $g, $h, $R, $depth + 1,
-                                                      $hR, $ncol, $vbins)]);
+                                                      $hR, $ncol, $vbins, $kOut)]);
                     }
             }
         }
@@ -1040,6 +1118,20 @@ class _TreeGrower extends _TreeBase {
                   + str($on);
         }
         this.randomCuts_ = $on;
+        return null;
+    }
+
+    // §17's switch. It changes the FEATURE draw and nothing else: no extra
+    // random values are drawn, no guard moves, and with featK_ null -- a
+    // booster, or a tree that considers every feature -- it does nothing at
+    // all, because there is no per-node draw to correct.
+    def set_constant_retry($on) {
+        if ($on == null) { this.constRetry_ = false; return null; }
+        if (type($on) != "bool") {
+            throw "TreeGrower.set_constant_retry: expected true or false, got "
+                  + str($on);
+        }
+        this.constRetry_ = $on;
         return null;
     }
 
