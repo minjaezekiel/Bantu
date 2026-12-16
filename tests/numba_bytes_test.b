@@ -24,6 +24,10 @@ def eq($got, $want, $name) {
         print("          want: " + str($want));
     }
 }
+def ok($cond, $name) {
+    if ($cond) { $R.p = $R.p + 1; }
+    else { $R.f = $R.f + 1; print("  FAIL  " + $name); }
+}
 def throws($fn, $name) {
     $caught = false;
     try { $fn(); } catch ($e) { $caught = true; }
@@ -57,7 +61,19 @@ eq(nd_to_list(nd_frombytes(frombytes([128, 0, 0, 0]), "i32be", null)), [-2147483
 // ─── float ──────────────────────────────────────────────────────────────
 print("── float ──");
 
-eq(nd_dtype(nd_frombytes(frombytes([0, 0, 0, 0]), "f32le", null)), "f64", "f32 gives f64 dtype");
+// f32 READS AS f32. This line used to assert "f64", which is what these readers
+// did before numba had an f32 dtype and is what they kept doing after D2 added
+// one -- so a float32 tensor doubled at the only door it comes through. The
+// VALUES were never wrong (float -> double is exact, and double -> float of a
+// value that came from a float returns the same float), so this is a dtype and
+// an allocation, not an answer. See the bonnx roadmap's "Where to resume".
+eq(nd_dtype(nd_frombytes(frombytes([0, 0, 0, 0]), "f32le", null)), "f32", "f32 reads as f32");
+eq(nd_dtype(nd_frombytes(frombytes([0, 0, 0, 0]), "f32be", null)), "f32", "and f32be does too");
+eq(nd_dtype(nd_frombytes(frombytes([0, 0, 0, 0]), "f32", null)), "f32", "and bare f32 defaults le");
+// i32 still reads as i64, and must: numba has no i32 dtype. The two are not the
+// same case, and this pair is here so a later change cannot blur them.
+eq(nd_dtype(nd_frombytes(frombytes([1, 0, 0, 0]), "i32le", null)), "i64", "i32 still reads as i64");
+eq(nd_dtype(nd_frombytes(frombytes([1,0,0,0,0,0,0,0]), "f64le", null)), "f64", "f64 still reads as f64");
 // 1.0f is 0x3F800000
 eq(nd_to_list(nd_frombytes(frombytes([0, 0, 128, 63]), "f32le", null)), [1.0], "f32le 1.0");
 eq(nd_to_list(nd_frombytes(frombytes([63, 128, 0, 0]), "f32be", null)), [1.0], "f32be 1.0");
@@ -84,6 +100,23 @@ eq(bytes(nd_tobytes(nd([1, 2], "i64"), "u16le")), [1,0,2,0], "u16le out");
 eq(bytes(nd_tobytes(nd([-1], "i64"), "i16le")), [255,255], "i16le out");
 eq(nd_to_list(nd_frombytes(nd_tobytes(nd([1.5, -2.25, 0.0], "f64"), "f32le"), "f32le", null)),
    [1.5, -2.25, 0.0], "f32 exact values survive");
+// An f32 ARRAY out and back is now a true round trip -- same dtype, same bytes,
+// no widening in the middle. This is what btorch's f32 checkpoints ride on, and
+// what a float32 ONNX weight payload will.
+$f32in  = nd([1.5, -2.25, 0.0, 3.75], "f32");
+$f32out = nd_frombytes(nd_tobytes($f32in, "f32"), "f32", [4]);
+eq(nd_dtype($f32out), "f32", "an f32 array round-trips AS f32");
+eq(nd_to_list($f32out), [1.5, -2.25, 0.0, 3.75], "with its values intact");
+ok(nd_tobytes($f32out, "f32") == nd_tobytes($f32in, "f32"),
+   "and the bytes back out are identical to the bytes that went in");
+// What the OLD reader returned for these same bytes was, by construction,
+// (double)(float)bits -- which is exactly nd_astype(<the new read>, "f64"). So
+// widening the new read reconstructs the old answer, and this asserts that
+// reconstruction is bit-identical to the values that went in. That is the claim
+// which makes this a change of size and speed rather than of arithmetic.
+ok(nd_tobytes(nd_astype($f32out, "f64"), "f64")
+   == nd_tobytes(nd_astype($f32in, "f64"), "f64"),
+   "widening the new f32 read reconstructs the old f64 read, bit for bit");
 eq(nd_to_list(nd_frombytes(nd_tobytes(nd([1.1, -2.7e100], "f64"), "f64be"), "f64be", null)),
    [1.1, -2.7e100], "f64 round trip is exact");
 

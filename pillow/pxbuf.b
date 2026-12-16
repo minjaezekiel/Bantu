@@ -162,13 +162,24 @@ def clamp_into($px, $m) {
 //
 // Pillow's F mode is float32, so RGB->F produces the float32 nearest to
 // 0.299R + 0.587G + 0.114B -- 76.24500274658203, not 76.245. Our store is
-// f64, so matching Pillow means passing the values through four bytes, which
-// nd_tobytes/nd_frombytes do in one call each. Without this, every F-mode
-// comparison against Pillow is off in the last few digits.
+// f64, so matching Pillow means rounding to float32 and then carrying the
+// result as f64. Without this, every F-mode comparison against Pillow is off
+// in the last few digits.
+//
+// This used to narrow by writing four bytes and reading them back. That was
+// written when f32 was only a wire format: `nd_frombytes(.., "f32le")`
+// returned an f64 array, so the byte trip WAS the round-and-widen, in one
+// step. It no longer is -- f32 is a storage dtype now and that call returns
+// f32 (numba N47) -- so the narrowing is spelt out instead, which is what the
+// two lines above always meant. Bit-identical to the byte trip on every value
+// (asserted in tests/pillow_f32_round_test.b) and 1.30x faster at 512x512x3,
+// having dropped a 3 MB string and a reshape.
+//
+// The widening back to f64 is NOT optional. Leaving the result f32 would be a
+// different computation: every later nd_* op would store its intermediate at
+// float width and re-round, where Pillow rounds here and nowhere else.
 def to_f32($px) {
-    $d = dims($px);
-    $flat = nd_frombytes(nd_tobytes($px, "f32le"), "f32le", null);
-    return nd_reshape($flat, [$d[0], $d[1], $d[2]]);
+    return nd_astype(nd_astype($px, "f32"), "f64");
 }
 
 // ─── Whole-buffer helpers the operators keep needing ────────────────────

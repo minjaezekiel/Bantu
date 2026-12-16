@@ -46,14 +46,19 @@ include "./pxbuf.b" as pxbuf;
 
 // _f32($x) -> the float32 nearest x, as a Bantu number.
 def _f32($x) {
-    return nd_to_list(nd_frombytes(nd_tobytes(nd([$x], "f64"), "f32le"), "f32le", null))[0];
+    return nd_to_list(nd_astype(nd([$x], "f64"), "f32"))[0];
 }
 
-// _f32a($a) -> every value of an array rounded to float32. One pass.
+// _f32a($a) -> every value of an array rounded to float32, carried as f64.
+//
+// Both of these used to narrow through four bytes, which worked because
+// `nd_frombytes(.., "f32le")` returned f64 -- the byte trip was the rounding
+// AND the widening at once. f32 is a storage dtype now and that call returns
+// f32 (numba N47), so the two halves are written out. Carrying f64 is the
+// point: the convolution is computed at float32 PRECISION but must not store
+// at float32 WIDTH, or every intermediate re-rounds where Pillow rounds once.
 def _f32a($a) {
-    $s = nd_shape($a);
-    $flat = nd_frombytes(nd_tobytes($a, "f32le"), "f32le", null);
-    return nd_reshape($flat, $s);
+    return nd_astype(nd_astype($a, "f32"), "f64");
 }
 
 // ─── The built-in filters, with Pillow's own kernels ────────────────────

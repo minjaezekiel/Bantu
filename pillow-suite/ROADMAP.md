@@ -47,6 +47,16 @@ that. The corpus is **tracked rather than fetched** because it was measured: `du
 overhead on 2,911 small files, the data is 4.72 MB, and every version of it ever committed comes to
 4.5 MB of git objects. Decision **PW22**.
 
+**Rule 8, added 2026-12-17: a pillow pixel buffer is i64, or f64 for mode F, and never the wire
+width.** `mode.wire_elem` names the *file's* encoding; `mode.dtype` names the store. That
+distinction was documented above `wire_elem` and enforced nowhere, and the day numba made `f32` a
+real storage dtype ([N47]) it cost four defects: an F-mode buffer that arrived narrow, and three
+float32-rounding helpers whose byte-trip idiom was simultaneously the rounding and the widening
+back. The corpus suites caught every one (4 exact conversions, 81 of 190 filter outputs, 55
+resample jobs, 17,355 bytes) -- as a byte diff, which says *something changed*, not *which thing*.
+`tests/pillow_f32_round_test.b` now asserts both invariants directly, across nine modes. Decision
+**PW23**.
+
 **Known latent, deliberately left:** `gen_geometry` still runs one `random.seed(60606)` stream
 across all of its sections, so adding a case there rewrites every fixture after it. `gen_resample`
 was fixed (keyed on `(mode, shape)`; an added job now touches only what it adds). Geometry was

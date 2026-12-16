@@ -594,7 +594,7 @@ Revised order, by value delivered per unit of risk:
 | ✅ | **f32 GEMM + D2c** | completes a shipped feature; halves model and optimizer memory |
 | ✅ | **D3 deterministic threading** | the largest multiplier that exists (core count), and the one stage 3 also wants |
 | ✅ | **stage 2** (the `bantu` engine field) | a package can state which binary it needs; nine of them needed one never released |
-| 🔄 | **stage 3 (`bkit`)** | where the paying work is — K1 (protocol) and K2 (preprocessing) done, K3 next |
+| ✅ | **stage 3 (`bkit`)** | where the paying work is — **COMPLETE, K0–K13**: 12 modules, 37 leaf estimators + 2 composites, 1,839 assertions, six accuracy gates on real data |
 | after | **D4 packed GEMM** (skinny shapes) | helps convolution only |
 | after | **D2b** generic functors | helps f32 element-wise only |
 | after | **`nd_nanvar` / `nd_nanstd` / `nd_nanquantile`** | the four scalers refuse `NaN` only because these do not exist ([K14]); the Welford and selection kernels are already written and already thread |
@@ -640,6 +640,42 @@ See §2. The bridge is a documented pattern, not a dependency edge.
 f32 is opt-in. Every existing test must pass unchanged after stage 1, bit for
 bit. A default-dtype change would silently alter every published result and
 every gradcheck tolerance in the tree.
+
+---
+
+<a id="e28"></a>
+### E28 — a stale blocker hid a real one, and the stage table hid that bkit was done
+
+Three findings from reading the ecosystem's own resume points against the code
+(2026-12-16), recorded because the *shape* of each recurs:
+
+**1. The stale blocker.** `bonnx-suite/ROADMAP.md` said O1 was "blocked on stage
+1 item D2 (`f32`)". D2 shipped long ago. A blocker is written once, when it is
+true, and then nothing re-reads it when the thing it names lands — so stage 4
+had sat behind a sentence that stopped being true several stages ago. Clearing
+it is one `git log`; the cost of not clearing it was the stage.
+
+**2. What was behind it.** Checking the cleared blocker rather than simply
+deleting it found a real one, narrower and in a different package:
+`nd_frombytes(buf, "f32")` returned an **f64** array, because `parseElem` in
+`ndarray_native.cpp` mapped `"f32"` to `DType::F64`. The readers predate the
+f32 dtype and were never revisited when it arrived. A 10M-parameter payload —
+O1's own gate shape, and the shape of an ONNX initializer — arrived as 80 MB in
+148 ms where it should be 40 MB; now 40 MB in **47 ms**. Half the memory and
+3.1× the speed at the one door every model comes through. The lesson is not
+"check blockers", it is **check the thing the blocker names, not the blocker**:
+had the sentence simply been deleted as stale, O1's weight loading would have
+been built on a doubling it could not see. Full account: [N47]; the
+half-carried-out plan item that allowed it is marked in
+[`numba-dtype-architecture.md`](numba-dtype-architecture.md) §2.2 item 5.
+
+**3. The stage table said bkit was next.** It had said `K3 next` while bkit's own
+roadmap said *complete, K0–K13, 1,839 assertions, six accuracy gates* — in two
+rows of this file, both stale, both pointing a reader at work that was finished.
+A per-package roadmap gets updated because the person updating it is inside that
+package; the cross-package table does not, because nobody is ever inside it. That
+is a structural reason to re-derive this table from the package roadmaps when any
+stage closes, not a reason to be more careful.
 
 ---
 
@@ -847,7 +883,8 @@ Recorded rather than guessed, with the measurement that would settle each.
 | **D3b** threaded element-wise ufuncs | ✅ done — only the compute-bound ops, measured: **`exp` 4.83x, `log` 5.51x, `power` 5.06x at n=1M**, while `add` is 0.83x threaded and so is left sequential (N34). `tests/numba_elemwise_threads_test.b` 376/376; the pool now rethrows a body's exception by lowest chunk index (N35) |
 | **D3c** reductions | ✅ mostly done, and it turned out not to be about threads at all. Measuring first found a **27x loop-order defect**: `nd_sum` axis 0 took 66 ms where axis 1 took 2.4 ms. Inverting the loops is bit-identical and gives **sum 13.3x, max 16.1x, min 17.1x**, plus 1.83x on the contiguous `max` whose NaN early-return blocked vectorisation (N37). After that the fused sum is at the memory bus (12.46 GB/s), so threading it would buy nothing — only the compute-bound `nd_var`/`nd_std` (0.92 GB/s, a division per element) is still worth threads. `tests/numba_reduce_axis_test.b` 79/79 |
 | **stage 2** the engine field | ✅ done — `"bantu": ">=1.4.0"` parsed and enforced before any file is written; `bantu engine` computes a package's floor from the builtins its sources call; the floor table checked against the running binary, not the sources (E22–E24). The finding that forced it: **v1.3.2 contains no native builtins at all**, so all 11 packages required a binary that had never been released. **Completed 2026-12-16 (E26–E27):** the table was missing `format` and bkit's ten `tree_*` kernels, a builtin the table could not place was being silently skipped rather than reported, the package loop was eleven names typed by hand with bkit not among them, and neither gate was run by CI |
-| **stage 3 (`bkit`)** | **next** — moved earlier than originally planned (E21) |
+| **stage 3 (`bkit`)** | ✅ done — K0–K13, 1,839 assertions, six accuracy gates; K13 put it 1.2 points *ahead* of a matched scikit-learn forest at `max_features="sqrt"` ([K91]) |
+| **stage 4 (`bonnx`)** | **next, and unblocked** — O0 done, O1 (the protobuf wire reader) is the first unwritten code. Its recorded blocker, "stage 1 item D2 (f32)", was stale: f32 shipped with D4's GEMM half. Checking it found the real one, in numba rather than bonnx — `nd_frombytes` read f32 as f64, doubling every weight payload — and that is now fixed ([E28](#e28), [N47]) |
 | **D4** packed GEMM (skinny shapes) | deferred — helps convolution only |
 | **D2b** generic ufunc functors | deferred — helps f32 element-wise only; its benefit was gated behind D4 (E20) |
 

@@ -135,8 +135,9 @@ def _u16($v) {
 // float32 can land just below it in f64 and round the other way — one pixel
 // wrong on one row of one polygon, which is exactly the class of difference
 // the differential tier exists to catch. pxbuf.to_f32 does this for arrays,
-// through four bytes; this is the scalar form, and it is pure arithmetic
-// rather than two array calls because it runs per edge per row.
+// by narrowing to f32 and widening back; this is the scalar form, and it is
+// pure arithmetic rather than two array calls because it runs per edge per
+// row.
 //
 // Ties go to EVEN, as IEEE 754 requires. Values beyond the float32 exponent
 // range are returned unchanged: no coordinate in an image reaches 1e38, and

@@ -521,3 +521,64 @@ is 12.3.0 — and PW21's version guard refuses to overwrite one release's answer
 machine this was built on has 12.3.0 installed, so `--regenerate` is refused here by design. That
 refusal is the feature: a corpus is a record of what another implementation said, and the only
 honest ways to get it back are to copy it or to install the implementation that said it.
+
+### PW23 — An idiom that meant two things at once, and the day one of them moved
+
+**Decision:** pillow narrows to float32 with `nd_astype(nd_astype(x, "f32"), "f64")`, and
+`Image.frombytes` materialises to the mode's **store** dtype rather than trusting what the
+byte reader returns.
+
+**What happened.** Three places in pillow round to float32, because C Pillow computes F-mode
+arithmetic in `float` where we compute in `f64`: `pxbuf.to_f32`, `filter._f32a` and
+`filter._f32`. All three did it by writing four bytes and reading them straight back:
+
+```bantu
+$flat = nd_frombytes(nd_tobytes($px, "f32le"), "f32le", null);
+```
+
+That worked because `nd_frombytes(.., "f32le")` **returned an f64 array**. The byte trip was
+the rounding *and* the widening back, in one step, and the helpers' own doc comments said so
+— "as f64", "as a Bantu number". numba [N47] made f32 a real storage dtype on that path, and
+the same call began returning f32. The idiom did not break; it silently became a *different
+computation*, in which every later `nd_*` op stores its intermediate at float width and
+re-rounds, where Pillow rounds here and nowhere else.
+
+The cost, all three found by the corpus suites in one regression run: **4 conversions** that
+are supposed to be exact against Pillow (`RGB>HSV`, `RGBA>HSV`, `CMYK>HSV`, `YCbCr>HSV`),
+**81 of 190 filter outputs**, and **55 resample jobs** — 17,355 differing bytes.
+
+**And a fourth, with a different cause.** `Image.frombytes` read pixel data with
+`mode.wire_elem($m)`, whose own header says *"the suffix describes the FILE, not the store —
+in memory they are all i64"*. Mode F is the one mode whose file width (4 bytes) is not its
+store width (8), its wire code is `"f32le"`, and **nothing enforced the sentence**. So an
+F-mode image's entire pixel buffer came back f32 and every operation on it re-rounded. The
+invariant was documented, relied on everywhere, and checked nowhere.
+
+**Why `nd_astype` and not a cast kept at the byte trip.** The byte round-trip was a workaround
+from a time when f32 was only a wire format and there was no other way to reach float
+precision. Now there is one, and it says what it means. Measured on a 512×512×3 buffer, both
+paths ending at f64, best of five: **155 ms against 202 ms, 1.30× faster**, having dropped a
+3 MB string allocation and a flatten/reshape — and bit-identical on every value, asserted
+rather than assumed.
+
+**Rejected:** leaving the buffers f32 and re-calibrating the corpus. The corpus is Python
+Pillow's own output; moving our expectations to match a change we made is how a reference test
+stops being a reference. Also rejected: pinning `nd_frombytes` back to f64 for pillow's sake —
+the numba behaviour is correct and the rest of the ecosystem needs it (an ONNX loader reads
+float32 weights), so the package that documented a store invariant is the one that should
+enforce it.
+
+**Implication.** `tests/pillow_f32_round_test.b` (22 assertions) now states both invariants
+directly: that a pillow buffer is i64 — or f64 for F — and never the wire width, across nine
+modes; and that narrowing through `nd_astype` is bit-identical to narrowing through four
+bytes, on twelve awkward values including 2²⁴+1, the smallest integer float32 cannot hold.
+The corpus suites found this as a byte diff, which says *something changed*; these assertions
+say *which* thing, so the next change to the byte readers fails with a sentence instead of
+17,355 differing bytes.
+
+**The general lesson, which is why this is a decision and not a changelog line:** an idiom
+whose correctness depends on a *side effect* of someone else's implementation — here, that a
+four-byte read happened to widen — is a dependency that no dependency list records and no
+type checker sees. It survives review because the code is right and the comment is right. It
+breaks when the thing underneath becomes *more* correct. The defence is not care; it is an
+assertion of the invariant on this side of the boundary, which is what the new suite is.

@@ -117,6 +117,54 @@ All notable changes to the Bantu programming language are documented in this fil
   (`got 100000, wanted 250000`) and pass now. Full account:
   [`docs/interpreter-performance.md`](docs/interpreter-performance.md) §7.7.
 
+- **[bug fix] `nd_frombytes` read float32 as float64, doubling every model it loaded.** The byte
+  readers were written before numba had an f32 dtype and were never revisited when it arrived, so
+  the mapping table gave `"f32"` four bytes on the wire and eight in memory. The values were exact;
+  the size was not. Measured on a 10M-parameter f32 payload — the shape of an ONNX initializer — a
+  40 MB wire arrived as an **80 MB** array in **148 ms**, and the caller had to spend an `nd_astype`
+  and a second allocation to get back the 40 MB that is the entire reason for choosing f32. It now
+  arrives as **40 MB in 47 ms**: half the memory and 3.1× the speed, on a path every model load
+  crosses.
+
+  No value changes, and the test proves that rather than claiming it: `float → double` is exact and
+  `double → float` of a value that came from a float returns the same float, so
+  `tests/numba_bytes_test.b` reads the same payload both ways and compares `nd_tobytes` output byte
+  for byte. btorch's loader already carried `if (nd_dtype($arr) != $dt) { nd_astype(...) }` as a
+  guard; that cast is now a no-op instead of a doubling. **i32 still reads as i64 and must** — numba
+  has no i32 dtype — and f64 is untouched; both have guard assertions. This was the real blocker
+  behind `bonnx-suite/ROADMAP.md`'s "blocked on stage 1 item D2 (f32)", which had been stale since
+  f32 shipped. Full account: [`numba-suite/DECISIONS.md`](numba-suite/DECISIONS.md) N47.
+
+- **[bug fix] pillow depended on that defect in four places, and the corpus caught all four.**
+  Worth recording as the other half of the fix above. pillow narrows to float32 in three helpers,
+  because C Pillow computes F-mode arithmetic in `float` where we compute in f64 — and all three
+  did it by writing four bytes and reading them straight back, which worked precisely *because*
+  `nd_frombytes(.., "f32le")` returned f64. The byte trip was the rounding and the widening in one
+  step, and the helpers' own comments said so ("as f64", "as a Bantu number"). The idiom did not
+  break when f32 became a storage dtype; it silently became a **different computation**, in which
+  every later `nd_*` op stores its intermediate at float width and re-rounds, where Pillow rounds
+  once.
+
+  The fourth was the same shape with a different cause: `Image.frombytes` read pixel data with
+  `mode.wire_elem($m)`, whose header says *"the suffix describes the FILE, not the store — in
+  memory they are all i64"*. Mode F is the one mode whose file width is not its store width, and
+  **nothing enforced that sentence**, so an F-mode image's entire buffer came back narrow.
+
+  Cost, all four found in one differential run: **4** conversions that must be exact against
+  Pillow, **81 of 190** filter outputs, **55** resample jobs, 17,355 differing bytes. Fixed by
+  narrowing with `nd_astype(nd_astype(x, "f32"), "f64")` — which is what the comments always said,
+  is **1.30× faster** (155 ms vs 202 ms at 512×512×3, having dropped a 3 MB string and a
+  reshape), and is bit-identical on every value — and by materialising `frombytes` to
+  `mode.dtype($m)`. All three suites are green and still byte-exact against Python Pillow's own
+  corpus, which is the point: verified against the reference rather than by re-calibrating it.
+
+  `tests/pillow_f32_round_test.b` (22 assertions, new) now asserts both invariants directly, so
+  the next change to the byte readers fails with a sentence rather than 17,355 differing bytes.
+  **The general lesson** ([`pillow-suite/DECISIONS.md`](pillow-suite/DECISIONS.md) PW23): an idiom
+  whose correctness rests on a side effect of someone else's implementation is a dependency that
+  no dependency list records and no type checker sees. It survives review because the code is
+  right and the comment is right, and it breaks when the thing underneath becomes *more* correct.
+
 ### Added
 
 - **[feature] arctic reaches three capabilities it was built on and could not use.**

@@ -1200,3 +1200,72 @@ reason to exist.
 
 The exemption list stays at seven and gains no member. A kernel is exempt
 because something else is its public face, not because wrapping it was missed.
+
+### N47 — the one door an f32 model comes through doubled it on the way in
+**Decision:** `nd_frombytes(.., "f32", ..)` returns an **f32** array. It returned f64.
+**Why:** these byte readers were written before numba had an f32 dtype, and were
+never revisited when D2 added one (f32 as a storage dtype — N28–N31). The mapping table said
+`{ 4, false, true, big, DType::F64 }` for `"f32"` — four bytes wide on the wire,
+eight in memory. Everything downstream was correct and the values were exact;
+what was wrong was the size. A 10M-parameter float32 tensor on a 40 MB wire
+arrived as an **80 MB** array, and the caller had to spend an `nd_astype` and a
+second allocation to get back the 40 MB that was the reason for choosing f32 in
+the first place. The memory argument for half precision, undone at the point of
+loading.
+**Rejected:** leaving it and casting at each call site — that is what btorch
+already does (`serialize.b:275`), and it is the symptom, not the fix: every
+future reader of an `.onnx` initializer, a `.npy` file or a socket frame would
+have to know to do the same, and the one that forgets gets a silently doubled
+model. Also rejected: making i32 read as i32, which is a different and larger
+change — numba has no i32 dtype, so i32 must keep widening to i64 and does.
+**Implication:** `nd_frombytes` gained a dedicated F32 fill branch that byte-swaps
+into the float buffer directly, with no double in the middle, and the old
+`el.width == 4` float case was removed from the F64 branch (which is now
+reachable only at width 8).
+
+**The values do not change, and that is checkable rather than asserted.**
+`float → double` is exact, and `double → float` of a value that originated as a
+float returns the same float, so the old read-then-cast and the new direct read
+agree bit for bit. `tests/numba_bytes_test.b` now proves it that way: it reads
+the same payload both ways and compares `nd_tobytes` output byte for byte, rather
+than trusting the argument.
+
+**Measured**, same program under both binaries, a 10M-parameter f32 payload
+(40 MB on the wire — the shape of a bonnx initializer):
+
+| | old (f64 read) | new (f32 read) |
+|---|---|---|
+| `nd_dtype` | `f64` | `f32` |
+| `nd_nbytes` | 80,000,000 | **40,000,000** |
+| `nd_itemsize` | 8 | 4 |
+| load time | 148 ms | **47 ms** |
+
+Half the memory and 3.1× the speed, on a path that every model load crosses. The
+time is not a tuning win; it is the widening and its allocation no longer
+happening.
+
+**Why it is being fixed now:** `bonnx-suite/ROADMAP.md` said O1 was blocked on
+"stage 1 item D2 (f32)". D2 shipped long ago; this was the real, much narrower
+blocker hiding behind that sentence, and an ONNX loader is precisely a thing that
+reads float32 initializers out of bytes. `nd_tobytes` never consults `el.dt`
+(only `el.width` and `el.isFloat`), so the write side is untouched.
+
+**What it broke downstream, which is the more useful half of this entry.**
+"The values do not change" is true of the array `nd_frombytes` returns and *not*
+of what a caller then computes, and pillow is the proof. Three pillow helpers
+narrowed to float32 by writing four bytes and reading them straight back — an
+idiom that worked because this call returned f64, so the byte trip was the
+rounding **and** the widening back, in one step. Making f32 real did not break
+the idiom; it turned it into a different computation, in which every later
+`nd_*` op stores at float width and re-rounds. A fourth site read whole F-mode
+pixel buffers through `mode.wire_elem`, whose own header says the wire code
+describes the file and not the store, with nothing enforcing it.
+
+Four defects, 17,355 differing bytes, and **every one of them was caught by the
+differential regression over the 162-program corpus** rather than by reasoning
+about the change. That is the argument for running it on an interpreter change
+that is provably value-preserving: provably value-preserving at the boundary
+says nothing about the callers who were reading a *side effect* of the old
+behaviour. Fixed in pillow (PW23), where the invariant is documented, rather
+than by pinning this reader back to f64 — the ecosystem needs the correct
+behaviour, and an ONNX loader reading float32 weights is the next caller in line.

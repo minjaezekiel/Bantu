@@ -1121,3 +1121,40 @@ threads reported), Apple Clang, `-O3 -ftree-vectorize` for `ndarray_native.cpp`.
 - **[docs]** Corrected a false claim in the same file: *Deliberately not included* still listed
   **float32**, and said numba has three dtypes. `f32` shipped with D4's GEMM half, `nd_matmul`
   preserves it with an f64 accumulator, and btorch trains in it on half the memory. There are four.
+
+---
+
+## f32 survives the round trip it was promised (2026-12-16)
+
+- **[bug fix]** `nd_frombytes(.., "f32", ..)` returned an **f64** array. The mapping table read
+  `{ 4, false, true, big, DType::F64 }` — four bytes on the wire, eight in memory. These readers
+  predate numba's f32 dtype and were never revisited when it arrived, and the header above them
+  states the goal they broke: i64 and u64 were added "so every dtype the array library has survives
+  a round trip". f32 did not, from the day it shipped. Now returns f32. [N47]
+- **[perf]** Measured on a 10M-parameter f32 payload (40 MB on the wire, the shape of an ONNX
+  initializer), same program under both binaries on an Apple Silicon Mac:
+
+  | | old | new |
+  |---|---|---|
+  | `nd_dtype` | `f64` | `f32` |
+  | `nd_nbytes` | 80,000,000 | **40,000,000** |
+  | `nd_itemsize` | 8 | 4 |
+  | load | 148 ms | **47 ms** |
+
+  Half the memory and 3.1x the speed. The time is not a tuning win — it is the widening and its
+  allocation no longer happening. `nd_frombytes` gained a dedicated F32 branch that byte-swaps
+  straight into the float buffer with no double in the middle, and the old `el.width == 4` float
+  case left the F64 branch, which is now reachable only at width 8.
+- **[test]** `tests/numba_bytes_test.b` **58 → 66**. The suite had no `ok()` helper (only `eq` and
+  `throws`); it has one now. The assertion that read `eq(nd_dtype(...), "f64", "f32 gives f64
+  dtype")` — a test that pinned the defect in place — is inverted, with a comment saying why it
+  once passed. Added: f32be and bare-`f32` variants; a full array round trip asserting dtype,
+  values and byte identity; and the proof that **no value changed**, reading the same payload both
+  ways and comparing `nd_tobytes` output bit for bit rather than arguing from `float → double` being
+  exact. Two guards hold the line on what must *not* change: **i32 still reads as i64** (numba has
+  no i32 dtype) and f64 still reads as f64.
+- **[docs]** `bonnx-suite/ROADMAP.md`'s "Where to resume" said O1 was blocked on "stage 1 item D2
+  (f32)". D2 shipped long ago; this was the real and much narrower blocker behind that sentence,
+  and an ONNX loader is exactly a thing that reads float32 initializers out of bytes. Corrected, and
+  the two stale bkit rows in `docs/ecosystem-architecture.md`'s stage table ("K3 next", "next") now
+  say what bkit's own roadmap has said since K13: complete.

@@ -1398,7 +1398,18 @@ def frombytes($m, $size, $data) {
     if ($m == "1") { return _wrap($m, _unpackBilevel($data, $w, $h), null, {}, null); }
     $nb = mode.bands($m);
     $elem = mode.wire_elem($m);
+    // wire_elem names the FILE's encoding; the STORE is i64 for every mode
+    // but F, which is f64 (mode.b says so above wire_elem, and mode.dtype is
+    // the function that answers it). Mode F's wire code is "f32le", and f32
+    // became a real storage dtype in numba (N47), so without this the one
+    // mode whose file width is not its store width would come back as an f32
+    // buffer -- and every later nd_* op on it would store its intermediate at
+    // float width, re-rounding where Pillow rounds once. 55 of
+    // pillow_resample_test's mode-F jobs are what found it.
     $px = nd_frombytes($data, $elem, [$h, $w, $nb]);
+    if (nd_dtype($px) != mode.dtype($m)) {
+        $px = pxbuf.materialise($px, mode.dtype($m));
+    }
     return _wrap($m, _labWire($px, $m), null, {}, null);
 }
 

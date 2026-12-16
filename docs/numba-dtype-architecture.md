@@ -167,6 +167,16 @@ That makes D2 tractable in a way the original phase description did not convey:
 5. `nd_frombytes`/`nd_tobytes` (the `f32le`/`f32be` *codes* already exist and
    widen to f64; D2 makes f32 a storage dtype rather than only a wire format)
 
+   **This step was the one that did not get done** (corrected 2026-12-16). D2
+   shipped items 1–4 and 6–9; the readers kept widening f32 to f64, so f32
+   remained a wire format at exactly the point this line says it should stop
+   being one. Nothing caught it because `tests/numba_bytes_test.b` *asserted*
+   the old behaviour — `eq(nd_dtype(...), "f64", "f32 gives f64 dtype")` — a
+   test written against the reader as it was, which then held it there. Fixed
+   in `numba-suite/DECISIONS.md` N47: half the memory and 3.1× the speed on a
+   10M-parameter load. A plan item marked done by its table is worth re-probing
+   against the binary; this one was wrong for as long as f32 has existed.
+
 Correctness first through the generic path, then speed through arms — rather
 than dtype-by-kernel, which would leave the library half-f32 for a long time.
 

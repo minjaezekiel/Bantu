@@ -868,7 +868,27 @@ void registerBuiltins(const DefineFn& rawDefine) {
             // round trip, so the gap is closed rather than worked around.
             if (n == "i64" || n == "long")  return { 8, true,  false, big,   DType::I64 };
             if (n == "u64")                 return { 8, false, false, big,   DType::I64 };
-            if (n == "f32" || n == "float") return { 4, false, true,  big,   DType::F64 };
+            // f32 READS AS f32. It used to read as F64, because these readers
+            // were written before numba had an f32 dtype and were never
+            // revisited when D2 added one -- so the one door a float32 model
+            // comes through doubled it on the way in. A 10M-parameter tensor
+            // arrived as 80 MB and needed an nd_astype to become the 40 MB it
+            // should have been, which is the whole memory argument for f32,
+            // undone at the point of loading. i64 and u64 were added to these
+            // same readers so that "every dtype the array library has survives
+            // a round trip"; f32 broke that stated goal from the day it
+            // shipped. (bonnx-suite ROADMAP, "Where to resume".)
+            //
+            // NOTHING about the VALUES changes: float -> double was exact, and
+            // double -> float of a value that came from a float returns the
+            // same float, so the old read-then-cast and this direct read agree
+            // bit for bit. What changes is that the cast and its allocation are
+            // gone. btorch's loader already guarded for this
+            // (`if (nd_dtype($arr) != $dt) { $arr = nd_astype($arr, $dt); }`),
+            // so its f32 checkpoints simply stop paying for the widening.
+            //
+            // i32 still reads as i64, and must: numba has no i32 dtype.
+            if (n == "f32" || n == "float") return { 4, false, true,  big,   DType::F32 };
             if (n == "f64" || n == "double")return { 8, false, true,  big,   DType::F64 };
             throw std::runtime_error(std::string(who) + ": unknown element type '" + s +
                 "'. Use u8 i8 u16 i16 u32 i32 i64 u64 f32 f64, optionally suffixed le or be");
@@ -947,6 +967,17 @@ void registerBuiltins(const DefineFn& rawDefine) {
                         d[i] = (int64_t)raw;
                     }
                 }
+            } else if (el.dt == DType::F32) {
+                // Straight into the f32 buffer: no double in the middle, so no
+                // widening and no narrowing back. el.width is 4 here by
+                // construction -- only "f32"/"float" maps to this dtype.
+                float* d = static_cast<float*>(out->buf->data);
+                for (size_t i = 0; i < count; i++) {
+                    const uint8_t* q = p + i * 4;
+                    uint8_t tmp[4];
+                    for (int k = 0; k < 4; k++) tmp[k] = el.bigEndian ? q[3 - k] : q[k];
+                    std::memcpy(&d[i], tmp, 4);
+                }
             } else {
                 double* d = static_cast<double*>(out->buf->data);
                 for (size_t i = 0; i < count; i++) {
@@ -955,15 +986,9 @@ void registerBuiltins(const DefineFn& rawDefine) {
                     for (int k = 0; k < el.width; k++) {
                         tmp[k] = el.bigEndian ? q[el.width - 1 - k] : q[k];
                     }
-                    if (el.width == 4) {
-                        float f;
-                        std::memcpy(&f, tmp, 4);
-                        d[i] = (double)f;
-                    } else {
-                        double v;
-                        std::memcpy(&v, tmp, 8);
-                        d[i] = v;
-                    }
+                    double v;
+                    std::memcpy(&v, tmp, 8);
+                    d[i] = v;
                 }
             }
             return wrap(out);

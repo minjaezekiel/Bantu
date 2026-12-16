@@ -107,4 +107,34 @@ catches it.
 ---
 
 ## Where to resume
-**O0 done; O1 next.** Blocked on stage 1 item D2 (`f32`).
+**O0 done; O1 next, and now unblocked.** ~~Blocked on stage 1 item D2 (`f32`).~~
+
+That sentence was stale, and when it was checked (2026-12-16) a narrower, real
+blocker was found behind it — and fixed, in the same pass.
+
+f32 shipped long ago with D4's GEMM half: `nd(.., "f32")` is a real dtype,
+`nd_matmul` preserves it with an f64 accumulator, and btorch trains in it on half
+the memory. So O1 was never gated on the dtype existing. What *was* missing is
+the **byte reader**, which is exactly what O1 is built on: `nd_frombytes(buf,
+"f32")` read 4-byte floats correctly and then materialised them as **f64**,
+because `parseElem` in `ndarray_native.cpp` mapped `"f32"` to `DType::F64`.
+
+That mattered here more than anywhere, because O1's own gate is *"a 10M-parameter
+tensor loads in one call"* and ONNX stores weights as f32. That tensor arrived as
+**80 MB in 148 ms** and needed an `nd_astype` to become the 40 MB it should have
+been — the whole memory argument for f32, undone at the only door a model comes
+through.
+
+**Fixed in numba, not here** (`numba-suite/DECISIONS.md` N47): `parseElem` now
+targets `DType::F32` and `nd_frombytes` has a float32 fill path that writes
+straight into the float buffer. The same tensor now arrives as **40 MB in 47 ms**.
+No value changed — the test reads the same payload both ways and compares
+`nd_tobytes` output byte for byte — and i32 still widens to i64, which it must,
+numba having no i32 dtype.
+
+**So when writing O1:** read weight payloads with `nd_frombytes(buf, "f32",
+shape)` and keep them f32. Do **not** copy
+`btorch/datasets.b`'s `nd_astype(nd_frombytes(...), "f64")` pattern, which exists
+for u8 image bytes and has its own reason; and `btorch/serialize.b`'s
+`if (nd_dtype($arr) != $dt) { nd_astype(...) }` guard is now a no-op for f32 —
+there is nothing left to correct for.

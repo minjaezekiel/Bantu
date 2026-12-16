@@ -523,3 +523,32 @@ against Python's zlib, 3,596 fuzz candidates, 38 regression suites, ASan + UBSan
 - `[patch]` Measurements recorded for the design (Darwin 24.6.0, Apple silicon, `bantu` at `68d0174`,
   `-O2`), and the finding that decided the architecture: an interpreted per-pixel pass over a 1080p
   RGBA image costs **4.1 s**, while the same operation through `nd_*` costs **0–150 ms**.
+
+---
+
+## The float32 idiom that meant two things (2026-12-17)
+
+- `[bug fix]` **An F-mode pixel buffer came back f32 instead of f64.** `Image.frombytes` read
+  pixel data with `mode.wire_elem($m)`, whose header states *"the suffix describes the FILE, not
+  the store -- in memory they are all i64"*. Mode F is the one mode where file width (4 bytes)
+  and store width (8) differ, and nothing enforced that sentence. Once numba made f32 a real
+  storage dtype ([N47]), the whole buffer arrived narrow and every later `nd_*` op re-rounded its
+  intermediate to float width -- where Pillow rounds once. Now materialises to `mode.dtype($m)`.
+- `[bug fix]` **`pxbuf.to_f32`, `filter._f32a` and `filter._f32` narrowed through four bytes**, an
+  idiom that was simultaneously the rounding and the widening back, because
+  `nd_frombytes(.., "f32le")` used to return f64. All three now narrow with
+  `nd_astype(nd_astype(x, "f32"), "f64")`, which is what their own doc comments always said they
+  did. [PW23]
+- `[patch]` Cost of the four defects, every one caught by the corpus suites in a single
+  differential run: **4** conversions that must be exact against Pillow (`RGB>HSV`, `RGBA>HSV`,
+  `CMYK>HSV`, `YCbCr>HSV`), **81 of 190** filter outputs, **55** resample jobs, 17,355 differing
+  bytes. All three suites are green again and still byte-exact against Python Pillow's corpus --
+  which is the point: the fix was verified against the reference, not by re-calibrating it.
+- `[perf]` The rewrite is **1.30x faster** as well as correct: 155 ms against 202 ms on a
+  512x512x3 buffer, both paths ending at f64, best of five, having dropped a 3 MB string
+  allocation and a flatten/reshape. Bit-identical on every value.
+- `[test]` **`tests/pillow_f32_round_test.b`, 22 assertions, new.** States the two invariants the
+  corpus could only report as a byte diff: a pillow buffer is i64 (or f64 for F) and never the
+  wire width, checked across nine modes including `I` and `I;16` whose wire codes are 4 and 2
+  bytes; and `nd_astype` narrowing is bit-identical to the four-byte narrowing it replaced, on
+  twelve awkward values including 2^24+1, the smallest integer float32 cannot represent.
