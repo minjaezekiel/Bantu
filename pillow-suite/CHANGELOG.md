@@ -5,6 +5,28 @@ here only once all five tiers of its gate are green.
 
 ---
 
+## The corpus is verified before every run (2026-12-16)
+
+`[feature]` **CI verifies the reference corpus before the suites read it**, in both the Linux and
+the macOS job: `tools/get_pillow_reference.sh` checks all 2,911 files against
+`tests/fixtures/pillow/reference.sha256` in one pass — **0.21 s**, no network — and fails the job
+on a mismatch rather than letting eleven suites compare against a corpus that is 90% present. PW21
+made `--check` honest; nothing was calling it.
+
+`[feature]` **`tools/get_pillow_reference.sh`** — verify, fetch, regenerate, re-manifest. The fetch
+path is a sparse partial fetch of one pinned commit of this repository (`--depth 1
+--filter=blob:none`, `sparse-checkout --no-cone`): **8 s**, no release asset, no second host, and
+byte-identical to the tree it replaces. It is the recovery path for a partial clone or a deleted
+corpus, not the normal one.
+
+`[patch]` **The corpus stays in git, because it was measured.** `du` says 14 MB; that is 2,911
+small files each paying a 4 KB block. The data is **4.72 MB**, and every version of every fixture
+across the seven commits that built the corpus is **4.5 MB of git objects** in all. Trading five
+megabytes once for a network dependency on every CI run is not a trade worth making. Decision
+**PW22**.
+
+---
+
 ## Corpus integrity — the generator owns its filenames, and the pass order is Pillow 13.0.0's (2026-12-08)
 
 **Four defects, one root.** The reference corpus is where every differential expectation in this

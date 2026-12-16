@@ -638,6 +638,7 @@ Bantu/
 ├── hash/ crypto/ uuid/      # [v1.4.0] SHA-2, HMAC, AES-GCM, Ed25519, P-256, UUIDs
 ├── orm/ lugha/ random/      # [v1.4.0] ORM, language helpers, distributions
 ├── tests/                   # 92 Bantu suites, run by tests/*.sh and bantu run
+├── tools/                   # fixture generators and the reference-corpus fetcher
 ├── windows/                 # Windows .bat helpers (start, stop, reset-db)
 ├── public/                  # Sua default static files
 ├── README.md                # This file
@@ -657,6 +658,7 @@ Bantu/
 - **Decision logs:** `numba-suite/DECISIONS.md`, `btorch-suite/DECISIONS.md` and their siblings — every non-obvious choice, including the ones that turned out wrong and what replaced them
 - **Quick start:** [`QUICKSTART.md`](QUICKSTART.md)
 - **Samples:** [`samples/`](samples/) — three runnable apps
+- **Test data:** `tools/get_pillow_reference.sh` verifies pillow's 2,911-file differential corpus against `tests/fixtures/pillow/reference.sha256` in 0.21 s with no network, and fetches it from a pinned commit if a partial or sparse checkout left it out. CI runs it ahead of the suites on both Linux and macOS. `samples/bkit/get_datasets.sh` (79 MB) and `samples/bkit/get_mnist.sh` (54 MB) fetch the accuracy-gate datasets, which are *not* in the repository
 - **VSCode extension:** [`vscode-extension/README.md`](vscode-extension/README.md)
 - **Changelog:** [`CHANGELOG.md`](CHANGELOG.md)
 

@@ -83,6 +83,18 @@ jobs:
           [ $fail -eq 0 ] && echo "  ok    every AST tag matched its type"
           exit $fail
 
+      - name: Pillow reference corpus
+        # 2,911 fixtures that eleven pillow suites compare against byte for
+        # byte. They are tracked, so in CI this step is a verification and
+        # touches no network: it checks every file against
+        # tests/fixtures/pillow/reference.sha256 in about a fifth of a second
+        # and fails the job rather than letting the suites read a corpus that
+        # is 90% present, which is worse than one that is absent. If the
+        # checkout ever lands without them -- a partial clone, an LFS-style
+        # filter, a sparse checkout -- the same command fetches them from a
+        # pinned commit and verifies that instead.
+        run: bash tools/get_pillow_reference.sh
+
       - name: Language and library suites
         run: |
           BANTU=./bantu-src/compiler/build/bantu
@@ -235,6 +247,18 @@ jobs:
       - uses: actions/checkout@v7
       - name: Build
         run: bash bantu-src/compiler/build-mac.sh
+      - name: Pillow reference corpus
+        # 2,911 fixtures that eleven pillow suites compare against byte for
+        # byte. They are tracked, so in CI this step is a verification and
+        # touches no network: it checks every file against
+        # tests/fixtures/pillow/reference.sha256 in about a fifth of a second
+        # and fails the job rather than letting the suites read a corpus that
+        # is 90% present, which is worse than one that is absent. If the
+        # checkout ever lands without them -- a partial clone, an LFS-style
+        # filter, a sparse checkout -- the same command fetches them from a
+        # pinned commit and verifies that instead.
+        run: bash tools/get_pillow_reference.sh
+
       - name: Suites
         run: |
           export BANTU=./bantu-src/compiler/build/bantu

@@ -481,3 +481,43 @@ so the broken state cannot be laid out and watched. Proved the hard way — an `
 while probing this deleted `MD_rect_LA.exp`, which is the bug happening live. Taking a list makes
 the comparison testable everywhere, and a planted `LA`/`La` pair is the only evidence that the
 check works at all.
+
+---
+
+### PW22 — The corpus is verified before every run, and measuring it is why it is still in git
+
+Eleven suites compare against `tests/fixtures/pillow/reference/`, and until now nothing checked
+that the corpus a run was reading was the corpus the manifest describes. PW21 closed the hole where
+`--check` wrote what it inspected; this closes the one where nothing called `--check` at all. CI now
+runs `tools/get_pillow_reference.sh` before the suites in both the Linux and the macOS job, and the
+job fails on a mismatch instead of handing the suites a corpus that is 90% present — which is worse
+than one that is absent, because the suites read what is there and compare against it. Verification
+is one `shasum -c -` pass over 2,911 files: **0.21 s**, no network, no per-file fork. The first
+draft forked `shasum` 2,911 times and took the better part of a minute.
+
+**The script was written to take the corpus out of git, and the measurement said not to.** The
+model was `samples/bkit/get_datasets.sh` (79 MB) and `get_mnist.sh` (54 MB), which fetch and verify
+rather than track, and `du` says the corpus is 14 MB, which is squarely in that band. But `du`
+reports blocks, not bytes, and 2,911 files averaging 1.7 KB each pay a 4 KB block apiece: the
+corpus is **4.72 MB of actual data**, and every version of every file across the seven commits that
+built it comes to **4.5 MB of git objects in total** — the fixtures are PNG and JPEG payloads that
+were already compressed before git saw them, so the pack is close to the bytes. Five megabytes,
+once, against a network dependency on every CI run and a test suite that cannot run offline, is not
+a trade worth making. The corpus stays tracked.
+
+So the fetch path, which is built and proven, is the *recovery* path rather than the normal one: a
+partial clone, a sparse checkout, a blob filter, or a corpus someone deleted. It is a sparse partial
+fetch of one pinned commit of this same repository — `git init`, `sparse-checkout set --no-cone`,
+`fetch --depth 1 --filter=blob:none origin <sha>` — so there is no release asset to maintain and no
+second host to trust, and it downloads the blobs under one directory and nothing else: **8 s**, and
+the result is byte-identical to the tree it replaced (proved by moving the corpus aside, fetching,
+and `diff -r` finding nothing). The pin defaults to `e4fe68d`, the commit that last regenerated the
+corpus, and `PILLOW_REF_COMMIT` overrides it. The first version used a full `clone --filter` with
+cone mode and took 72 s behind a wall of sparse-checkout warnings.
+
+`--regenerate` stays the third path and stays deliberately hard to reach, because reproducing these
+bytes needs the exact Pillow that produced them — 13.0.0 for everything but `reference/jpeg/`, which
+is 12.3.0 — and PW21's version guard refuses to overwrite one release's answers with another's. The
+machine this was built on has 12.3.0 installed, so `--regenerate` is refused here by design. That
+refusal is the feature: a corpus is a record of what another implementation said, and the only
+honest ways to get it back are to copy it or to install the implementation that said it.

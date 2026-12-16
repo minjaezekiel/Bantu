@@ -37,6 +37,16 @@ mismatch is refused unless you pass `--force`, and `--force` across versions rew
 expectations. `tests/pillow_corpus_test.b` re-checks the corpus with no Python at all, on every
 platform. Full account: `docs/pillow-architecture.md` §10.1–10.2, decision **PW21**.
 
+**Rule 7, added 2026-12-16: no suite reads the corpus until the corpus has been verified.** CI runs
+`tools/get_pillow_reference.sh` ahead of the suites in both the Linux and the macOS job. With the
+corpus present — the normal case, since it is tracked — that is one `shasum -c -` pass over 2,911
+files in **0.21 s** with no network, and a mismatch fails the job instead of handing eleven suites
+a corpus that is 90% present. With it absent, the same command fetches it from a pinned commit of
+this repository (sparse, `--depth 1 --filter=blob:none`, **8 s**, byte-identical) and verifies
+that. The corpus is **tracked rather than fetched** because it was measured: `du`'s 14 MB is block
+overhead on 2,911 small files, the data is 4.72 MB, and every version of it ever committed comes to
+4.5 MB of git objects. Decision **PW22**.
+
 **Known latent, deliberately left:** `gen_geometry` still runs one `random.seed(60606)` stream
 across all of its sections, so adding a case there rewrites every fixture after it. `gen_resample`
 was fixed (keyed on `(mode, shape)`; an added job now touches only what it adds). Geometry was
