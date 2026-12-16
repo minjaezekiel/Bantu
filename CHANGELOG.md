@@ -9,6 +9,78 @@ All notable changes to the Bantu programming language are documented in this fil
 
 ### Fixed
 
+- **[bug fix] A C-style `for` loop silently stopped after 100,000 iterations.** `evalFor` carried
+  `int safety = 0;` and looped only while `cond && safety < 100000`. There was no error, no
+  warning and no diagnostic of any kind: the loop simply ended and the program carried on with
+  whatever partial result it had built. `for ($i = 0; $i < 250000; $i = $i + 1)` ran 100,000 times
+  and reported nothing.
+
+  Nothing else in the language did this — `while` has no cap, `each` has no cap, and a runaway
+  loop in either is the programmer's to notice, which is the only contract that can be explained.
+  A silent cap is worse than no cap **and** worse than an error, because it converts an infinite
+  loop, which is obvious, into a wrong answer, which is not: on a pass over a million training
+  rows it would quietly drop nine tenths of the data and report success. The cap is gone;
+  `tests/lang_control_flow_test.b` gained four assertions that fail on the previous binary
+  (`got 100000, wanted 250000`) and pass now. Full account:
+  [`docs/interpreter-performance.md`](docs/interpreter-performance.md) §7.7.
+
+### Added
+
+- **[feature] `tools/differential_regression.sh` — does the new interpreter still answer what the
+  old one answered?** A suite says the new build passes its own assertions; it does not say that a
+  program written against an *older* interpreter still behaves the same, because a suite only
+  checks what somebody thought to assert. This runs the same programs under two interpreters and
+  compares their output byte for byte, with wall-clock timings, throughput figures, temp-directory
+  names and the invoked path normalised away and nothing else. **The baseline comes out of git** —
+  `bantu` is tracked, so every commit carries the interpreter that shipped with it and there is no
+  old source to rebuild. Its exit status is the number of programs whose output changed, so it can
+  gate a commit. Over 161 programs the interpreter work below left **151 byte-identical and changed
+  10**, every one of them accounted for in
+  [`docs/interpreter-performance.md`](docs/interpreter-performance.md) §7.8 — including one that is
+  a limit of the method rather than a change: a sample that resumes from its own checkpoint cannot
+  be compared by running it twice.
+
+### Performance
+
+- **[patch] The interpreter is 1.33×–1.93× faster, across every hot path there is a benchmark
+  for.** `docs/interpreter-performance.md` §4 left two costs unfixed and set one condition —
+  *"only on a concrete measured wall"*. A `sample` profile of a bare arithmetic loop supplied it:
+  the single largest non-idle leaf in the whole interpreter was `std::__murmur2_or_cityhash`,
+  ahead of `Value`'s copy constructor, ahead of `evalNode`, ahead of the allocator. Second, and
+  never previously called out, was a `shared_ptr` allocation per turn of a loop whose body
+  declares nothing.
+
+  - **Names are interned to a dense `uint32` by the parser**, and an `Environment` is keyed on
+    that instead of on `std::string` (`names.hpp`). Nothing hashes a string at run time;
+    `std::hash<uint32_t>` is the identity function, so a lookup is a mask and a pointer chase and
+    the comparison on the hit is an integer compare. Every operation keeps a string form that
+    interns and delegates, so the ~200 native-builtin registration sites are unchanged and the two
+    forms cannot drift — there is one implementation.
+  - **Scopes come from a pool.** Every `if` body, loop body and function call used to be a
+    `make_shared<Environment>`: a control block, two containers and a cycle-collector
+    registration, per block entered. A scope now returns to a `thread_local` pool when its
+    `use_count()` is 1 — proof that no closure, object or bound method kept it — and comes back
+    out emptied and re-parented, allocating nothing. Reuse is *safer* than what it replaces, which
+    destroyed the scope every iteration and dangled any raw pointer into it.
+  - **`Environment::get` returned a 208-byte `Value` by value** — a `std::string`, a
+    `std::vector`, a `std::function` and four atomic refcount bumps, to read a number. It returns
+    a pointer now. The function-call path also asked five scope-chain questions and made three
+    such copies per call to decide whether to propagate `this`; it asks one per side and copies
+    nothing until there is something to copy.
+
+  - **`evalCall` asked three scope-chain questions before it called anything** — a walk to see
+    whether the name shadowed one of six list mutators (the walk came *first*, the name test
+    second, so every call in the language paid it), then `has()` followed by `get()` to see whether
+    the name was a class, which is two more walks and a 208-byte copy to read one bit. The six
+    integer compares come first now and one `findId` answers the class question. This is what lifts
+    the call-heavy rows: `fib(24)` 1.30× → **1.64×** with nothing else changed.
+
+  Paired and alternating, best-of-five, both binaries in the same run: 500k unary negation 232 →
+  **120 ms** (1.93×), 1M arithmetic while loop 514 → **292 ms**, `fib(24)` 176 → **107 ms**, 200k
+  list index read 118 → **73 ms**, 50k dict set 46 → **29 ms**, 100k string concat 41 → **25 ms**.
+  The first attempt at this comparison ran while a test suite was going in the background and
+  reported the new binary as *slower*, which is how the harness earned its pairing. §7.
+
 - **[bug fix] `numba_conv2d_test.b`'s speed gates measured the machine, not the kernel.** A flat
   `> 2×` floor for the direct forward, written on a 12-thread machine, measured **1.748× on a
   4-core CI runner** and went red for a kernel working exactly as designed. The reason is in the

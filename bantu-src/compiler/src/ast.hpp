@@ -3,6 +3,7 @@
  * Bantu Language - Abstract Syntax Tree Nodes
  */
 
+#include "names.hpp"
 #include "types.hpp"
 #include <vector>
 #include <memory>
@@ -177,22 +178,31 @@ struct VariableNode : ASTNodeK<NodeKind::Variable> {
     // a class from an included file could be inherited from but not
     // instantiated. Default false, so every other VariableNode is unchanged.
     bool fromNew = false;
-    VariableNode(const std::string& n, int l, int c) : ASTNodeK(l, c), name(n) {}
+    // The name as an interned id, resolved HERE -- at parse time, on the
+    // parser's thread -- so that evaluating `$x` never hashes a string. This
+    // is the whole of the variable-lookup fix at the AST end; see names.hpp
+    // and docs/interpreter-performance.md §7.3.
+    bantu_names::NameId nameId;
+    VariableNode(const std::string& n, int l, int c)
+        : ASTNodeK(l, c), name(n), nameId(bantu_names::intern(n)) {}
 };
 
 struct VarDeclNode : ASTNodeK<NodeKind::VarDecl> {
     std::string typeAnnotation;
     std::string name;
     std::shared_ptr<ASTNode> init;
+    bantu_names::NameId nameId;
     VarDeclNode(const std::string& type, const std::string& n, std::shared_ptr<ASTNode> i, int l, int c)
-        : ASTNodeK(l, c), typeAnnotation(type), name(n), init(std::move(i)) {}
+        : ASTNodeK(l, c), typeAnnotation(type), name(n), init(std::move(i)),
+          nameId(bantu_names::intern(n)) {}
 };
 
 struct AssignNode : ASTNodeK<NodeKind::Assign> {
     std::string name;
     std::shared_ptr<ASTNode> value;
+    bantu_names::NameId nameId;
     AssignNode(const std::string& n, std::shared_ptr<ASTNode> v, int l, int c)
-        : ASTNodeK(l, c), name(n), value(std::move(v)) {}
+        : ASTNodeK(l, c), name(n), value(std::move(v)), nameId(bantu_names::intern(n)) {}
     // Set by parseExpressionStatement for a bare `$x = …;`. Lets evalAssign
     // skip producing a value nobody reads -- which for the in-place string
     // append is the difference between O(n) and O(n^2), since the value it

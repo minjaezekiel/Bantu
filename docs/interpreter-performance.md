@@ -264,6 +264,15 @@ its own measurement after the dispatcher stops dominating:
 
 Both stay on the roadmap with the same rule numba's Phase 7 has: only on a concrete measured wall.
 
+> **Closed in §7.** The wall arrived: a profile of a bare arithmetic loop put the string hash at
+> the top of the whole interpreter. Variable lookup by string hash is fixed — names are interned to
+> integers — and a second cost this section did not name, an `Environment` allocated per loop
+> iteration, is fixed with it. `Value`'s 208 bytes are *still* deferred, for the reasons §7.5
+> restates with the measurement behind them.
+
+> **This section is the BEFORE.** The numbers and shares below describe the interpreter as it stood
+> after the dispatcher fix and before §7.
+
 ---
 
 ## 5. The six questions
@@ -395,6 +404,270 @@ numbers published in `benchmarks/results.md` and `benchmarks/README.md` came fro
 longer runs. Fixed to the global `clock()`, which already returns milliseconds, so the `* 1000.0`
 scaling it applied was wrong too. Both tables in this section come from the repaired script, with
 the *same* script run against both binaries.
+
+---
+
+## 7. Phase 2 — the two costs §4 deferred, and a silent defect found on the way
+
+§4 named the next two costs and set one condition for acting on them: *"Both stay on the roadmap
+with the same rule numba's Phase 7 has: only on a concrete measured wall."* This section is that
+wall and what was done about it.
+
+### 7.1 The measurement
+
+`sample` over `while ($i < $N) { $s = $s + $i; $i = $i + 1; }`, four seconds, the idle worker
+threads excluded. Heaviest leaves:
+
+| leaf | samples |
+|---|---|
+| `std::__murmur2_or_cityhash<unsigned long,64>::operator()` | **27** |
+| `Value::Value(Value const&)` | 21 |
+| `Value::operator=(Value&&)` | 21 |
+| `Evaluator::evalNode` | 18 |
+| `Value::~Value()` | 16 |
+| `allocate_shared<Environment>` | **16** |
+| `Evaluator::evalBinaryOp` | 13 |
+| `Evaluator::evalWhile` | 13 |
+| `vector<Value>` construct / destroy | 12 |
+| `tiny_malloc` + `free_tiny` | 13 |
+
+The single largest leaf in the whole interpreter is a string hash. That is the cost of hashing the
+characters of `"i"`, `"s"` and `"N"` several times per iteration, every iteration, for the life of
+the program — and then comparing the strings again on the bucket hit, and repeating the whole thing
+in the parent scope and its parent. Second on the list, and not previously called out at all, is a
+`shared_ptr` allocation **per turn of a loop whose body declares nothing**.
+
+The per-call floor, measured separately on this machine:
+
+| | cost |
+|---|---|
+| a bare `while` iteration (`$i < $N`, `$i = $i + 1`) | 0.47 µs |
+| + a call to an empty 0-argument function | 0.65 µs |
+| + a call with 1 argument | 1.23 µs |
+| + a call with 3 arguments | 2.21 µs |
+| + the cheapest native builtin (`nd_ndim`) | 0.62 µs |
+| + a dict member read | 0.145 µs |
+
+**Roughly half a microsecond per argument**, which is ~1,500 cycles to copy one value into one
+binding. That is the number that matters for machine learning on this stack: a package layer like
+bkit or btorch is a few million small calls, and at half a microsecond each the kernels stop being
+the thing being measured.
+
+### 7.2 The scope pool — one `Environment` instead of one per block
+
+Every block the evaluator enters — an `if` body, a loop body, a function call — got its own
+`Environment`, and each was a `make_shared`: a control block, an `unordered_map`, an
+`unordered_set`, and a registration with the cycle collector, built and torn down per block.
+
+Scopes are stack-shaped unless something captures one, so they can be recycled. `acquireScope`
+takes one from a pool, `recycleScope` returns it, and `Environment::resetScope` empties and
+re-parents it on the way out. `clear()` keeps both containers' buckets, so a recycled scope
+allocates nothing at all.
+
+Three properties make this safe to add to code that restores `env_` by hand on several exception
+paths:
+
+- **Missing a recycle is harmless.** The scope is freed by refcount exactly as before and the pool
+  is one entry shorter, so none of the exception paths needed restructuring.
+- **Recycling a captured scope is impossible.** A scope goes back only when `use_count() == 1`, and
+  the count is checked again on the way out. A closure, an object or a bound method that kept a
+  reference raises it, and the caller allocates as it always did.
+- **Reuse is *safer* than what it replaces.** The old code destroyed a scope at the end of every
+  iteration, so any raw `Environment*` that outlived it dangled. This keeps the object alive and
+  only empties it.
+
+The cycle collector needed no change. It only clears a victim's outgoing references and lets
+refcounting do the freeing (`gc_collect.hpp`, `clearNode`), so a pooled scope it decides is
+unreachable is *cleared* — a no-op on an already-empty scope — and never destroyed, because the
+pool holds a strong reference, and `resetScope` re-parents it on the way out regardless.
+
+**The pool is `thread_local`, not a member.** sua runs each connection on its own detached thread
+and a Bantu handler there calls ordinary Bantu functions through the same `Evaluator`; a shared
+`std::vector` pushed and popped from several threads is undefined behaviour, and a `use_count()`
+read racing a release from another thread is worse than the allocation it was meant to save.
+
+### 7.3 Names as integers
+
+An `Environment` was `unordered_map<std::string, Value>`. It is now `unordered_map<NameId, Value>`,
+where a `NameId` is a dense `uint32` handed out once per distinct name by `names.hpp`. The parser
+interns, so `VariableNode`, `AssignNode`, `VarDeclNode` and `BantuFunction::paramIds` all carry the
+id before the program runs and **nothing hashes a string at run time**. libc++'s
+`std::hash<uint32_t>` is the identity function, so a lookup is a mask and a pointer chase, and the
+comparison on the hit is an integer compare rather than a `memcmp`.
+
+Every operation comes in two forms — `defineId`/`define`, `findId`/`get`, `assignId`/`assign` — with
+one implementation. The string form interns and delegates, costing exactly what the old code cost,
+which is what the ~200 native-builtin registration sites and any runtime-constructed name keep
+using. They cannot drift apart because there is only one body.
+
+Two things went with it. `Value get()` returned **by value** — 208 bytes holding a `std::string`, a
+`std::vector`, a `std::function` and four `shared_ptr`s, plus four atomic increments, to read a
+number; `findId()` returns a pointer. And the function-call path asked
+`closure->has("this") && closure->get("this").isClassInstance()` and then `env_->has("this")` with
+two more `env_->get("this")` calls — five walks of the whole scope chain and three 208-byte copies,
+on every call in the language, to answer a question that is "no" for nearly all of them. One
+`findId` per side now answers it and copies nothing until there is something to copy.
+
+### 7.4 What the call path was doing with strings
+
+Interning exposed how much string work `evalCall` did before it called anything. Every call whose
+callee is a plain name — nearly every call there is — ran:
+
+1. `env_->has(fname)`, a full walk of the scope chain, to decide whether the name shadowed one of
+   the six in-place list mutators. The walk came **first** and the name test second, so a call to
+   anything at all paid it; after interning it would also have paid a mutex to turn the string into
+   an id. The six integer compares are the selective test and cost nothing, so they come first now
+   and only `append`/`push`/`pop`/`insert`/`remove`/`extend` reach the lookup.
+2. `callVar->name == "len"`, a string compare, then `env_->getRef("len")`.
+3. `env_->has(varNode->name)` followed by `env_->get(varNode->name)` — two more full walks, and a
+   208-byte `Value` copied out of the binding to look at one bit of it — to decide whether the name
+   is a class. One `findId` answers both, and copies nothing. (The class pointer is taken out
+   *before* the arguments are evaluated: the old code held a copy, so an argument expression that
+   rebound the name could not pull the definition out from under it, and taking `classDefVal` first
+   keeps that property with a pointer.)
+
+That is three walks of the whole scope chain, three hashes and one 208-byte copy, per call, before
+the call began.
+
+**Why not lexical addressing** — resolving a name to `(depth, slot)` at parse time and indexing a
+vector with no search at all, which is what §4 proposed and what a bytecode VM would do? Because it
+is a change to what scoping *means* here. Bantu lets a binding appear at runtime that the parser
+never saw: `include` publishes a module's bindings into a scope, sua defines per-request variables,
+and a native package registers builtins into the global scope after parsing has finished. A
+parse-time slot number cannot be complete. Interning is the part of the idea that holds regardless
+of when a binding appears, and it leaves the door open for slot numbers later, for the names that
+*can* be seen.
+
+### 7.5 What this deliberately still does not fix
+
+- **`Value` is 208 bytes**, and `Value` copy, move-assign and destroy together are still the largest
+  group in the profile. A tagged union or NaN-boxing would take it to 16. The worst single member is
+  `std::function<Value(std::vector<Value>)> nativeFn` at 48 bytes with a non-trivial copy — only
+  five call sites, so that part is cheap — but `listVal` and `stringVal` are value-semantic by
+  language design and 94 + 67 sites read them directly. Still not worth the risk in one step; the
+  `nativeFn` member alone is a measurable, contained next move.
+- **`Environment` is still a node-based map.** Flat arrays of ids beside flat arrays of values would
+  be faster again, and the ids are now in place to do it. The blocker is aliasing, not effort:
+  `unordered_map` keeps references to its elements valid across an insertion and the evaluator
+  relies on that — `existingAssignSlot()` and `resolveLValue()` hand out a `Value*` into the
+  container and write through it, and a `vector` would invalidate those the next time a binding
+  appeared. That is a defect class that reproduces once a month. Removing the string hash was the
+  measured win; changing the container's aliasing guarantees needs its own measurement and its own
+  gate.
+
+### 7.6 A hazard recorded, not introduced
+
+sua's connection threads share one `Evaluator`, one `env_` and one global scope chain **with no lock
+at all**. A handler that defines a global while another handler reads one is a data race today, and
+has been. Nothing in this phase makes it worse — the scope pool is per-thread and the intern table
+takes a mutex precisely so that neither adds to it — but it is written down here because measuring
+this area is how it came to light, and it is the kind of thing that is only ever found on purpose.
+
+### 7.7 The defect found on the way
+
+**A C-style `for` loop stopped after 100,000 iterations and said nothing.** `evalFor` carried
+`int safety = 0;` and looped only while `cond && safety < 100000`. No error, no warning, no
+diagnostic: the loop simply ended and the program carried on with whatever partial result it had.
+
+```
+for  ran 100000 of 250000
+while ran 250000 of 250000
+```
+
+Nothing else in the language does this — `while` has no cap, `each` has no cap, and a runaway loop
+in either is the programmer's to notice, which is the only contract that can be explained. A silent
+cap is worse than no cap *and* worse than an error, because it converts an infinite loop, which is
+obvious, into a wrong answer, which is not. On a pass over a million training rows it would quietly
+drop nine tenths of the data and report success.
+
+The cap is gone, and `tests/lang_control_flow_test.b` gained four assertions that fail on the old
+binary (`got 100000, wanted 250000`) and pass on the new one, plus eight more that pass on **both**
+— those are the regression guards for §7.2, asserting semantics that must *not* have changed:
+a body-local is fresh each iteration, a closure per iteration keeps its own binding in `while`,
+`for` and `each`, a body-local does not leak out, a nested loop does not share its parent's scope,
+and recursion through pooled `if` scopes is still correct.
+
+### 7.8 The regression evidence, and the one thing a suite could not have told us
+
+A suite says the new build passes its own assertions. It does not say that a program written
+against an *older* interpreter still behaves the same, because a suite only checks what somebody
+thought to assert. `tools/differential_regression.sh` answers the other question: it runs the same
+programs under two interpreters and compares their output byte for byte, with wall-clock timings,
+throughput figures, temporary directory names and the invoked path normalised away and **nothing
+else**. The baseline comes out of git — `bantu` is tracked, so every commit carries the exact
+interpreter that shipped with it, and there is no old source to rebuild and no binary kept in a
+scratch directory that a reboot deletes. Its exit status is the number of programs whose output
+changed, so it can gate a commit.
+
+Over 161 programs — every `tests/*.b` plus every non-server sample — **151 were byte-identical and
+10 changed, every one of them accounted for**:
+
+| program | difference | why |
+|---|---|---|
+| `lang_control_flow_test.b` | 4 FAIL → 4 ok, 42/4 → 46/0 | the `for` cap, §7.7. The intended change |
+| `bkit_selection_test.b` | live bytes +160 | the scope pool retains up to 64 emptied scopes |
+| `btorch_data_test.b` | live bytes +384 | ditto |
+| `btorch_indexing_test.b` | live bytes +3,760 | ditto |
+| `btorch_conv_test.b` | live bytes +5,656 | ditto |
+| `lang_list_selfmutate_test.b` | "ratio 3" → "ratio 3.5" | a printed timing ratio; the assertion is `< 16` and still `ok` |
+| `numba_conv2d_test.b` | speedup 4.81× → 3.83× | two binaries measured back to back contend differently; the floors are 1.1× / 2.5× |
+| `numba_fastpath_test.b` | 82/1 **FAILURES** → 83/0 **ALL GREEN** | the baseline misses a timing gate the new binary makes — a difference in the right direction |
+| `samples/bkit/03_selection.b` | `[0,1,0,1,0]` → `[1,0,0,1,0]` | printed per-fold fit times in whole milliseconds |
+| `samples/btorch/mnist_cnn.b` | "28 epochs already done" → "31 epochs already done" | **the harness, not the interpreter**: the sample resumes from a checkpoint it writes, so running it twice in a row makes the second run continue the first. Both reached 99.16% |
+
+**The live-byte rows are the real finding, and they are a cost, not a leak.** A pooled scope is
+emptied but keeps its hash buckets, and the pool holds at most `kScopePoolMax = 64` of them per
+thread, so the interpreter's steady-state footprint rises by a bounded amount — measured at 160 to
+5,656 bytes, the larger figures where the retained scopes had held more bindings. It does not grow
+with iteration count: `btorch_conv_test.b` measures 200 rounds and `btorch_data_test.b` 50 epochs,
+and both tests assert a growth bound that still passes. Several kilobytes, once, against an
+allocation removed from every block the evaluator enters, is the trade — but it is a trade, and a
+suite comparing only against its own expectations would never have shown it.
+
+**The `mnist_cnn.b` row is a limit of the method worth naming.** A program that writes state and
+resumes from it cannot be compared by running it twice: the second run legitimately starts somewhere
+else. There are two such programs in this tree and the difference is obvious on sight, so the tool
+does not try to detect them — but a harness that *silently* reported such a program as unchanged
+would be worse than one that shows the difference and leaves the reading to a person.
+
+Two portability traps were found writing the tool, both of the silent kind:
+
+- **macOS has no `timeout(1)`**, so every program's output began with
+  `timeout: command not found` — identical on both sides, which is why the first run reported *every*
+  program as changed rather than none.
+- **A `grep` wrapper on this machine returned no match for a pattern plainly in the file**, so
+  `sua.server.listen(5000)` passed the "is this a server?" filter and two sample servers ran for
+  fifty minutes with nothing to stop them. The filter is `awk` now. This is the second time that
+  wrapper has cost a measurement here: it also reported a green suite as failing, twice,
+  reproducibly, from a runner built on `grep -q`.
+- **BSD `sed` does not know `\b`** and matches it as a literal backspace, so `s/[0-9]+ ?ms\b/T ms/`
+  silently never fired and every timing leaked into the comparison. `[[:>:]]` is the end-of-word
+  assertion that works, and it still protects `a msg here` from becoming `a T sg here`.
+
+### 7.9 Results
+
+Paired and alternating, best-of-four per row, both binaries measured in the same run — the first
+attempt at this comparison was taken while a test suite was running in the background and reported
+the new binary as *slower*, which is how the harness earned the pairing.
+
+| `benchmarks/hotpath.b` | before | after | |
+|---|---|---|---|
+| 500k unary negation | 232 ms | **120 ms** | **1.93×** |
+| 1M arithmetic while loop | 514 ms | **292 ms** | **1.76×** |
+| 100k string concat | 41 ms | **25 ms** | **1.64×** |
+| `fib(24)` recursive | 176 ms | **107 ms** | **1.64×** |
+| 200k list index read | 118 ms | **73 ms** | **1.62×** |
+| 50k dict set | 46 ms | **29 ms** | **1.59×** |
+| 1M comparison loop | 629 ms | **412 ms** | **1.53×** |
+| 100k list index write | 48 ms | **36 ms** | 1.33× |
+
+Split between the three changes, measured the same way at each step:
+
+- the **scope pool** is 1.21–1.31× on its own, uniformly across every row;
+- **interning** adds a further 1.09–1.55× on top of it;
+- the **call-path cleanup** of §7.4 is what lifts the call-heavy rows the rest of the way —
+  `fib(24)` went 1.30× → **1.64×** and `50k dict set` 1.28× → **1.59×** with nothing else changed,
+  which is the three scope-chain walks per call becoming one.
 
 ---
 

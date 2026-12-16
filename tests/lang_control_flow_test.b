@@ -221,6 +221,117 @@ $after = $after + 1;
 eq($after, 3, "top-level statements after returning calls all run");
 eq([early(1), early(0), fromEach([5])], ["positive", "not positive", 5], "returning calls inside a list literal");
 
+print("── a `for` loop runs as long as its condition does ───────────────");
+
+// [found] evalFor carried `int safety = 0;` and looped only while
+// `cond && safety < 100000`, so a C-style `for` STOPPED after 100,000
+// iterations -- with no error, no warning and no diagnostic of any kind. The
+// loop simply ended and the program carried on with a partial result. Nothing
+// else in the language does this: `while` has no cap and `each` has no cap.
+//
+// A silent cap is worse than no cap AND worse than an error, because it turns
+// an infinite loop -- which is obvious -- into a wrong answer, which is not.
+// On a pass over a million training rows it would quietly drop nine tenths of
+// the data and report success.
+//
+// 250,000 is deliberately just over twice the old limit, so the assertion
+// fails loudly at exactly 100000 if the cap ever comes back.
+$n = 0;
+for ($i = 0; $i < 250000; $i = $i + 1) { $n = $n + 1; }
+eq($n, 250000, "a for loop past 100,000 iterations runs every one of them");
+
+// The same count through `while`, which never had the cap: the two forms must
+// agree, which is the property the cap broke.
+$m = 0;
+$j = 0;
+while ($j < 250000) { $m = $m + 1; $j = $j + 1; }
+eq($m, $n, "for and while agree on the iteration count");
+
+// break and continue still work past the old limit, so removing the cap did
+// not remove the ways a for loop is SUPPOSED to end early.
+$k = 0;
+for ($i = 0; $i < 250000; $i = $i + 1) { if ($i == 120000) { break; } $k = $k + 1; }
+eq($k, 120000, "break still ends a for loop past the old cap");
+
+$c = 0;
+for ($i = 0; $i < 150000; $i = $i + 1) { if ($i < 100000) { continue; } $c = $c + 1; }
+eq($c, 50000, "continue still skips, and the iterations past the old cap happen");
+
+print("── a reused loop scope is still a fresh binding each turn ────────");
+
+// The loop body scope is now REUSED across iterations instead of being
+// allocated afresh (Environment::resetScope, docs/interpreter-performance.md
+// §7.2). That is only correct if two things hold, and these are them:
+//   1. a declaration in the body does not survive into the next iteration;
+//   2. a closure made in the body captures ITS OWN binding, not one shared
+//      with every other iteration -- which is why reuse is conditional on
+//      use_count() == 1, so a captured scope is never recycled.
+$seen = [];
+$iter = 0;
+while ($iter < 3) {
+    number $fresh = $iter * 10;
+    append($seen, $fresh);
+    $iter = $iter + 1;
+}
+eq($seen, [0, 10, 20], "a body-local declaration is fresh on every iteration");
+
+// Closures. If a captured scope were recycled, all three would report the
+// value the last iteration left behind.
+$fns = [];
+$q = 0;
+while ($q < 3) {
+    number $captured = $q;
+    append($fns, def() { return $captured; });
+    $q = $q + 1;
+}
+eq([$fns[0](), $fns[1](), $fns[2]()], [0, 1, 2], "while: a closure per iteration keeps its own binding");
+
+$gns = [];
+for ($g = 0; $g < 3; $g = $g + 1) {
+    number $cg = $g * 2;
+    append($gns, def() { return $cg; });
+}
+eq([$gns[0](), $gns[1](), $gns[2]()], [0, 2, 4], "for: a closure per iteration keeps its own binding");
+
+$hns = [];
+each ($h in [7, 8, 9]) {
+    number $ch = $h;
+    append($hns, def() { return $ch; });
+}
+eq([$hns[0](), $hns[1](), $hns[2]()], [7, 8, 9], "each: a closure per iteration keeps its own binding");
+
+// A body-local must not be visible after the loop: an emptied scope is the
+// whole point, and a reused one that kept its bindings would leak them.
+$leaked = "still unset";
+try { $leaked = $inner; } catch ($e) { $leaked = "gone"; }
+$z = 0;
+while ($z < 2) { number $inner = 5; $z = $z + 1; }
+$after_loop = "still unset";
+try { $after_loop = $inner; } catch ($e) { $after_loop = "gone"; }
+eq($after_loop, "gone", "a body-local does not leak out of the loop");
+
+// Nesting: an inner loop's scope and an outer loop's scope are different
+// objects even though both come from the same pool.
+$pairs = [];
+$a = 0;
+while ($a < 2) {
+    number $outer = $a;
+    $b = 0;
+    while ($b < 2) {
+        number $inner2 = $b;
+        append($pairs, $outer * 10 + $inner2);
+        $b = $b + 1;
+    }
+    $a = $a + 1;
+}
+eq($pairs, [0, 1, 10, 11], "a nested loop does not share its parent's body scope");
+
+// An `if` body is a pooled scope too, and recursion means several of them are
+// live at once. fib() both recurses and branches, so a pool that handed the
+// same scope to two live frames would corrupt this immediately.
+def fibc($n) { if ($n < 2) { return $n; } return fibc($n - 1) + fibc($n - 2); }
+eq(fibc(15), 610, "recursion through pooled if-scopes is correct");
+
 print("");
 print("Passed: " + str($R["pass"]) + "   Failed: " + str($R["fail"]));
 if ($R["fail"] == 0) { print("RESULT: ALL GREEN"); } else { print("RESULT: FAILURES"); }

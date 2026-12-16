@@ -651,6 +651,7 @@ Bantu/
 
 - **Official guide:** [`docs/Bantu-Programming-Language-v1.2.2.pdf`](docs/Bantu-Programming-Language-v1.2.2.pdf) — 36 pages, Dracula-themed, covers every feature including `bantu installer`
 - **The ecosystem plan:** [`docs/ecosystem-architecture.md`](docs/ecosystem-architecture.md) — what belongs in a package and what belongs in the binary, the dependency DAG, and every decision with the reason it was made
+- **Interpreter internals:** [`docs/interpreter-performance.md`](docs/interpreter-performance.md) — what the evaluator actually spends its time on, measured rather than guessed, and the two phases of fixes that followed: dispatch on a type tag instead of `dynamic_cast` (5–6× on straight-line code), then interned names, a scope pool and a call path that stopped asking the scope chain the same question three times (a further 1.33–1.93×). §7.5 records what is still deliberately unfixed, and why
 - **Array internals:** [`docs/numba-architecture.md`](docs/numba-architecture.md) and [`docs/numba-dtype-architecture.md`](docs/numba-dtype-architecture.md) — the three-tier kernel loop, dtypes, the thread pool's determinism contract
 - **Library docs:** [`docs/numba.md`](docs/numba.md) · [`docs/btorch.md`](docs/btorch.md) · [`docs/pillow.md`](docs/pillow.md) · [`docs/arctic.md`](docs/arctic.md) · [`docs/bplot.md`](docs/bplot.md) · [`docs/bkit.md`](docs/bkit.md) and [`docs/bkit-tutorial.md`](docs/bkit-tutorial.md)
 - **Machine learning design:** [`docs/bkit-architecture.md`](docs/bkit-architecture.md) — the estimator protocol, the preprocessing transformers, `ColumnTransformer`, the `tree_` native family, the histogram-based gradient booster built on it, and §16 on what the accuracy gates found: five defects that 1,749 unit assertions could not see, and the `max_features` measurement that closes the gap to scikit-learn from 2.9 points to 0.1
@@ -658,6 +659,7 @@ Bantu/
 - **Decision logs:** `numba-suite/DECISIONS.md`, `btorch-suite/DECISIONS.md` and their siblings — every non-obvious choice, including the ones that turned out wrong and what replaced them
 - **Quick start:** [`QUICKSTART.md`](QUICKSTART.md)
 - **Samples:** [`samples/`](samples/) — three runnable apps
+- **Regression across interpreter versions:** `tools/differential_regression.sh` runs every suite and sample under two interpreters — the baseline taken straight out of git, since `bantu` is tracked — and compares their output byte for byte, so a change in what a *program* does cannot hide behind a green suite
 - **Test data:** `tools/get_pillow_reference.sh` verifies pillow's 2,911-file differential corpus against `tests/fixtures/pillow/reference.sha256` in 0.21 s with no network, and fetches it from a pinned commit if a partial or sparse checkout left it out. CI runs it ahead of the suites on both Linux and macOS. `samples/bkit/get_datasets.sh` (79 MB) and `samples/bkit/get_mnist.sh` (54 MB) fetch the accuracy-gate datasets, which are *not* in the repository
 - **VSCode extension:** [`vscode-extension/README.md`](vscode-extension/README.md)
 - **Changelog:** [`CHANGELOG.md`](CHANGELOG.md)

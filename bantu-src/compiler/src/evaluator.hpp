@@ -3109,19 +3109,18 @@ public:
     // disagree -- a name registered through a helper the grep does not know
     // about is invisible to it -- and the one that matters to a package author
     // is what the binary actually has.
-    std::vector<std::string> builtinNames() const {
+    std::vector<std::string> builtinNames() {
         std::vector<std::string> out;
         if (!globalEnv_) return out;
-        for (const auto& kv : globalEnv_->variables) {
-            const Value& v = kv.second;
+        globalEnv_->forEachOwn([&](const std::string& name, Value& v) {
             if (v.type == Value::NATIVE_FN || v.type == Value::NUMBER ||
                 v.type == Value::NATIVE_HANDLE || v.type == Value::OBJECT) {
                 // Constants (PI, INF) and module objects (sua, http, db) are
                 // part of the surface a package can depend on, exactly like a
                 // function is, so they are listed too.
-                out.push_back(kv.first);
+                out.push_back(name);
             }
-        }
+        });
         std::sort(out.begin(), out.end());
         return out;
     }
@@ -3129,6 +3128,74 @@ public:
 private:
     std::shared_ptr<Environment> env_;
     std::shared_ptr<Environment> globalEnv_;
+
+    // ── The scope pool ──────────────────────────────────────────────────
+    //
+    // Every block the evaluator enters -- an `if` body, a loop body, a
+    // function call -- gets its own Environment, and each one was a
+    // `make_shared<Environment>`: a control block, an unordered_map, an
+    // unordered_set and a GC registration, built and torn down per block.
+    // `allocate_shared<Environment>` is 7.6% of a profile of a bare
+    // arithmetic `while` loop whose body declares nothing at all, and on
+    // `fib(24)`, where the call IS the work, it is most of the cost -- which
+    // is exactly the shape docs/interpreter-performance.md §4 predicted when
+    // it recorded this as the next phase.
+    //
+    // Scopes are stack-shaped unless something captures one, so they can be
+    // recycled. A scope returns to the pool only when its use_count is 1 --
+    // proof that no closure, object or bound method kept a reference -- and
+    // comes back out emptied and re-parented by resetScope(). clear() keeps
+    // the containers' buckets, so a recycled scope allocates nothing at all.
+    //
+    // Three properties make this safe to add to code that restores `env_` by
+    // hand on several exception paths:
+    //
+    //   * Missing a recycle is harmless. The scope is freed by refcount
+    //     exactly as before and the pool is one entry shorter, so the
+    //     exception paths need no restructuring.
+    //   * Recycling a captured scope is impossible, because use_count says so
+    //     at both ends -- on the way in and again on the way out.
+    //   * Reuse is SAFER than what it replaces. The old code destroyed a
+    //     scope at the end of every iteration, so a raw `Environment*` that
+    //     outlived it dangled; this keeps the object alive and only empties
+    //     it.
+    //
+    // The cycle collector needs no change: it only clears a victim's outgoing
+    // references and lets refcounting do the freeing (gc_collect.hpp
+    // clearNode), so a pooled scope it decides is unreachable is cleared --
+    // a no-op on an already-empty scope -- and never destroyed, since the
+    // pool holds a strong reference. resetScope() re-parents on the way out
+    // regardless.
+    // The pool is thread_local, NOT a member, because sua runs each connection
+    // on its own detached thread and a Bantu handler on that thread calls
+    // ordinary Bantu functions through the same Evaluator. A shared std::vector
+    // pushed and popped from several threads is undefined behaviour, and a
+    // use_count() read racing a release from another thread is worse than the
+    // allocation it was meant to save. Per-thread, each pool is touched by one
+    // thread only and needs no lock. (The deeper hazard -- that sua threads
+    // share `env_` and the global scope chain with no lock at all -- predates
+    // this and is untouched here; it is recorded in
+    // docs/interpreter-performance.md §7.6.)
+    static constexpr size_t kScopePoolMax = 64;
+    static std::vector<std::shared_ptr<Environment>>& scopePool() {
+        static thread_local std::vector<std::shared_ptr<Environment>> pool;
+        return pool;
+    }
+
+    std::shared_ptr<Environment> acquireScope(const std::shared_ptr<Environment>& parent) {
+        auto& pool = scopePool();
+        while (!pool.empty()) {
+            std::shared_ptr<Environment> e = std::move(pool.back());
+            pool.pop_back();
+            if (e.use_count() == 1) { e->resetScope(parent); return e; }
+        }
+        return std::make_shared<Environment>(parent);
+    }
+    void recycleScope(std::shared_ptr<Environment>&& e) {
+        auto& pool = scopePool();
+        if (e && e.use_count() == 1 && pool.size() < kScopePoolMax)
+            pool.push_back(std::move(e));
+    }
 
     // ── Control flow as a pending signal ─────────────────────────────
     // return / break / continue set flow_ and return normally; statement
@@ -3393,12 +3460,16 @@ private:
     // ════════════════════════════════════════════════════════════
 
     Value evalVariable(VariableNode* n) {
-        try {
-            return env_->get(n->name);
-        } catch (const std::exception& e) {
-            ErrorHandler::throwReferenceError(ErrorHandler::undefinedName(n->name), n->line, n->col);
-            return Value();
-        }
+        // The id was interned by the parser, so nothing here hashes a string.
+        // findId() also replaces a get() that returned a 208-byte Value BY
+        // VALUE -- a std::string, a std::vector, a std::function and four
+        // atomic refcount bumps, to read a number. The try/catch is gone with
+        // it: the only thing it caught was the lookup's own throw, and
+        // reporting the miss here gives the same error with the line and
+        // column the old path had to re-raise to attach.
+        if (Value* v = env_->findId(n->nameId)) return *v;
+        ErrorHandler::throwReferenceError(ErrorHandler::undefinedName(n->name), n->line, n->col);
+        return Value();
     }
 
     Value evalVarDecl(VarDeclNode* n) {
@@ -3406,7 +3477,7 @@ private:
         // `const $x = …` makes the binding final; typed decls (number/string/…)
         // define normally (annotations remain non-enforcing at runtime).
         bool isConst = (n->typeAnnotation == "const");
-        env_->define(n->name, val, isConst);
+        env_->defineId(n->nameId, val, isConst);
         return val;
     }
 
@@ -3659,7 +3730,7 @@ private:
         Value* slot = nullptr;
         signed char pieces = appendShapeOf(n);
         if (pieces > 0) {
-            slot = env_->existingAssignSlot(n->name);
+            slot = env_->existingAssignSlotId(n->nameId);
             if (slot && slot->isString()) {
                 std::string& acc = slot->stringVal;
                 if (pieces == 1) {
@@ -3721,7 +3792,7 @@ private:
         // boundary only, else define locally. Prevents a callee from clobbering
         // a caller's/global's variable of the same name (e.g. a loop counter).
         if (slot) { *slot = std::move(val); return *slot; }   // the slot assign() would have found
-        env_->assign(n->name, val);
+        env_->assignId(n->nameId, val);
         return val;
     }
 
@@ -4180,28 +4251,32 @@ private:
 
     Value evalIf(IfNode* n) {
         Value condition = evalNode(n->condition);
-        if (condition.isTruthy()) {
-            auto prevEnv = env_;
-            env_ = std::make_shared<Environment>(env_);
-            runStatements(n->body);
-            env_ = prevEnv;
-        } else {
-            auto prevEnv = env_;
-            env_ = std::make_shared<Environment>(env_);
-            runStatements(n->elseBody);
-            env_ = prevEnv;
-        }
+        // An `if` is the most common statement inside a loop body -- every
+        // split test in bkit's tree grower, every branch in a btorch layer --
+        // and each execution allocated a whole Environment for a scope that
+        // usually holds nothing. From the pool instead; see acquireScope.
+        auto prevEnv = env_;
+        auto scope = acquireScope(prevEnv);
+        env_ = scope;
+        runStatements(condition.isTruthy() ? n->body : n->elseBody);
+        env_ = prevEnv;
+        recycleScope(std::move(scope));
         return Value();
     }
 
     Value evalWhile(WhileNode* n) {
+        // One body scope, reused for as long as nothing captures it. See
+        // Environment::resetScope and docs/interpreter-performance.md §7.2.
+        std::shared_ptr<Environment> bodyEnv;
         while (evalNode(n->condition).isTruthy()) {
             // A safe point for the cycle collector: the previous iteration's
             // statements are finished, so no raw Value* into a container is in
             // flight. See docs/object-lifetime-architecture.md §4.5.
             bantu_gc::maybeCollect();
             auto prevEnv = env_;
-            env_ = std::make_shared<Environment>(env_);
+            if (bodyEnv && bodyEnv.use_count() == 1) bodyEnv->resetScope(prevEnv);
+            else bodyEnv = std::make_shared<Environment>(prevEnv);
+            env_ = bodyEnv;
             try {
                 runStatements(n->body);
             } catch (const BreakSignal&) {       // escaped from a called function
@@ -4221,12 +4296,30 @@ private:
         env_ = std::make_shared<Environment>(env_);
         evalNode(n->init);
 
-        int safety = 0;
-        while (evalNode(n->condition).isTruthy() && safety < 100000) {
+        // [found] This loop used to carry `int safety = 0;` and run only
+        // `while (cond && safety < 100000)`. A C-style `for` therefore STOPPED
+        // after 100,000 iterations -- silently: no error, no warning, no
+        // diagnostic of any kind, the loop simply ended and the program carried
+        // on with whatever partial result it had built. `for ($i = 0; $i <
+        // 250000; $i = $i + 1)` ran 100,000 times and said nothing.
+        //
+        // Nothing else in the language does this. `while` has no cap, `each`
+        // has no cap, and a runaway loop in either is the programmer's to
+        // notice -- which is the right contract, and the only one that can be
+        // explained. A silent cap is worse than no cap and worse than an error:
+        // it converts an infinite loop, which is obvious, into a wrong answer,
+        // which is not. On a training run over a million rows it would quietly
+        // drop nine tenths of the data.
+        //
+        // The cap is gone. `for` now runs exactly as long as its condition
+        // holds, like every other loop. Gated by tests/lang_control_flow_test.b.
+        std::shared_ptr<Environment> bodyEnv;
+        while (evalNode(n->condition).isTruthy()) {
             bantu_gc::maybeCollect();
-            auto loopEnv = std::make_shared<Environment>(env_);
             auto savedEnv = env_;
-            env_ = loopEnv;
+            if (bodyEnv && bodyEnv.use_count() == 1) bodyEnv->resetScope(savedEnv);
+            else bodyEnv = std::make_shared<Environment>(savedEnv);
+            env_ = bodyEnv;
             try {
                 runStatements(n->body);
             } catch (const BreakSignal&) {       // escaped from a called function
@@ -4238,7 +4331,6 @@ private:
             env_ = savedEnv;
             if (!loopGoesOn()) break;            // continue still runs the update
             evalNode(n->update);
-            safety++;
         }
         env_ = prevEnv;
         return Value();
@@ -4252,10 +4344,15 @@ private:
         bool twoVars = !n->valueVar.empty();
 
         // Runs the body once with the loop var(s) bound. Returns false on break.
+        // One body scope, reused while nothing captures it -- same reasoning as
+        // evalWhile; see Environment::resetScope.
+        std::shared_ptr<Environment> bodyEnv;
         auto runBody = [&](const Value& a, const Value& b) -> bool {
             bantu_gc::maybeCollect();
             auto prevEnv = env_;
-            env_ = std::make_shared<Environment>(prevEnv);
+            if (bodyEnv && bodyEnv.use_count() == 1) bodyEnv->resetScope(prevEnv);
+            else bodyEnv = std::make_shared<Environment>(prevEnv);
+            env_ = bodyEnv;
             env_->define(n->varName, a);
             if (twoVars) env_->define(n->valueVar, b);
             try {
@@ -5749,7 +5846,7 @@ private:
 
         if (callee.isFunction()) {
             auto fn = callee.functionVal;
-            auto callEnv = std::make_shared<Environment>(fn->closure);
+            auto callEnv = acquireScope(fn->closure);
             callEnv->functionScope = true;   // function-local assignment boundary
 
             // Propagate the caller's `this` into free functions (dynamic `this`),
@@ -5758,24 +5855,37 @@ private:
             // overwriting it here would make an instance's method run with the
             // *caller's* `this` (breaks obj-A calling obj-B.method()). Only inherit
             // when the callee's closure has no real instance `this` of its own.
-            bool calleeHasOwnThis = fn->closure && fn->closure->has("this") &&
-                                    fn->closure->get("this").isClassInstance();
-            if (!calleeHasOwnThis && env_->has("this")) {
-                callEnv->define("this", env_->get("this"));
-                callEnv->define("self", env_->get("this"));
+            //
+            // One scope-chain walk per side, not five. This used to read
+            // `closure->has("this") && closure->get("this").isClassInstance()`
+            // and then `env_->has("this")` with TWO more `env_->get("this")`
+            // calls -- five walks of the whole chain, and three copies of a
+            // 208-byte Value, on every call in the language, to answer a
+            // question that is "no" for nearly all of them. tryGetRef() answers
+            // "is it there?" and "where?" in one walk and copies nothing until
+            // there is something to copy.
+            static const bantu_names::NameId kThis = bantu_names::intern("this");
+            static const bantu_names::NameId kSelf = bantu_names::intern("self");
+            Value* calleeThis = fn->closure ? fn->closure->findId(kThis) : nullptr;
+            if (!(calleeThis && calleeThis->isClassInstance())) {
+                if (Value* callerThis = env_->findId(kThis)) {
+                    callEnv->defineId(kThis, *callerThis);
+                    callEnv->defineId(kSelf, *callerThis);
+                }
             }
 
             if (args.size() > fn->params.size()) {
                 ErrorHandler::throwRuntimeError("Too many arguments for function " + fn->name);
             }
-            for (size_t i = 0; i < fn->params.size(); i++) {
-                callEnv->define(fn->params[i], i < args.size() ? args[i] : Value());
+            for (size_t i = 0; i < fn->paramIds.size(); i++) {
+                callEnv->defineId(fn->paramIds[i], i < args.size() ? args[i] : Value());
             }
 
             auto prevEnv = env_;
             env_ = callEnv;
             Value result = runStatements(fn->body);
             env_ = prevEnv;
+            recycleScope(std::move(callEnv));
             return finishCall(result);
         }
 
@@ -5789,9 +5899,23 @@ private:
         // mutate the caller's list. A user-defined function of the same name wins.
         if (auto callVar = nodeIf<VariableNode>(n->callee.get())) {
             const std::string& fname = callVar->name;
-            if (!env_->has(fname) && !n->args.empty() &&
-                (fname == "append" || fname == "push" || fname == "pop" || fname == "insert" ||
-                 fname == "remove" || fname == "extend")) {
+            // Six integer compares BEFORE the scope lookup, not after. This
+            // test used to read `!env_->has(fname) && … && (fname == "append"
+            // || …)`, so every ordinary call in the language -- whatever it
+            // was called -- paid a full walk of the scope chain, and after
+            // names were interned it also paid a mutex to turn the string
+            // into an id. The name test is the selective one and costs
+            // nothing: only the six mutators reach the lookup now.
+            static const bantu_names::NameId kAppend = bantu_names::intern("append");
+            static const bantu_names::NameId kPush   = bantu_names::intern("push");
+            static const bantu_names::NameId kPop    = bantu_names::intern("pop");
+            static const bantu_names::NameId kInsert = bantu_names::intern("insert");
+            static const bantu_names::NameId kRemove = bantu_names::intern("remove");
+            static const bantu_names::NameId kExtend = bantu_names::intern("extend");
+            const bantu_names::NameId fid = callVar->nameId;
+            if ((fid == kAppend || fid == kPush || fid == kPop || fid == kInsert ||
+                 fid == kRemove || fid == kExtend) &&
+                !n->args.empty() && !env_->hasId(fid)) {
                 Value* lv = resolveLValue(n->args[0].get());
                 if (!lv || !lv->isList()) {
                     ErrorHandler::throwRuntimeError(fname + "() expects a list variable as its first argument", n->line, n->col);
@@ -5818,10 +5942,11 @@ private:
         // so this is the difference between quadratic and linear hashing.
         // Behaviour is unchanged -- same answer, no copy.
         if (auto callVar = nodeIf<VariableNode>(n->callee.get())) {
-            if (callVar->name == "len" && n->args.size() == 1 &&
+            static const bantu_names::NameId kLen = bantu_names::intern("len");
+            if (callVar->nameId == kLen && n->args.size() == 1 &&
                 nodeIf<VariableNode>(n->args[0].get())) {
                 // Only when `len` is still the builtin: a user-defined len() wins.
-                Value& fn = env_->getRef("len");
+                Value& fn = env_->getRefId(kLen);
                 if (fn.isNativeFn()) {
                     Value* lv = resolveLValue(n->args[0].get());
                     if (lv) {
@@ -5851,14 +5976,19 @@ private:
         if (auto varNode = nodeIf<VariableNode>(n->callee.get())) {
             // Check if it's preceded by 'new' keyword (handled via variable lookup)
             // OR if the variable is a class definition
-            if (env_->has(varNode->name)) {
-                Value val = env_->get(varNode->name);
-                if (val.isClassDef()) {
+            // One walk of the scope chain, and no copy. This was
+            // `has(name)` followed by `get(name)` -- two full walks, plus a
+            // 208-byte Value copied out of the binding to look at one bit of
+            // it -- on every call whose callee is a plain name, which is
+            // nearly every call there is.
+            if (Value* val = env_->findId(varNode->nameId)) {
+                if (val->isClassDef()) {
+                    ClassDefinition* cd = val->classDefVal;
                     std::vector<Value> args;
                     for (auto& arg : n->args) {
                         args.push_back(evalNode(arg));
                     }
-                    return instantiateClass(val.classDefVal, args);
+                    return instantiateClass(cd, args);
                 }
             }
             // A name written after `new` is a class name, so it resolves
@@ -11355,9 +11485,7 @@ private:
             finishCall(Value());                 // a top-level return ends the module
 
             ObjectMap moduleObj;
-            for (const auto& [k, v] : childEnv->variables) {
-                moduleObj[k] = v;
-            }
+            childEnv->forEachOwn([&](const std::string& k, Value& v) { moduleObj[k] = v; });
             moduleObj["_path"] = Value(mod.resolvedPath);
             // Share one cache with the `include` statement, so whichever form
             // loads the file first, every later include of it -- by either
@@ -13109,9 +13237,7 @@ private:
         // Build module namespace object from child env's *own* variables
         // (not inherited globals). Excludes builtins.
         ObjectMap moduleObj;
-        for (const auto& [k, v] : childEnv->variables) {
-            moduleObj[k] = v;
-        }
+        childEnv->forEachOwn([&](const std::string& k, Value& v) { moduleObj[k] = v; });
 
         // Cache before binding, so a later include of the same file binds this
         // very object rather than a copy.
