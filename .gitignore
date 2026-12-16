@@ -55,6 +55,15 @@ samples/*
 # here -- get_mnist.sh fetches it to ~/.bantu/datasets/mnist, verified by
 # SHA-256, because 54 MB of binary does not belong in a git history.
 !samples/btorch/
+# samples/bkit/ for the fourth time, and the note above says why once already:
+# `samples/*` stops git descending into the directory, so every file of a new
+# gallery is silently dropped from the commit that claims to add it.
+# tests/run_samples.sh and tests/bkit_samples_test.sh both execute these, which
+# they can only do if they are in the repository. The DATASETS are not here --
+# samples/bkit/get_datasets.sh fetches adult, california housing, covertype and
+# wdbc to ~/.bantu/datasets/bkit, each verified by SHA-256, because 75 MB of
+# public CSV does not belong in a git history (79 MB on disk, 75 of it covtype).
+!samples/bkit/
 # [found] This line used to read `samples/webrtc-chat/server.b` -- with no `!`,
 # so it ADDED an ignore rule for the one file it was meant to keep. The mistake
 # was invisible because server.b was already tracked and .gitignore does not

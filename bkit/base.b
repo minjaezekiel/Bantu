@@ -376,13 +376,20 @@ class Estimator {
     def set_params($d) {
         if ($d == null) { return this; }
         $known = this.params_.keys();
+        // EVERY key is checked before ANY value is written, and the old dict is
+        // kept so a rejected value can be rolled back. Applying as it went left
+        // the estimator holding the bad value after the throw ([K86]): a caller
+        // who caught the error and called fit() fitted with it, and a two-key
+        // dict whose SECOND key was unknown had already written the first.
         for $k, $v in $d.items() {
             if (!contains($known, $k)) {
                 throw this.name_ + ".set_params: there is no parameter '" + str($k)
                       + "'. It takes " + str($known) + ".";
             }
-            this.params_[$k] = $v;
         }
+        $old = {};
+        for $k, $v in this.params_.items() { $old[$k] = $v; }
+        for $k, $v in $d.items() { this.params_[$k] = $v; }
         // THE VALUE IS CHECKED TOO, and it used to not be (K68). set_params
         // validated the KEY and nothing else, so every check a constructor
         // performs was bypassable: `set_params({"max_depth": 0})` on a decision
@@ -398,7 +405,12 @@ class Estimator {
         // The default is a no-op, so an estimator that has nothing to check is
         // unaffected; one that validates in its constructor overrides this and
         // calls the same routine from both places.
-        this._validateParams();
+        try {
+            this._validateParams();
+        } catch ($e) {
+            this.params_ = $old;
+            throw $e;
+        }
         this.fitted_ = false;
         return this;
     }
@@ -512,15 +524,53 @@ class _Pipeline extends Estimator {
         return $cur;
     }
 
-    def predict($X) {
-        this._check_fitted("Pipeline.predict");
+    // Everything but the last step, which is what every prediction method
+    // needs: one place, so `predict` and `predict_proba` cannot drift in which
+    // steps they transform through ([K82]).
+    def _through($X) {
         $cur = $X;
         $i = 0;
         while ($i < len(this.steps) - 1) {
             $cur = this.steps[$i][1].transform($cur);
             $i = $i + 1;
         }
-        return this._last().predict($cur);
+        return $cur;
+    }
+
+    def predict($X) {
+        this._check_fitted("Pipeline.predict");
+        return this._last().predict(this._through($X));
+    }
+
+    // ── the prediction methods that are NOT `predict` ───────────────────────
+    // A pipeline whose final step is a classifier has to be able to produce
+    // probabilities, or every metric that takes a score -- roc_auc_score,
+    // log_loss, average_precision_score, brier_score_loss -- is unreachable
+    // from a pipeline, which is where preprocessing SHOULD live ([K82]). The
+    // final step is asked for the method rather than assumed to have it: an
+    // absent method is null in Bantu, not an error, so the guard names the
+    // estimator and the method instead of failing inside a null call.
+    def _delegate($X, $name, $fn) {
+        this._check_fitted("Pipeline." + $name);
+        if ($fn == null) {
+            throw "Pipeline." + $name + ": the final step \"" 
+                  + this.steps[len(this.steps) - 1][0] + "\" is a "
+                  + this._last().name() + ", which has no " + $name
+                  + "(). A pipeline forwards only what its last step "
+                  + "implements.";
+        }
+        return $fn(this._through($X));
+    }
+    def predict_proba($X) {
+        return this._delegate($X, "predict_proba", this._last().predict_proba);
+    }
+    def predict_log_proba($X) {
+        return this._delegate($X, "predict_log_proba",
+                              this._last().predict_log_proba);
+    }
+    def decision_function($X) {
+        return this._delegate($X, "decision_function",
+                              this._last().decision_function);
     }
 
     // Deep: a cloned pipeline shares no estimator with its source, so fitting

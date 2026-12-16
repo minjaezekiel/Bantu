@@ -70,6 +70,34 @@ run_sample() {
 # through a pipe: a `... | while` body runs in a SUBSHELL, so every PASS/FAIL
 # it counted would be thrown away at the end of the pipeline and a failing
 # second pass would exit 0.
+# THE bkit GATES NEED DATASETS THAT ARE NOT IN THE REPO, and should not be:
+# samples/bkit/get_datasets.sh fetches them to ~/.bantu/datasets/bkit and
+# verifies each by SHA-256. Each gate fails with a clear, correct message when
+# its file is absent -- which on a CI runner is always -- so this reports which
+# one is missing instead, exactly as the MNIST skip above does. A developer who
+# HAS run the script still gets the accuracy gates out of this suite.
+#
+# The covertype gate is different in degree: ~217 seconds, 209 of them one
+# forest fit. It needs BKIT_RUN_GATES=1 as well, so a full local run of this
+# suite does not quietly become a four-minute one.
+bkit_skip_reason() {
+    local f="$1" dd="${BANTU_BKIT_DATA:-$HOME/.bantu/datasets/bkit}"
+    local need=""
+    case "$f" in
+        */gate_adult.b)      need="adult.data" ;;
+        */gate_california.b) need="cal_housing.data" ;;
+        */gate_cancer.b)     need="wdbc.data" ;;
+        */gate_covertype.b)  need="covtype.data" ;;
+        *) return 1 ;;
+    esac
+    [ -f "$dd/$need" ] || { echo "no $need in $dd -- run samples/bkit/get_datasets.sh"; return 0; }
+    case "$f" in
+        */gate_covertype.b)
+            [ "${BKIT_RUN_GATES:-0}" = "1" ] || { echo "set BKIT_RUN_GATES=1 -- it takes ~217 s"; return 0; } ;;
+    esac
+    return 1
+}
+
 echo "-- from the repo root --"
 for f in samples/*/*.b; do
     [ -e "$f" ] || continue
@@ -93,6 +121,10 @@ for f in samples/*/*.b; do
             fi
             ;;
     esac
+    if reason="$(bkit_skip_reason "$f")"; then
+        echo "  skip  $f ($reason)"
+        continue
+    fi
     run_sample "$ROOT" "$f" "$f"
 done
 
@@ -110,6 +142,7 @@ for f in samples/*/*.b; do
             if [ ! -f "$md/train-images-idx3-ubyte" ]; then continue; fi
             ;;
     esac
+    bkit_skip_reason "$f" >/dev/null && continue
     d="$(dirname "$f")"
     run_sample "$ROOT/$d" "$(basename "$f")" "$f  [cd $d]"
 done

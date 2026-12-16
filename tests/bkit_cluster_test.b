@@ -631,6 +631,52 @@ close($gm.score($gX, null), sc(np.mean($gm.score_samples($gX), null, false)),
 } catch ($e) { section_threw("GaussianMixture: three Gaussians", $e); }
 
 print("");
+print("== GaussianMixture: a component starts from ITS OWN cluster ([K87]) ==");
+try {
+// Every component used to be initialised with the GLOBAL covariance of the
+// data. For blobs of sigma 0.6 standing 8 apart that is ~20 times too wide, so
+// the first E step hands out nearly uniform responsibilities and EM can
+// converge onto a merged partition. The initial covariance now comes from each
+// k-means cluster plus reg_covar*I, which is what scikit-learn's _initialize
+// does -- and the assertion that separates the two is what ONE iteration
+// achieves, before EM has had a chance to recover.
+np.seed(23);
+$sepX = np.concat([np.add(np.randn([200, 2], 0.0, 0.6), nd([0.0, 0.0], "f64"), null),
+                   np.add(np.randn([200, 2], 0.0, 0.6), nd([8.0, 0.0], "f64"), null),
+                   np.add(np.randn([200, 2], 0.0, 0.6), nd([4.0, 7.0], "f64"), null)], 0);
+np.seed(1);
+$one = cl.GaussianMixture({"n_components": 3, "max_iter": 1});
+$one.fit($sepX, null);
+$oneP = $one.predict_proba($sepX);
+$meanResp = sc(np.mean(np.max($oneP, 1, false), null, false));
+print("        mean responsibility after ONE iteration: " + str($meanResp));
+ok($meanResp >= 0.9999,
+   "one EM step on separated blobs is already certain (global covariance: 0.9984)");
+eq(np.to_list(np.bincount(np.astype($one.predict($sepX), "i64"), 3)),
+   [200, 200, 200], "and it claims exactly the planted blobs after one step");
+close(sc(np.max(np.abs(np.subtract($one.weights(), 1.0 / 3.0, null), null), null,
+                false)), 0.0, 1.0e-12, "with the weights exactly a third each");
+
+// n_init is not decoration: EM climbs to a LOCAL optimum from one k-means run,
+// which has local optima of its own. From this seed a single restart converges
+// -- in FEWER iterations -- onto a fit that merges two blobs, and the lower
+// bound is the only thing that says so from inside the algorithm.
+np.seed(41);
+$g1 = cl.GaussianMixture({"n_components": 3, "max_iter": 200, "n_init": 1});
+$g1.fit($sepX, null);
+np.seed(41);
+$g10 = cl.GaussianMixture({"n_components": 3, "max_iter": 200, "n_init": 10});
+$g10.fit($sepX, null);
+print("        n_init 1: lower bound " + str($g1.lower_bound())
+      + "   n_init 10: " + str($g10.lower_bound()));
+ok($g10.lower_bound() > $g1.lower_bound(),
+   "n_init = 10 finds a strictly better optimum than n_init = 1 here");
+ok($g1.converged() && $g10.converged(), "and BOTH report convergence");
+eq(np.to_list(np.bincount(np.astype($g10.predict($sepX), "i64"), 3)),
+   [200, 200, 200], "the better optimum is the planted partition");
+} catch ($e) { section_threw("GaussianMixture: a component starts from its own cluster", $e); }
+
+print("");
 print("== GaussianMixture: the Cholesky route EQUALS the forbidden one ==");
 try {
 // The design says the quadratic form and the log-determinant go through the
@@ -738,8 +784,31 @@ print("        max_iter 2: " + str($gs.lower_bound()) + "   max_iter 60: "
       + str($gl.lower_bound()));
 ok($gl.lower_bound() >= $gs.lower_bound() - 1.0e-12,
    "sixty iterations end no lower than two -- EM ascends");
-ok(!$gs.converged(), "two iterations do not claim convergence");
 eq($gs.n_iter(), 2, "and stop at exactly two");
+// A RUN CUT SHORT MUST NOT CLAIM CONVERGENCE, and the fixture that shows it
+// has to be one where two iterations really are too few. On these three
+// separated blobs they no longer are: since a component is initialised from
+// its own k-means cluster ([K87]) the fit is already at its optimum after two
+// steps -- max_iter 2 and max_iter 60 agree to every digit above -- so
+// `converged()` being TRUE there is the correct answer and the old assertion
+// was reading the old initialisation. The claim is therefore made where it
+// still means something: 200 uniform points asked for four components, which
+// EM works at for many iterations.
+np.seed(3);
+$slowX = np.random([200, 2], 0.0, 1.0);
+np.seed(17);  $cut = cl.GaussianMixture({"n_components": 4, "max_iter": 2});
+$cut.fit($slowX, null);
+np.seed(17);  $run = cl.GaussianMixture({"n_components": 4, "max_iter": 200});
+$run.fit($slowX, null);
+print("        cut at 2: " + str($cut.lower_bound()) + " (converged "
+      + str($cut.converged()) + ")   run to " + str($run.n_iter()) + ": "
+      + str($run.lower_bound()) + " (converged " + str($run.converged()) + ")");
+ok(!$cut.converged(), "a run stopped by max_iter does not claim convergence");
+ok($run.converged(), "and the one that was allowed to finish does");
+ok($run.lower_bound() > $cut.lower_bound(),
+   "the finished run really did have somewhere left to climb");
+ok($gs.converged(),
+   "while two iterations on separated blobs ARE convergence, and say so");
 // n_init keeps the HIGHEST lower bound, the quantity EM ascends. Exact, for
 // the same reason KMeans' is: four sequential n_init = 1 runs consume the same
 // stream as one n_init = 4 run, since nothing carries RNG state.

@@ -73,6 +73,14 @@ def raises_with($fn, $needle, $n) {
            print("  FAIL  " + $n + "   message lacks \"" + $needle + "\": " + $msg); }
     return null;
 }
+// `raises` without a needle: the message is asserted by raises_with where it
+// carries information, and by this where only the refusal is the point.
+def raises($fn, $n) {
+    $caught = false;
+    try { $fn(); } catch ($e) { $caught = true; }
+    ok($caught, $n);
+    return null;
+}
 def safe_ok($fn, $n) {
     $v = false;  $err = "";
     try { $v = $fn(); } catch ($e) { $err = str($e); }
@@ -671,6 +679,84 @@ ok(maxabs($spm.coef()) < maxabs($src.coef()),
    "and the new alpha really is used on the next fit");
 raises_with(def() { return lin.Ridge(1.0, null).set_params({"alfa": 1.0}); }, "no parameter",
             "a mistyped parameter is refused (K24)");
+
+// ── 9b. set_params validates VALUES, in every linear model ([K85]) ──────────
+// This file validated in the CONSTRUCTORS and never overrode `_validateParams`,
+// which is the protocol hook `set_params` calls -- so `Ridge(-1.0, null)` was
+// refused while `Ridge(1.0, null).set_params({"alpha": -1.0})` was accepted,
+// and a GridSearchCV grid never calls a constructor. Each pair below is the
+// same invalid value through both doors, and the whole point is that the two
+// agree.
+print("");
+print("-- set_params re-validates, not just the key --");
+$bad = [
+    ["Ridge",              def() { return lin.Ridge(0.0 - 1.0, null); },
+                           {"alpha": 0.0 - 1.0}],
+    ["Ridge (type)",       def() { return lin.Ridge("big", null); },
+                           {"alpha": "big"}],
+    ["ElasticNet alpha",   def() { return lin.ElasticNet(0.0 - 1.0, 0.5, null, null, null); },
+                           {"alpha": 0.0 - 1.0}],
+    ["ElasticNet l1_ratio", def() { return lin.ElasticNet(0.1, 7.0, null, null, null); },
+                           {"l1_ratio": 7.0}],
+    ["ElasticNet max_iter", def() { return lin.ElasticNet(0.1, 0.5, null, 0, null); },
+                           {"max_iter": 0}],
+    ["ElasticNet tol",     def() { return lin.ElasticNet(0.1, 0.5, null, null, 0.0); },
+                           {"tol": 0.0}],
+    ["LogisticRegression C", def() { return lin.LogisticRegression(0.0, null, null, null); },
+                           {"C": 0.0}],
+    ["LogisticRegression max_iter",
+                           def() { return lin.LogisticRegression(1.0, null, 0, null); },
+                           {"max_iter": 0}],
+    ["SGD alpha",          def() { return lin.SGDRegressor(0.0 - 1.0, null, null, null, null, null, null, null); },
+                           {"alpha": 0.0 - 1.0}],
+    ["SGD eta0",           def() { return lin.SGDRegressor(null, 0.0, null, null, null, null, null, null); },
+                           {"eta0": 0.0}],
+    ["SGD batch_size",     def() { return lin.SGDRegressor(null, null, null, 0, null, null, null, null); },
+                           {"batch_size": 0}],
+    ["SGD learning_rate",  def() { return lin.SGDRegressor(null, null, null, null, null, null, "fast", null); },
+                           {"learning_rate": "fast"}]
+];
+$live = [["Ridge", lin.Ridge(1.0, null)],
+         ["Ridge (type)", lin.Ridge(1.0, null)],
+         ["ElasticNet alpha", lin.ElasticNet(0.1, 0.5, null, null, null)],
+         ["ElasticNet l1_ratio", lin.ElasticNet(0.1, 0.5, null, null, null)],
+         ["ElasticNet max_iter", lin.ElasticNet(0.1, 0.5, null, null, null)],
+         ["ElasticNet tol", lin.ElasticNet(0.1, 0.5, null, null, null)],
+         ["LogisticRegression C", lin.LogisticRegression(1.0, null, null, null)],
+         ["LogisticRegression max_iter", lin.LogisticRegression(1.0, null, null, null)],
+         ["SGD alpha", lin.SGDRegressor(null, null, 5, null, null, null, null, null)],
+         ["SGD eta0", lin.SGDRegressor(null, null, 5, null, null, null, null, null)],
+         ["SGD batch_size", lin.SGDRegressor(null, null, 5, null, null, null, null, null)],
+         ["SGD learning_rate", lin.SGDRegressor(null, null, 5, null, null, null, null, null)]];
+$i = 0;
+while ($i < len($bad)) {
+    $nm = $bad[$i][0];
+    raises($bad[$i][1], $nm + ": the constructor refuses it");
+    $e = $live[$i][1];
+    $was = str($e.get_params());
+    raises(def() { return $e.set_params($bad[$i][2]); },
+           $nm + ": and so does set_params");
+    eqs(str($e.get_params()), $was, $nm + ": and the refusal changed nothing");
+    $i = $i + 1;
+}
+// Lasso drops l1_ratio from params_, so a hook that read the KEY would reject
+// every Lasso ever constructed. It reads _rho() instead, and this is the
+// assertion that would have caught the difference.
+$la = lin.Lasso(0.1, null, null, null);
+ok(!contains($la.get_params().keys(), "l1_ratio"),
+   "Lasso does not expose l1_ratio, and is still constructible");
+$la.set_params({"alpha": 0.2});
+eqs($la.get_params().alpha, 0.2, "and its own parameters still set");
+raises(def() { return $la.set_params({"alpha": 0.0 - 1.0}); },
+       "while an invalid one is still refused");
+// A valid value must still go through: a hook that rejected everything would
+// pass every test above.
+$okset = lin.Ridge(1.0, null);
+$okset.set_params({"alpha": 0.0});
+eqs($okset.get_params().alpha, 0.0, "alpha = 0 is valid (it IS LinearRegression)");
+$lg = lin.LogisticRegression(1.0, null, null, null);
+$lg.set_params({"C": 100.0, "max_iter": 5});
+eqs($lg.get_params().max_iter, 5, "and a valid multi-key set still applies");
 
 // ── 10. tier 4: stress ──────────────────────────────────────────────────────
 print("");

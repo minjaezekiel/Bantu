@@ -471,6 +471,17 @@ class _TreeBase extends Estimator {
                 }
             }
             $item = $pend[$qi];
+            // RELEASED AS IT IS POPPED. A frontier entry carries this node's
+            // histogram -- [features, bins, 3] doubles, 331 KB at 54 features
+            // and 256 bins -- and the queue is never shortened, so without this
+            // line every node ever pushed holds one for the whole grow: one
+            // tree at depth 30 over 16,000 x 54 peaked at 1,239 MiB of live
+            // arrays for a 7 MiB dataset, and a depth-30 forest over 40,000
+            // rows hit numba's 2 GiB ceiling outright ([K84]). Only entries
+            // BELOW $qi are nulled, which the leaf-wise scan above never
+            // reads, and $item holds the last reference until the next
+            // iteration rebinds it.
+            $pend[$qi] = null;
             $qi   = $qi + 1;
             $idx   = $item[0];
             $depth = $item[1];

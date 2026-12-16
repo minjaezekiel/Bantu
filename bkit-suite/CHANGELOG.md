@@ -1824,3 +1824,157 @@ Machine: 12 hardware threads, f64, numba's default 1 thread.
 across its four parts: **81 mutations, 80 caught, 1 equivalent.** Only **K12**
 remains — docs, samples and the accuracy gates, every number measured from a
 reloaded `.btsd` model. The whole bkit suite: **1,749 assertions, all green.**
+
+---
+
+## Phase K12 — the package, the docs, the samples and the accuracy gates
+
+Machine: 12 hardware threads, f64, numba's default 1 thread. **bkit 1.11.0 → 1.12.0.**
+
+- **[docs]** `docs/bkit.md` (722 lines) — the reference: install, the protocol,
+  every module, every estimator's signature and accessors, the traps, and a
+  **Measured** table in which no number is quoted that was not run.
+- **[docs]** `docs/bkit-tutorial.md` (699 lines, 17 sections) — the teaching
+  path, from one estimator to the adult walk-through, built around the mistakes:
+  the preprocessing leak, the group that straddles the split, inertia as a
+  non-score, accuracy without a base rate, and an iterative fit that hit
+  `max_iter`.
+- **[docs]** `docs/bkit-architecture.md` **§16** — the loader boundary, what the
+  gates measure, the `max_features` table, the six rejected hypotheses, the five
+  defects, and what K12 leaves open.
+- **[feature]** `samples/bkit/get_datasets.sh` — fetches adult, california
+  housing, covertype and wdbc into `${BANTU_BKIT_DATA:-~/.bantu/datasets/bkit}`
+  and verifies the **SHA-256 of the file each gate reads**, which for the two
+  archives is the digest *after* decompression. **No dataset is committed**
+  ([B25]'s method).
+- **[feature]** `samples/bkit/datasets.b` — the four loaders over `arctic`.
+  Adult's 48,842 × 15 in **76 ms**; the train and test frames are concatenated,
+  coded, then split, because coding them separately gives the same string
+  different codes and nothing complains ([K83]).
+- **[feature]** Six runnable programs: `01_estimators.b`, `02_pipeline.b`,
+  `03_selection.b`, `04_boosting.b`, `05_save_load.b`, `06_unsupervised.b`.
+- **[feature]** Six accuracy gates, **every number read from a reloaded `.btsd`
+  model** rather than from the one just fitted:
+
+  | gate | target | measured |
+  |---|---|---|
+  | `gate_adult.b` — GBDT binary, 100 rounds, depth 6 | ≥ 87%, ≥ 0.92 AUC | **87.2612%**, **0.926854** |
+  | `gate_california.b` — GBDT regression, 200 rounds | RMSE ≤ 0.50 | **0.453675** (R² 0.846) |
+  | `gate_covertype.b` — forest, 50,000 rows, 25 × 7 trees | ≥ 85% | **88.5689%** |
+  | `gate_cancer.b` — logistic regression in a scaled pipeline | ≥ 97% | **97.3684%** (AUC 0.997354) |
+  | `gate_synthetic.b` — k-means centroids | 1e-6 | **8.67e-19** |
+  | `gate_synthetic.b` — PCA against `eigh` of the covariance | 1e-8 | **8.33e-16** |
+
+- **[design] The PCA gate as specified could not fail** ([K89]). `PCA.fit` *is*
+  the SVD of the centred matrix, so [§13.1]'s "agrees with numba's SVD to 1e-10"
+  passes at exactly 0.0 and would keep passing with the centring deleted. The
+  gate that can fail is against the eigendecomposition of `X'X/(n−1)` — the
+  route [§10] rejected as the implementation *because* it squares the condition
+  number, which is exactly what a differential reference should be. Both are
+  computed; the tautological one is reported as what it is.
+- **[bug fix] A `Pipeline` forwarded `predict` and nothing else** ([K82]).
+  `$pipe.predict_proba` read as **`null`** — an absent method is `null` in
+  Bantu — so every metric that takes a score (`roc_auc_score`, `log_loss`,
+  `average_precision_score`, `brier_score_loss`) was unreachable from the one
+  place preprocessing belongs. `predict_proba`, `predict_log_proba` and
+  `decision_function` now forward through one `_delegate`, and `predict` was
+  refactored onto the same `_through($X)` so the methods cannot drift in which
+  steps they transform through. A final step that lacks the method is named:
+  *"the final step "reg" is a Ridge, which has no predict_proba()"*.
+- **[bug fix] [perf] The tree grower kept every node's histogram for the whole
+  grow** ([K84]). The covertype gate did not slow down, it **failed** — a 7 MiB
+  dataset exhausted numba's 2 GiB budget. The frontier is consumed with a read
+  cursor and nothing released the consumed entry, so one tree at depth 30 over
+  16,000 × 54 peaked at **1,239 MiB of live arrays**. One line, `$pend[$qi] =
+  null`, takes that to **102 MiB** and 1,866 ms → **1,108 ms** (41% faster, the
+  allocator having been recycling nothing) for a **byte-identical** tree.
+- **[bug fix] The linear models validated in their constructors, not in the
+  `_validateParams` hook** ([K85]), so `set_params({"alpha": -1})` was accepted
+  on every one of them — and `GridSearchCV` never calls a constructor, so a
+  malformed candidate would have been fitted and reported as a result. Six
+  overrides over five shared validators. `Lasso` validates `this._rho()` rather
+  than the dropped `l1_ratio` key, and re-validates after its factory replaces
+  `params_`.
+- **[bug fix] A refused `set_params` left the bad value behind** ([K86]). It
+  wrote each value as it checked it, so a throw on the second key kept the
+  first, and a single bad key kept the bad value. It now validates every key,
+  snapshots `params_`, writes, runs `_validateParams()`, and **rolls back** on a
+  throw.
+- **[bug fix] Every mixture component started from the GLOBAL covariance**
+  ([K87]) — for blobs of σ 0.6 standing 8 apart, ~20× too wide in every
+  direction, when the k-means labels that seeded the means were right there.
+  Each component now starts from **its own** cluster's covariance (a cluster of
+  fewer than two keeps the global one, since a one-point covariance is
+  singular). After **one** EM iteration: mean responsibility **exactly 1.0**
+  against 0.9984 before, an exact 200/200/200 partition, weights exactly 1/3.
+- **[test] That fix falsified a passing assertion, and the assertion was the
+  thing that was wrong.** "Two EM iterations do not claim convergence" was true
+  only because the old initialisation needed several iterations to undo itself.
+  The claim moved to a fixture where the run really is cut short (200 uniform
+  points, 4 components, `max_iter` 2 → not converged, −0.13251, against 15
+  iterations → converged, −0.114763); the blob fixture now asserts that two
+  iterations **are** convergence.
+- **[design] `max_features` is the covertype story, and six other explanations
+  were wrong** ([K88]). At 25 estimators and depth 30 on an identical
+  40,001/9,999 split: `"sqrt"` 83.59% against scikit-learn's 86.47%, 0.33 87.84%
+  against 88.37%, **0.6 88.57% against 88.69%**. Rejected on identical data: the
+  trees themselves (154/507/1,478 leaves against 150/500/1,478), one-vs-rest
+  (scikit-learn's own OvR beat its native multiclass), 256-bin quantisation
+  (binned beat raw), refusing zero-gain splits (no effect at all), the bootstrap
+  RNG (0.6312 distinct against 0.6321 theoretical), and one bootstrap shared by
+  the K class-trees (implemented, ±0.4 points, reverted). The gap shrinking as
+  the draw grows is the signature of scikit-learn's constant-feature rule; the
+  **stronger** version of that rule was implemented and measured **worse** (a
+  tree 1,277 → 1,400 leaves, the forest 0.5905 → 0.5803) and reverted, so the
+  faithful bounded-retry version is [§16.6]'s open item rather than a guess.
+- **[design] Leaf-wise growth loses on real data, and the design doc expected it
+  to win.** On adult, 100 rounds: depth-wise at depth 6 scores **87.26% in
+  2.84 s**, leaf-wise with 31 leaves **87.23% in 3.36 s** — a fraction of a point
+  worse and 18% slower. Depth-wise stays the default; [§7]'s open item is
+  settled by measurement.
+- **[test]** `tests/bkit_base_test.b` 61 → **79** (a `_ThreshClassifier` and a
+  `_Fussy` double, the pipeline's forwarded methods gated bit-identically
+  against the bare last step, the rollback), `tests/bkit_linear_test.b` 135 →
+  **176** (twelve constructor/`set_params` pairs, the Lasso case, and positive
+  controls), `tests/bkit_tree_test.b` 229 → **232** (the grow under a lowered
+  `nd_max_bytes`, calibrated both ways: it completes under 200 MiB with the fix
+  and needs 2 GiB without), `tests/bkit_cluster_test.b` 143 → **152**.
+- **[test] Every sample and every documented example now runs in CI** ([K90])
+  (`tests/bkit_samples_test.sh`, registered in both `ci.yml` jobs; 37 s with no
+  datasets on this machine, 67 run and 5 skipped). The six gates are skipped by
+  name when `get_datasets.sh` has not been run, and the covertype gate needs
+  `BKIT_RUN_GATES=1` on top of that because it takes 217 s. `tests/run_samples.sh`
+  learned the same skips, so a full local gallery run does not quietly become a
+  four-minute one.
+- **[bug fix] Pointing that runner at the docs the first time failed 25 of 60
+  blocks**, which is numba's [B5] correction a second time: a claim that the
+  documented examples work is worth nothing until something executes them. Fixed
+  in the docs, not in the runner — a shell command inside a ```bantu fence (now
+  its own ```sh block); four blocks that were signature *listings* rather than
+  code (now real calls with real arguments, which also documents the defaults);
+  `$X_new`, `$grid`, `$back` and `$dict` used but never introduced;
+  `train_test_split($X, $y, 0.2, true, $y)` **stratifying a continuous target**,
+  which is an error the tutorial was teaching; `LinearSVC` and
+  `KNeighborsClassifier` fitted to a continuous `y`, giving 120 classes and a
+  `margin()` that refuses; and an `arctic.read_csv` example reading
+  `col1, col2, col3` where a headerless frame is **`col0, col1, col2`** — the
+  column names in the one block a reader would copy for their own CSV.
+- **[docs]** `// EXPECT-RAISES` marks the three blocks that demonstrate a
+  refusal (btorch's convention), and the two refusals that shared a block were
+  split, because only the first statement of a raising block ever executes.
+- **[feature]** `.gitignore` un-ignores `samples/bkit/`. `samples/*` stops git
+  descending into the directory, so without it every file of the gallery would
+  have been silently dropped from the commit that claims to add it — the fourth
+  time that trap has been hit in this repository, and the first time it was
+  caught before the commit rather than after.
+- **[feature]** `bkit/package.json` 1.12.0: `docs` now lists all three
+  documents, `samples: samples/bkit/`, and the engine floor re-verified with
+  `bantu engine bkit` (implied 1.4.0 by `nd`, declared `>=1.4.0`).
+
+**K12 IS COMPLETE, AND SO IS bkit.** 12 modules, 10,645 lines, 37 leaf
+estimators and 2 composites, all 39 saving and loading bit-identically; 13 test
+files and **1,820 assertions**, all green; six accuracy gates on real data, every
+number from a reloaded model. What K12 found is the argument for its own
+existence: **1,749 unit assertions all passed while the library could not finish
+a job on real data** — four of the five defects were found by a sample reaching
+for an accessor the tests had never called.

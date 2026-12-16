@@ -1388,6 +1388,63 @@ eq($okSet.get_params().max_leaves, 6, "and a valid max_leaves");
 
 
 
+// ── tier 4: the frontier does not keep every node's histogram ([K84]) ───────
+// A frontier entry carries the node's [features, bins, 3] histogram -- 331 KB
+// at 54 features and 256 bins -- and the queue is drained by an index that
+// moves, not by shortening it. So every node ever pushed used to hold one for
+// the whole grow: a depth-30 tree over 16,000 x 54 peaked at 1,239 MiB of live
+// arrays for a 7 MiB dataset, and a depth-30 forest over 40,000 rows hit
+// numba's 2 GiB ceiling outright, which is how this was found.
+//
+// The gate is a CAP, because a peak is not observable after the fact.
+// Measured on this fixture: 3,989 nodes, which the release makes fit in under
+// 200 MiB and which needs the full 2 GiB without it -- a 400 MiB cap fails
+// before the fix and passes after. The cap here is 256 MiB, between the two.
+//
+// It also asserts the tree is UNCHANGED: releasing a processed entry must not
+// alter a single split, and a node array is compared as bytes.
+print("");
+print("== tier 4: the grower releases what it has finished with ==");
+try {
+nd_seed(5);
+$nMem = 2000;
+$fMem = 54;
+$Xmem = np.random([$nMem, $fMem], 0.0, 1.0);
+$ymem = np.add(np.ravel(np.slice($Xmem, [null, [0, 1, 1]])),
+               np.multiply(np.random([$nMem], 0.0, 1.0), 0.5, null), null);
+$Bmem = tree_bin($Xmem, 256);
+$gmem = np.multiply($ymem, 0.0 - 1.0, null);
+$hmem = np.ones([$nMem], "f64");
+
+def growMem() {
+    $G = tree.TreeGrower(20, 1, 256, 0.0, 0.0, 0.0);
+    $G.known_features(54);
+    $G.reset_importance();
+    return $G.grow($Bmem, $gmem, $hmem, null);
+}
+
+$free = growMem();                       // with the default ceiling
+$wasCap = nd_max_bytes();
+nd_max_bytes(256 * 1048576);
+$capped = null;
+$capErr = "";
+try { $capped = growMem(); } catch ($e) { $capErr = str($e); }
+nd_max_bytes($wasCap);                   // the soft ceiling can be raised back
+eq(nd_max_bytes(), $wasCap, "the cap is restored for everything after this");
+if ($capErr != "") {
+    $R.fail = $R.fail + 1;
+    print("  FAIL  a 3,989-node tree grows under a 256 MiB cap: " + $capErr);
+} else {
+    $R.pass = $R.pass + 1;
+    print("  ok    a " + str(np.shape($capped)[0])
+          + "-node tree grows under a 256 MiB cap");
+    ok(nd_tobytes($capped) == nd_tobytes($free),
+       "and it is byte-identical to the one grown with no cap at all");
+}
+print("        live after the grow: " + str(nd_live_bytes() / 1048576.0)
+      + " MiB (the fixture is " + str($nMem * $fMem / 1048576.0 * 8.0) + " MiB)");
+} catch ($e) { section_threw("tier 4: the grower releases what it has finished with", $e); }
+
 print("");
 print("========================================");
 print("  PASS: " + str($R.pass) + "   FAIL: " + str($R.fail));

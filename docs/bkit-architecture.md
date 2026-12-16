@@ -1882,8 +1882,184 @@ measured from a reloaded `.btsd` model, not from memory.
 
 | # | item | settled by |
 |---|---|---|
-| 1 | leaf-wise vs depth-wise as the default | measured on the adult gate; leaf-wise expected to win, must be shown |
+| 1 | ~~leaf-wise vs depth-wise as the default~~ | **Settled in K12, and the expectation was wrong.** Measured on the adult gate at 100 rounds: depth-wise at depth 6 scores 87.26% in 2.84 s, leaf-wise with `max_leaves` 31 scores 87.23% in 3.36 s. Leaf-wise is a fraction of a point worse and 18% slower here, so depth-wise stays the default and `max_leaves` stays a switch |
 | 2 | is binning reusable outside trees (own `hist_` family)? | if `bsci.stats` histograms want it in stage 6 |
 | 3 | does `tree_hist` want stage 1's threading? | yes in principle; depends on D3 landing first, and the partition is over samples so it is race-free by construction |
 | 4 | ~~SVM: SMO or a linear-only approximation?~~ | **Settled in [§11.8], and neither option as posed.** Full SMO is rejected (two dual coefficients per step is [K35]'s objection at a larger constant, and kernels are the only thing it buys), hinge-via-SGD is rejected (no stopping criterion, and an SVM's answer is a margin), and the choice is the **L2-regularised squared hinge by Newton over the active set** — where a Newton step *is* a weighted ridge solve, so [K32]'s gated machinery does the work |
 | 5 | `nd_argpartition` | **Asked for with a number** ([K73]): `nd_argsort` is 87% of a kNN query (848 µs of 961 at `n = 4,000`), and ten `nd_argmin` passes — a crude partial selection — cost 145 µs. The only call site in this package that would notice is `neighbors.b`'s |
+
+---
+
+## 16. K12 — the package, the gates, and what they found
+
+K12 is `package.json`, `docs/bkit.md`, `docs/bkit-tutorial.md`, `samples/bkit/`
+and the accuracy gates of [§13.1]. Writing the gates is what found five
+defects, which is the reason this phase exists at all: 1,749 unit assertions
+can all pass while the library is unable to finish a job on real data.
+
+### 16.1 The loader, and where interpretation lives ([K83])
+
+`samples/bkit/get_datasets.sh` fetches four public datasets and verifies them by
+SHA-256 — the method `get_mnist.sh` established ([B25]) — and
+`samples/bkit/datasets.b` turns them into arrays. The boundary between the two
+is deliberate: **the script fetches and verifies, and every interpretation of
+the bytes happens in Bantu.** No `sed`, no normalised copy whose digest nobody
+published. The digest checked is the digest of the file the gate READS, so for
+the two archives it is the digest after decompression.
+
+CSV parsing goes through `arctic`, which is an optional dependency of bkit and a
+hard one of the samples. A pure-Bantu CSV reader would be a second
+implementation of something the ecosystem already has natively, and the
+difference is not small: arctic reads adult's 48,842 × 15 in **76 ms**, where a
+per-field Bantu loop is minutes ([K83]).
+
+Two loader rules that are quiet when wrong:
+
+- **Code the train and test frames together.** Categorical codes come from the
+  dictionary of the column they are built over, so coding two files separately
+  gives the same string different codes — and nothing complains. Every loader
+  concatenates, codes, and splits afterwards.
+- **One ragged line types a whole column as text.** `adult.test` opens with
+  `|1x3 Cross validator`; the UCI files are delimited by `", "` while arctic
+  splits on one character, so a numeric column arrives as `" 39"`. `strip()`
+  then `cast("f64")` handles both, and is idempotent on a column that was
+  already numeric.
+
+### 16.2 What the gates measure
+
+Every number is read from a **reloaded `.btsd` model**, never from the one just
+fitted, because that is what [B25] established and what `persist.b` was built
+for.
+
+| gate | configuration | target | measured |
+|---|---|---|---|
+| GBDT binary | adult, canonical test file, 100 rounds, depth 6 | ≥ 87%, ≥ 0.92 AUC | **87.26%**, **0.9269** |
+| GBDT regression | california housing, 200 rounds, depth 6 | RMSE ≤ 0.50 | **0.4537** (R² 0.846) |
+| Random forest | covertype 50,000 rows, 25 estimators, depth 30 | ≥ 85% | **88.57%** |
+| Logistic regression | breast cancer, scaled pipeline | ≥ 97% | **97.37%** (AUC 0.9974) |
+| k-means | synthetic blobs | centroids within 1e-6 | **8.7e-19** |
+| PCA | synthetic, against `eigh` of the covariance | 1e-10 | **8.3e-16** |
+
+**The PCA gate as written was a tautology, and the sample says so** ([K89]). `PCA.fit`
+IS the SVD of the centred matrix, so comparing it with that SVD passes at
+exactly 0.0 and would keep passing if the centring were dropped. The gate that
+can fail is the one against the other route to the same answer — the
+eigenvectors of `X'X/(n-1)`, which §10 rejected as the implementation precisely
+because it squares the condition number. Both are computed; the tautological one
+is reported as what it is.
+
+### 16.3 `max_features` on covertype, and the gap that closes with it ([K88])
+
+The forest gate is the one that did not pass on the first attempt, and chasing
+it produced the most useful measurement in the phase. Against scikit-learn's
+matched one-vs-rest forest on the **identical** 40,001/9,999 split (25
+estimators, depth 30):
+
+| `max_features` | bkit | scikit-learn | gap |
+|---|---|---|---|
+| `"sqrt"` (7 of 54) | 83.59% | 86.47% | −2.9 points |
+| 0.33 (17 of 54) | 87.84% | 88.37% | −0.5 points |
+| 0.6 (32 of 54) | **88.57%** | 88.69% | **−0.1 points** |
+
+Two things follow. The gate uses 0.6, because on this dataset `"sqrt"` is
+simply worse for both implementations — 44 of covertype's 54 columns are binary
+indicators, and most are constant inside any deep node. And **the discrepancy
+with scikit-learn is a function of the draw size**: it is concentrated where the
+draw is small and vanishes where it is large, which is the signature of the one
+hypothesis still standing (§16.6).
+
+What was measured and **ruled out** along the way, each on identical data:
+
+| hypothesis | test | verdict |
+|---|---|---|
+| the trees themselves differ | one tree, depth 8/12/20, same rows | **no**: 154/507/1,478 leaves against scikit-learn's 150/500/1,478, MSE within 0.01 |
+| one-vs-rest costs accuracy | scikit-learn's own OvR forest of regression trees vs its native multiclass | **no**, and the opposite: OvR scored 0.8519 against 0.8437 at depth 20 |
+| 256-bin quantisation | scikit-learn on quantile-binned features | **no**: 0.8559 binned against 0.8519 raw |
+| refusing zero-gain splits | allowed them, remeasured | **no effect at all**: 0.5905 both ways |
+| the bootstrap RNG | 40,000 draws: distinct fraction and range | **no**: 0.6312 against the theoretical 0.6321 |
+| one bootstrap shared by the K class-trees | drew one per class-tree | **no measurable effect**: +0.07 and −0.44 points on two configurations, so it was reverted |
+
+### 16.4 Five defects the gates found
+
+1. **A `Pipeline` could not produce probabilities** ([K82]). It forwarded
+   `predict` and `transform` and nothing else, so `roc_auc_score`, `log_loss`,
+   `average_precision_score` and `brier_score_loss` were all unreachable from a
+   pipeline — which is exactly where a classifier's scaling belongs. It now
+   forwards `predict_proba`, `predict_log_proba` and `decision_function`, and
+   names the final step and the method when it cannot.
+2. **The grower kept every node's histogram for the whole grow** ([K84]). A
+   frontier entry carries the node's `[features, bins, 3]` histogram — 331 KB at
+   54 features — and the queue is drained by a moving index rather than
+   shortened, so nothing was ever released. One tree at depth 30 over 16,000 × 54
+   peaked at **1,239 MiB of live arrays for a 7 MiB dataset**, and the first
+   depth-30 forest over 40,000 rows hit numba's 2 GiB ceiling outright. Nulling
+   the popped entry took the same tree to **102 MiB and made it 41% faster**,
+   and the tree is byte-identical.
+3. **`linear.b` validated in its constructors and never overrode
+   `_validateParams`** ([K85]). It is the one module written before that hook
+   existed, so `Ridge(-1.0, true)` was refused while
+   `Ridge(1.0, true).set_params({"alpha": -1.0})` was accepted — and
+   `GridSearchCV` never calls a constructor. All eight linear models now
+   validate through the hook, which is the routine their constructors call.
+4. **A refused `set_params` left the bad value behind** ([K86]). It wrote each
+   key as it walked the dict and validated at the end, so a caught error left
+   the estimator holding the rejected value, and a two-key dict whose second key
+   was unknown had already written the first. Keys are now all checked before
+   any value is written, and a rejected value rolls the dict back.
+5. **Every mixture component started from the data's GLOBAL covariance**
+   ([K87]). For blobs of σ 0.6 standing 8 apart that is ~20 times too wide, so
+   the first E step hands out nearly uniform responsibilities. Each component now
+   starts from its own k-means cluster plus `reg_covar·I`, which is what
+   scikit-learn's `_initialize` does; one EM step on separated blobs is then
+   already exact (mean responsibility 1.0 against 0.9984).
+
+Defect 5 also exposed an assertion that was reading the old behaviour: a test
+claimed two iterations on separated blobs "do not claim convergence", which is
+now false **and should be** — the fit is at its optimum after two steps, and the
+two runs agree to every digit. The claim moved to a fixture where a run really
+is cut short.
+
+### 16.5 The documented examples are executed ([K90])
+
+`tests/bkit_samples_test.sh` runs every sample in `samples/bkit/` and extracts
+and runs **every ```bantu block in both documents** — 61 of them — with a shared
+preamble defining the names the prose introduces. A block that demonstrates a
+refusal carries `// EXPECT-RAISES` and is required to fail; a block that reads a
+real dataset carries `// NEEDS-DATASETS` and is skipped *loudly* when
+`get_datasets.sh` has not been run, on the same condition as the gate it
+mirrors. It is registered in both jobs of `.github/workflows/ci.yml`, and takes
+37 s on a runner with no datasets.
+
+This exists because of numba's [B5] correction — "documented examples run in CI"
+claimed and false — and the first run justified it: **25 of 60 blocks failed.**
+Not one was a library defect. A shell command inside a ```bantu fence; four
+signature *listings* that no reader could run; names used but never introduced;
+`train_test_split` **stratifying a continuous target**, which is an error the
+tutorial was teaching; a classifier fitted to a continuous `y`, giving 120
+classes and a `margin()` that refuses; and an `arctic.read_csv` example naming
+`col1, col2, col3` where a headerless frame is `col0, col1, col2` — in the one
+block a reader would copy for their own CSV. Every fix went into the
+documentation rather than into the runner.
+
+A gate must print `RESULT: ALL GREEN`; a demonstration program only has to run
+clean, because requiring a verdict from a program that checks nothing is a
+verdict nobody earned.
+
+### 16.6 What K12 leaves open
+
+**scikit-learn does not count a constant feature against `max_features`.** Its
+splitter keeps drawing while every feature drawn so far was constant within the
+node; bkit draws `max_features` once and a node whose draw contains nothing
+splittable becomes a leaf. The accuracy table in §16.3 has exactly that shape —
+the gap is largest where the draw is smallest — so this is the standing
+hypothesis.
+
+It is **not** fixed here, and the reason is a measurement. The *stronger* rule —
+draw only among features that can split — was implemented and measured: it made
+a single tree larger (1,277 → 1,400 leaves) and a forest slightly **worse**
+(0.5905 → 0.5803 on a 16,000-row split, 4,000 test rows). That rule overshoots
+scikit-learn's, whose guarantee is only that *at least one* non-constant feature
+is considered, and the one measurement against it was on too few test rows to
+resolve a point of accuracy. The faithful version, and a fixture large enough to
+measure it, is the work; a change made on the strength of this evidence would be
+a guess.

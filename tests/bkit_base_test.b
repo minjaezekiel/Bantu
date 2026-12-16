@@ -82,6 +82,41 @@ class _MeanRegressor extends Estimator {
 }
 def MeanRegressor() { return new _MeanRegressor(); }
 
+// A classifier double that implements the three prediction methods a Pipeline
+// has to forward: predict_proba, predict_log_proba and decision_function. It
+// thresholds one feature, so every one of them is a closed form the test can
+// check rather than a number it has to trust.
+class _ThreshClassifier extends Estimator {
+    def init($t) {
+        super();
+        this.name_   = "ThreshClassifier";
+        this.task_   = "classifier";
+        $v = $t;  if ($v == null) { $v = 0.0; }
+        this.params_ = {"t": $v};
+    }
+    def fit($X, $y) { this.fitted_ = true; return this; }
+    def _score($X) {
+        this._check_fitted("ThreshClassifier.decision_function");
+        return nd_subtract(nd_ravel(nd_slice(base._asarray($X), [null, [0, 1, 1]])),
+                           this.params_.t, null);
+    }
+    def decision_function($X) { return this._score($X); }
+    def predict_proba($X) {
+        $z = this._score($X);
+        $p1 = nd_divide(1.0, nd_add(1.0, nd_exp(nd_multiply($z, 0.0 - 1.0, null),
+                                                null), null), null);
+        $n = nd_shape($p1)[0];
+        return nd_concat([nd_reshape(nd_subtract(1.0, $p1, null), [$n, 1]),
+                          nd_reshape($p1, [$n, 1])], 1);
+    }
+    def predict_log_proba($X) { return nd_log(this.predict_proba($X), null); }
+    def predict($X) {
+        return nd_astype(nd_greater(this._score($X), 0.0, null), "f64");
+    }
+    def clone() { return ThreshClassifier(this.params_.t); }
+}
+def ThreshClassifier($t) { return new _ThreshClassifier($t); }
+
 // A deliberately BROKEN estimator: it forgets clone(). The protocol check must
 // catch it, because the whole point of tier 3 is catching this at the point of
 // writing rather than inside a grid search.
@@ -236,6 +271,53 @@ try { $np2.set_params({"opt": 7.0}); } catch ($e) { $nullOk = false; }
 ok($nullOk, "a parameter whose value is null is still settable");
 eqs($np2.get_params().opt, 7.0, "  and the new value took");
 
+// ── 3b. a REFUSED set_params changes nothing ([K86]) ────────────────────────
+// It used to write each key as it walked the dict and validate at the end, so a
+// rejected value stayed in params_ and a caller who caught the error and fitted
+// anyway fitted WITH it -- and a two-key dict whose second key was unknown had
+// already written the first.
+print("");
+print("-- set_params rolls back --");
+class _Fussy extends Estimator {
+    def init($k) {
+        super();
+        this.name_   = "Fussy";
+        this.task_   = "transformer";
+        $v = $k;  if ($v == null) { $v = 1.0; }
+        this.params_ = {"k": $v, "j": 2.0};
+        this._validateParams();
+    }
+    def _validateParams() {
+        if (type(this.params_.k) != "number" || this.params_.k < 0.0) {
+            throw "Fussy: k must be a number >= 0, got " + str(this.params_.k);
+        }
+        return null;
+    }
+    def fit($X, $y) { this.fitted_ = true; return this; }
+    def transform($X) {
+        this._check_fitted("Fussy.transform");
+        return nd_add(base._asarray($X), this.params_.k, null);
+    }
+    def clone() { return Fussy(this.params_.k); }
+}
+def Fussy($k) { return new _Fussy($k); }
+
+$fz = Fussy(3.0);
+$fz.fit($X, null);
+raises(def() { return $fz.set_params({"k": 0.0 - 1.0}); },
+       "set_params refuses a value _validateParams rejects");
+eqs($fz.get_params().k, 3.0, "and the old value is still there afterwards");
+ok($fz.fitted(), "and the fit is still valid, because nothing changed");
+raises(def() { return $fz.set_params({"j": 9.0, "nosuch": 1.0}); },
+       "a dict with an unknown key is refused as a whole");
+eqs($fz.get_params().j, 2.0,
+    "and its VALID key was not written either -- all or nothing");
+// A multi-key dict where the rejected value comes first must not leave the
+// later key applied, and vice versa.
+raises(def() { return $fz.set_params({"k": 0.0 - 5.0, "j": 7.0}); },
+       "a dict whose first value is invalid is refused");
+eqs($fz.get_params().j, 2.0, "and the second key was rolled back with it");
+
 // ── 4. clone isolation, which is the one that matters (K2) ──────────────────
 print("");
 print("-- clone --");
@@ -318,12 +400,53 @@ raises(def() { return base.Pipeline([]).fit($X, $y); }, "an empty pipeline refus
 raises(def() { return base.Pipeline([["bad", AddConst(1.0), "extra"]]); },
        "a malformed step is rejected at construction");
 
+// ── 6b. a Pipeline forwards the prediction methods that are not `predict` ───
+// Without these, every metric that takes a SCORE -- roc_auc_score, log_loss,
+// average_precision_score, brier_score_loss -- is unreachable from a pipeline,
+// which is exactly where the scaling a classifier needs belongs ([K82]).
+print("");
+print("-- Pipeline forwards predict_proba and friends --");
+$cpipe = base.Pipeline([["a", AddConst(1.0)], ["clf", ThreshClassifier(0.5)]]);
+$cpipe.fit($X, $y);
+eqs($cpipe.task(), "classifier", "a pipeline ending in a classifier IS one");
+$Xt = nd_add($X, 1.0, null);
+$bare = ThreshClassifier(0.5);
+$bare.fit($Xt, $y);
+ok(nd_tobytes($cpipe.predict_proba($X)) == nd_tobytes($bare.predict_proba($Xt)),
+   "predict_proba equals the last step applied to the transformed X, bit for bit");
+ok(nd_tobytes($cpipe.decision_function($X)) == nd_tobytes($bare.decision_function($Xt)),
+   "and so does decision_function");
+ok(nd_tobytes($cpipe.predict_log_proba($X)) == nd_tobytes($bare.predict_log_proba($Xt)),
+   "and predict_log_proba");
+// The methods must AGREE with each other, which is what catches a forward that
+// transforms through the wrong number of steps: one extra AddConst still gives
+// a plausible probability, but not one that matches the argmax.
+$am = nd_astype(nd_argmax($cpipe.predict_proba($X), 1, false), "f64");
+ok(nd_tobytes($am) == nd_tobytes($cpipe.predict($X)),
+   "argmax(predict_proba) == predict, so both walk the same steps");
+// And a pipeline that cannot forward says which step and which method.
+$rpipe = base.Pipeline([["a", AddConst(1.0)], ["m", MeanRegressor()]]);
+$rpipe.fit($X, $y);
+raises(def() { return $rpipe.predict_proba($X); },
+       "predict_proba on a pipeline ending in a regressor raises");
+$msg = "";
+try { $rpipe.predict_proba($X); } catch ($e) { $msg = str($e); }
+ok(indexOf($msg, "MeanRegressor") >= 0 && indexOf($msg, "predict_proba") >= 0,
+   "and the message names the final step and the missing method");
+raises(def() { return base.Pipeline([["a", AddConst(1.0)],
+                                     ["clf", ThreshClassifier(0.5)]]).predict_proba($X); },
+       "predict_proba before fit raises");
+
 // ── 7. the protocol check itself ────────────────────────────────────────────
 // Tier 3's mechanism. Every later phase appends its estimators to this list.
 print("");
 print("-- the protocol check over every estimator here --");
 $registry = [["AddConst",      AddConst(1.0)],
              ["MeanRegressor", MeanRegressor()],
+             ["ThreshClassifier", ThreshClassifier(0.5)],
+             ["Fussy",         Fussy(1.0)],
+             ["ClassifierPipeline",
+              base.Pipeline([["a", AddConst(1.0)], ["clf", ThreshClassifier(0.5)]])],
              ["Pipeline",      base.Pipeline([["a", AddConst(1.0)], ["m", MeanRegressor()]])]];
 $i = 0;
 while ($i < len($registry)) {

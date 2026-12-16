@@ -662,17 +662,45 @@ class _GaussianMixture extends Estimator {
         $lab = np.astype($km.labels(), "f64");
         $means = $km.cluster_centers();
         $weights = np.divide(np.bincount(np.astype($lab, "i64"), $k), 1.0 * $n, null);
-        // Every component starts from the data's own covariance, regularised.
-        // A per-cluster covariance would be singular whenever a cluster has
-        // fewer rows than features, which is ordinary at initialisation.
-        $ctr = np.subtract($A, np.reshape(np.mean($A, 0, false), [$f]), null);
-        $base0 = np.add(np.divide(np.matmul(np.transpose($ctr, null), $ctr),
-                                  1.0 * $n, null),
-                        np.multiply(np.identity($f), this.params_.reg_covar, null),
-                        null);
+        // ── each component starts from ITS OWN cluster's covariance ([K87]) ──
+        // Every component used to start from the data's GLOBAL covariance, on
+        // the grounds that a per-cluster one is singular when a cluster has
+        // fewer rows than features. That is what `reg_covar` is for -- it is
+        // added to the diagonal here exactly as scikit-learn's `_initialize`
+        // does -- and the global covariance is not a conservative choice, it is
+        // a wrong one: for three blobs of sigma 0.6 standing 8 apart it is
+        // ~20 times too wide, so the first E step gives almost uniform
+        // responsibilities and EM converges in a handful of iterations onto a
+        // partition that merges two blobs and splits a third. Measured on
+        // samples/bkit/06_unsupervised.b: weights (0.667, 0.201, 0.133) where
+        // the truth is a third each, and a mean responsibility of 0.88.
+        //
+        // The fallback for a cluster with no rows at all is the global
+        // covariance -- KMeans relocates empty clusters, so it should be
+        // unreachable, but a zero matrix plus reg_covar*I is a component with
+        // no width rather than an error.
+        $ctrAll = np.subtract($A, np.reshape(np.mean($A, 0, false), [$f]), null);
+        $reg = np.multiply(np.identity($f), this.params_.reg_covar, null);
+        $global0 = np.add(np.divide(np.matmul(np.transpose($ctrAll, null), $ctrAll),
+                                    1.0 * $n, null), $reg, null);
         $covs = [];
         $j = 0;
-        while ($j < $k) { append($covs, $base0); $j = $j + 1; }
+        while ($j < $k) {
+            // nd_compress with no axis FLATTENS, so the rows are selected by
+            // index: compress the row numbers, then take.
+            $rows = np.astype(np.compress(np.equal($lab, 1.0 * $j, null),
+                                          np.arange(0.0, 1.0 * $n, 1.0)), "i64");
+            $mine = np.take($A, $rows, 0);
+            $nj = np.shape($mine)[0];
+            if ($nj < 1) { append($covs, $global0); }
+            else {
+                $cj = np.subtract($mine,
+                                  np.reshape(np.mean($mine, 0, false), [$f]), null);
+                append($covs, np.add(np.divide(np.matmul(np.transpose($cj, null), $cj),
+                                               1.0 * $nj, null), $reg, null));
+            }
+            $j = $j + 1;
+        }
 
         $prev = null;
         $lb = 0.0;

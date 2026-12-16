@@ -459,56 +459,141 @@ exposes, not the headline output.**
 
 Design in [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) §12.
 
-## Phase K12 — The package, docs, samples, gates
-`package.json` (with the `bantu` engine floor), `docs/bkit.md`,
-`docs/bkit-tutorial.md`, `samples/bkit/`, and the accuracy gates:
+## Phase K12 — The package, docs, samples, gates ✅
+- [x] `bkit/package.json` at 1.12.0, `docs` listing all three documents,
+      `samples: samples/bkit/`, engine floor re-verified with `bantu engine bkit`
+- [x] `docs/bkit.md` — the reference, 722 lines, every number measured
+- [x] `docs/bkit-tutorial.md` — the teaching path, 699 lines, 17 sections
+- [x] `samples/bkit/` — `get_datasets.sh`, `datasets.b`, six programs, six gates
+- [x] all six accuracy gates green, every number from a **reloaded** `.btsd`
+- [x] `tests/bkit_samples_test.sh` — **every sample and every documented example
+      executed in CI**, registered in `.github/workflows/ci.yml` (both jobs), and
+      `samples/bkit/` un-ignored in `.gitignore`, which `samples/*` would
+      otherwise have dropped from this very commit for the fourth time
 
-| gate | dataset | target |
+| gate | configuration | target | **measured** |
+|---|---|---|---|
+| GBDT binary | adult, canonical test file, 100 rounds, depth 6 | ≥ 87% accuracy, ≥ 0.92 ROC-AUC | **87.2612%**, **0.926854** |
+| GBDT regression | california housing, 200 rounds, depth 6 | RMSE ≤ 0.50 | **0.453675** (R² 0.846) |
+| Random forest | covertype, 50,000 rows, 25 estimators, depth 30 | ≥ 85% accuracy | **88.5689%** |
+| Logistic regression | breast cancer (wdbc), scaled pipeline | ≥ 97% accuracy | **97.3684%** (AUC 0.997354) |
+| k-means | synthetic, known centroids | within 1e-6 | **8.67e-19** |
+| PCA | synthetic, against `eigh` of the covariance | 1e-10 | **8.33e-16** |
+
+Datasets are fetched and SHA-256 verified by `samples/bkit/get_datasets.sh`
+into `~/.bantu/datasets/bkit`, **never committed** — the method `get_mnist.sh`
+established ([B25]).
+
+**The PCA gate as specified is a tautology and the sample says so** ([K89]).
+`PCA.fit` *is* the SVD of the centred matrix, so comparing it with that SVD
+passes at exactly 0.0 and would keep passing if the centring were dropped. The
+gate that can fail is against the other route to the same answer — the
+eigenvectors of `X'X/(n−1)`, which §10 rejected as the implementation precisely
+because it squares the condition number. Both are computed; the tautological one
+is reported as what it is.
+
+**Building the gates found five defects in the library**, each fixed with a
+test that fails without the fix:
+
+| | defect | found by |
 |---|---|---|
-| GBDT binary | adult / census income | **≥ 87% accuracy, ≥ 0.92 ROC-AUC** |
-| GBDT regression | california housing | **RMSE ≤ 0.50** |
-| Random forest | covertype subset | ≥ 85% accuracy |
-| Logistic regression | breast cancer | ≥ 97% accuracy |
-| k-means | synthetic, known centroids | within 1e-6 |
-| PCA | synthetic | agrees with numba's SVD to 1e-10 |
+| [K82] | `Pipeline` forwarded only `predict`, so `predict_proba` on a classifier pipeline read as `null` rather than raising | the breast-cancer gate |
+| [K84] | the tree grower held every frontier entry alive for the whole grow — 1,239 MiB of live arrays for a 7 MiB dataset | the covertype gate, which hit numba's limit |
+| [K85] | the linear models validated in the constructor, not in `_validateParams`, so `set_params` accepted a negative `alpha` | writing §8 of the tutorial |
+| [K86] | `set_params` wrote values as it checked them, leaving a refused call half-applied | the same |
+| [K87] | `GaussianMixture` initialised every component from the **global** covariance, a worse start than the k-means labels it already had | writing §13 of the tutorial |
 
-Datasets fetched and SHA-256 verified, **never committed** — the method
-`get_mnist.sh` established ([B25]). Every gate measured from a **reloaded**
-`.btsd` model.
+**`max_features` is the covertype story** ([K88]). On an identical 40,001/9,999
+split at 25 estimators and depth 30: at `"sqrt"` bkit scores 83.59% against
+scikit-learn's 86.47%, at 0.33 87.84% against 88.37%, and at 0.6 **88.57%
+against 88.69%**. The gap shrinks with the draw size, which is the signature of
+scikit-learn's rule that a *constant* feature does not count against
+`max_features` — recorded as an open item rather than guessed at. Six other
+explanations were tested against scikit-learn on identical data and all
+rejected: the trees themselves, one-vs-rest, 256-bin quantisation, refusing
+zero-gain splits, the bootstrap RNG, and one bootstrap shared across the K
+class-trees. A seventh — drawing only among features that can still split — was
+implemented, measured worse, and reverted.
+
+Design in [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) §16.
 
 ---
 
 ## Where to resume
 
-**K0–K11 are done. Only K12 remains** — the package docs, the samples and the
-accuracy gates.
+**bkit is COMPLETE. K0–K12 are all done**, and there is no next phase in this
+roadmap. The package is 12 modules and 10,645 lines of Bantu over numba's `nd_*`
+and the `tree_` family, 37 leaf estimators and 2 composites, all 39 of which
+save and load bit-identically, gated by 13 test files and **1,820 assertions**,
+all green, plus six accuracy gates on real data.
 
-**K12's gates are the ones `persist.b` was built for**: every number is measured
-from a **reloaded** `.btsd` model rather than from memory, which is the method
-[B25] established and the reason btorch quotes its MNIST figures from a reloaded
-checkpoint. The datasets are fetched and SHA-256 verified, never committed.
+**What is open, and deliberately so:**
 
-| gate | dataset | target |
-|---|---|---|
-| GBDT binary | adult / census income | **≥ 87% accuracy, ≥ 0.92 ROC-AUC** |
-| GBDT regression | california housing | **RMSE ≤ 0.50** |
-| Random forest | covertype subset | ≥ 85% accuracy |
-| Logistic regression | breast cancer | ≥ 97% accuracy |
-| k-means | synthetic, known centroids | within 1e-6 |
-| PCA | synthetic | agrees with numba's SVD to 1e-10 |
+1. **The `max_features` gap on covertype** ([K88]). bkit is 0.1 points behind
+   scikit-learn at `max_features` 0.6 and 2.9 points behind at `"sqrt"` on an
+   identical split. The gap closing as the draw grows is the signature of
+   scikit-learn's rule that a **constant feature does not count against the
+   draw** — it keeps drawing until it has `max_features` features that *can*
+   split, up to a bounded number of attempts. The naive version of that rule
+   was implemented and measured **worse** (a single tree grew from 1,277 to
+   1,400 leaves, the forest fell 0.5905 → 0.5803), so the real rule is the
+   bounded-retry one, and it needs its own differential test before it lands.
+   Do not change the draw without re-running `samples/bkit/gate_covertype.b`.
+2. **Leaf-wise growth loses on real data** and the architecture doc expected it
+   to win. On adult, depth-wise at depth 6 scores 87.26% in 2.84 s; leaf-wise
+   with 31 leaves scores 87.23% in 3.36 s — a fraction of a point worse and 18%
+   slower. Depth-wise stays the default; the finding is recorded, not fixed.
+3. **No calibration.** `LinearSVC` has a margin and no `predict_proba`, and no
+   estimator has a Platt or isotonic wrapper. That is a package, not a defect.
+4. **The covertype gate costs 217 s** (209 s of it the fit), which is why it is
+   a sample and not a test. `BKIT_COV_ROWS` and `BKIT_COV_TREES` shrink it.
 
-**Three things K12 should not rediscover.** The accuracy numbers are the first
-in this package measured on **real** data rather than on a fixture, so the
-fetch-and-verify script is part of the gate, not a convenience. `docs/bkit.md`
-and `docs/bkit-tutorial.md` do not exist yet and are listed in `package.json`'s
-`docs` field, which currently points only at the architecture doc. And the
-standing rule from K11's four batteries still applies to anything K12 adds:
-**gate every accessor an estimator exposes, not the headline output** ([K80]).
+**The documented examples are executed, not merely written** ([K90]). 61 ```bantu
+blocks across `docs/bkit.md` and `docs/bkit-tutorial.md` are extracted and run
+by `tests/bkit_samples_test.sh`, with a shared preamble for the names the prose
+introduces; a block that demonstrates an error is marked `// EXPECT-RAISES` and
+is **required** to fail. Pointing the runner at them the first time found **25
+broken blocks of 60** — a shell line inside a ```bantu fence, four blocks that
+were signature listings rather than code, `$X_new` and `$grid` and `$back` never
+defined, `train_test_split` stratifying a continuous target, `LinearSVC.margin`
+on 120 classes, and an arctic example that said `col1, col2, col3` where a
+headerless frame is `col0, col1, col2`. That is numba's [B5] correction again:
+a claim that the examples work is worth nothing until something runs them.
 
-**K0–K7 are done, and K8's boosters are done; the forests are what remains of K8.** It inherits
-a split finder that has already been checked against an independent criterion
-([K42]), so the new work is the boosting loop, histogram subtraction, the four
-objectives and early stopping — not split finding.
+**What a reader should do first:** run `samples/bkit/get_datasets.sh`, then
+`bantu run samples/bkit/gate_adult.b`. If that prints `RESULT: ALL GREEN` the
+whole stack — arctic's CSV reader, the booster, `persist.b` and the metrics —
+is working on real data in under three seconds of fit.
+
+**How to run everything:**
+
+```sh
+B=./bantu-src/compiler/build/bantu
+for t in tests/bkit_*_test.b; do $B run "$t" | tail -2; done   # 1,820 assertions
+BANTU=$B bash tests/bkit_samples_test.sh        # samples + 61 doc blocks (37 s)
+bash samples/bkit/get_datasets.sh               # 79 MB on disk, SHA-256 verified
+BKIT_RUN_GATES=1 BANTU=$B bash tests/bkit_samples_test.sh   # + covertype (~4 min)
+```
+
+**Three things the gates taught, which outlive this phase.** The accuracy
+numbers are the first in this package measured on **real** data rather than on a
+fixture, and the fetch-and-verify script is part of the gate, not a convenience.
+Every gate reads a **reloaded** model, which is the method [B25] established and
+the reason a reload defect cannot hide behind a fitted one. And the standing
+rule from K11's four batteries held again: **gate every accessor an estimator
+exposes, not the headline output** ([K80]) — four of K12's five defects were
+found by a sample reaching for an accessor the tests had never called.
+
+---
+
+## History — what later phases inherited
+
+
+
+**What K8 inherited** (kept because the reasoning still governs `ensemble.b`):
+a split finder already checked against an independent criterion ([K42]), so the
+new work was the boosting loop, histogram subtraction, the four objectives and
+early stopping — not split finding.
 
 **Two things K8 should not rediscover:**
 1. **True multiclass Gini needs `tree_best_split` to take a LIST of
@@ -523,16 +608,17 @@ objectives and early stopping — not split finding.
    and hessians to a tolerance with the worst observed difference printed, and
    both histograms required to choose an identical split.
 
-`base.b` is 391 lines, `preprocess.b` 1,011, `selection.b` 1,051, `metrics.b` 695,
-`linear.b` 857, `compose.b` 512, `tree.b` 870, `ensemble.b` 1,290 and `decompose.b` 271, `cluster.b` 779, `neighbors.b` 1,140 and `persist.b` 399, over the
+`base.b` is 776 lines, `preprocess.b` 1,125, `selection.b` 1,051, `metrics.b` 695,
+`linear.b` 993, `compose.b` 605, `tree.b` 1,086, `ensemble.b` 1,430, `decompose.b` 308,
+`cluster.b` 878, `neighbors.b` 1,299 and `persist.b` 399 — **10,645 lines** over the
 `tree_` family in `bantu-src/compiler/src/tree_native.hpp`;
-`tests/bkit_base_test.b` is 61 assertions,
+`tests/bkit_base_test.b` is 79 assertions,
 `tests/bkit_preprocess_test.b` 174, `tests/bkit_selection_test.b`
-117, `tests/bkit_metrics_test.b` 123, `tests/bkit_linear_test.b` 135,
-`tests/bkit_compose_test.b` 77, `tests/bkit_tree_test.b` 229,
+117, `tests/bkit_metrics_test.b` 123, `tests/bkit_linear_test.b` 176,
+`tests/bkit_compose_test.b` 77, `tests/bkit_tree_test.b` 232,
 `tests/bkit_ensemble_test.b` 210, `tests/bkit_decompose_test.b` 44,
-`tests/bkit_cluster_test.b` 143, `tests/bkit_neighbors_test.b` 192, `tests/bkit_persist_test.b` 152 and
-`tests/bkit_protocol_test.b` 78 registry entries — **1,749 assertions**, all
+`tests/bkit_cluster_test.b` 152, `tests/bkit_neighbors_test.b` 192, `tests/bkit_persist_test.b` 152 and
+`tests/bkit_protocol_test.b` 92 (78 registry entries) — **1,820 assertions**, all
 green. Read
 [`../docs/bkit-architecture.md`](../docs/bkit-architecture.md) first, then
 [`DECISIONS.md`](DECISIONS.md).
@@ -541,7 +627,8 @@ Ecosystem **stage 2** (the engine field) landed first, as required, and
 `bkit/package.json` declares `"bantu": ">=1.4.0"` — verified against the floor
 its own sources imply with `bantu engine bkit`.
 
-What K6 inherits and should not re-invent:
+The traps every phase from K6 on had to respect, and which anything built
+on bkit still must:
 
 * every estimator is `_Name` plus a same-named factory `def Name(...)`, because
   a `def Name()` shadows a `class Name`, and `new Name(...)` inside the factory

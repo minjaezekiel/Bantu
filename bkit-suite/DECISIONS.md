@@ -2873,3 +2873,313 @@ reaches them is real rather than defensive: **a half-fitted pipeline.**
 composite can report `fitted()` while a child does not, through the public API.
 Saving it would write a file with a hole in it; it is now refused, naming the
 step.
+
+---
+
+### K82 — a Pipeline forwarded `predict` and nothing else
+
+Found by the breast-cancer gate, which wanted `roc_auc_score` and therefore
+`predict_proba`, from the one place preprocessing belongs. `$pipe.predict_proba`
+read as **`null`** — a missing method is `null` in Bantu, not an error — so the
+call failed one frame later, inside `nd_*`, with a message about the array layer.
+
+Every metric that takes a **score** rather than a label — `roc_auc_score`,
+`log_loss`, `average_precision_score`, `brier_score_loss` — was unreachable
+from a pipeline. That is not a missing convenience: a scaled logistic regression
+is the canonical pipeline, and the probabilities are the reason to fit one.
+
+`predict_proba`, `predict_log_proba` and `decision_function` now forward through
+one `_delegate($X, $name, $fn)`, and `predict` itself was refactored onto the
+same `_through($X)` helper so the two cannot drift in **which steps they
+transform through** — a pipeline that transformed through the final step in one
+method and not the other would be a far quieter bug than the one being fixed.
+
+**The final step is asked for the method rather than assumed to have it.**
+Because an absent method is `null`, the guard can name both the estimator and
+the method:
+
+```
+Pipeline.predict_proba: the final step "reg" is a Ridge, which has no
+predict_proba(). A pipeline forwards only what its last step implements.
+```
+
+**Rejected: synthesising probabilities from `decision_function`.** A sigmoid
+over a margin is a calibration, Platt's needs a held-out fit, and inventing one
+inside a forwarding method would return numbers that look like probabilities and
+are not. A pipeline forwards what its last step implements, and nothing else.
+
+---
+
+### K83 — the loader verifies bytes in `sh` and interprets them in Bantu
+
+The datasets are fetched and SHA-256 verified by `samples/bkit/get_datasets.sh`
+and never committed — [B25]'s method, for the same reason: a repository is not a
+data store, and a checksum is a better promise than a copy.
+
+The boundary between the script and `datasets.b` is the decision. **The script
+fetches and verifies; every interpretation of the bytes happens in Bantu.** No
+`sed` normalising a delimiter, no awk dropping a header, no intermediate file
+whose digest nobody published. The digest checked is the digest of the file the
+gate **reads**, which for the two archives means after decompression — a digest
+of a `.gz` proves the download and not the data.
+
+CSV parsing goes through **arctic**, an optional dependency of bkit and a hard
+one of the samples. A pure-Bantu reader would be a second implementation of
+something the ecosystem has natively, and the difference is not marginal: arctic
+reads adult's 48,842 × 15 in **76 ms**, where a per-field Bantu loop is minutes.
+
+Two loader rules that are silent when broken, both of which cost a debugging
+round:
+
+- **Code the train and test frames together.** A categorical code comes from the
+  dictionary of the column it is built over, so coding two files separately
+  gives the same string different codes — and nothing complains, because both
+  frames are internally consistent. Every loader concatenates, codes, and splits
+  afterwards.
+- **One ragged line types a whole column as text.** `adult.test` opens with
+  `|1x3 Cross validator`, and the UCI files are delimited by `", "` where arctic
+  splits on one character, so a numeric column arrives as `" 39"`. `strip()`
+  then `cast("f64")` handles both and is idempotent on a column that was already
+  numeric.
+
+---
+
+### K84 — the grower kept every node's histogram for the whole grow
+
+The covertype gate did not merely slow down; it **failed**:
+
+```
+nd_multiply: allocating 331776 bytes would put numba over its
+2147483648-byte limit
+```
+
+A 7 MiB dataset exhausted a 2 GiB array budget. The frontier is a list of
+`{indices, histogram, depth, ...}` entries consumed with a read cursor
+(`$qi`), and nothing ever dropped the consumed entry — so every histogram and
+every index array a tree had ever built stayed reachable until the tree
+finished. One tree at depth 30 over 16,000 × 54 peaked at **1,239 MiB of live
+arrays**.
+
+The fix is one line, `$pend[$qi] = null` as the entry is popped, and the result
+is not only that the gate runs:
+
+| | peak live arrays | time | tree |
+|---|---|---|---|
+| before | 1,239 MiB | 1,866 ms | — |
+| after | **102 MiB** | **1,108 ms** | **byte-identical** |
+
+A 12× reduction and 41% faster, for the same tree. The speed was not predicted
+and is worth naming: the allocator was recycling nothing, so every new histogram
+came from a fresh mapping rather than from a freed one.
+
+**The test had to be a memory test, which is a thing this suite had not needed
+before.** An assertion on peak bytes would be machine-dependent; instead the
+gate **lowers `nd_max_bytes` to 256 MiB**, grows a 2,000 × 54 tree to depth 20
+(3,989 nodes), restores the cap, and asserts the tree is byte-identical to the
+uncapped one. Calibrated both ways: with the fix it completes under 200 MiB;
+without it, it fails under 400 MiB and needs the full 2 GiB.
+
+**Why this escaped 1,749 assertions.** Every tree test was small enough to
+finish inside the budget, and a leak that is bounded by one `fit` is invisible
+to a test that only checks the answer. The gate is the first thing in the
+package to fit a tree whose transient state was larger than the data.
+
+---
+
+### K85 — the linear models validated in the constructor, not in the hook
+
+[K68] moved validation into the `_validateParams()` protocol hook so that
+`set_params` would check **values** and not only keys. `linear.b` was written
+before that hook existed and kept its checks in the factory functions, so:
+
+```bantu
+lin.Ridge(0.0 - 1.0, true);                      // correctly refused
+lin.Ridge(1.0, true).set_params({"alpha": 0.0 - 1.0});   // ACCEPTED
+```
+
+This is worse than a missing check, because `GridSearchCV` never calls a
+constructor: a grid of `{"alpha": [...]}` reaches the estimator entirely through
+`set_params`, so a malformed candidate would be fitted and scored and reported
+as a result rather than refused.
+
+All six linear estimators now override `_validateParams()`, over five
+module-level validators (`_num`, `_whole`, `_bool`, `_nonneg`, `_positive`) so
+the message for "must be a number" is written once.
+
+**Two subtleties this surfaced.** `Lasso` is an `ElasticNet` whose `params_`
+**drops** the `l1_ratio` key, so the inherited validator must read
+`this._rho()` rather than the key, or `Lasso` cannot construct at all. And
+`Lasso`'s factory **replaces** `params_` after construction, so it re-validates
+afterwards — a validator that runs before the parameters are final has checked
+the wrong object.
+
+---
+
+### K86 — a refused `set_params` left the bad value behind
+
+Found while writing the tutorial's §2, by trying to document what a refusal
+does. `set_params` wrote each value as it validated it, so a call that threw on
+its *second* key had already applied its first — and a caller that catches the
+error, as a search driver reasonably might, continues with an estimator in a
+state it never asked for. With one key, the bad value itself stayed in `params_`
+and a later `fit` used it.
+
+The order is now: **validate every key, snapshot the dict, write them all, run
+`_validateParams()`, and on a throw restore the snapshot and rethrow.** An
+estimator you caught an error from is the estimator you had.
+
+The snapshot is a shallow copy, which is correct for `params_` as it is actually
+used — every value is a scalar, a string or a list treated as immutable — and
+is recorded here because a parameter holding a mutable handle would need a
+deeper one.
+
+---
+
+### K87 — every mixture component started from the *global* covariance
+
+`GaussianMixture` seeds its means from k-means and then gave **every** component
+the covariance of the whole dataset plus `reg_covar·I`. For blobs of σ 0.6
+standing 8 apart, that is roughly 20 times too wide in every direction: each
+component starts believing it might own any point in the data, and EM has to
+spend iterations shrinking what the k-means labels already told it.
+
+Each component now starts from the covariance of **its own** k-means cluster.
+The labels were already computed; using them for the means and not for the
+spread was leaving information on the floor.
+
+Measured after **one** EM iteration on three separated blobs: mean
+responsibility for the assigned component is **exactly 1.0**, against 0.9984
+before, with an exact 200/200/200 partition and weights exactly 1/3.
+
+**Selecting a cluster's rows needs care in numba**: `nd_compress(mask, a)` with
+no axis **flattens**, so the rows are selected by compressing the row *numbers*
+and then `nd_take`-ing them:
+
+```bantu
+$rows = np.astype(np.compress(np.equal($lab, 1.0 * $j, null),
+                              np.arange(0.0, 1.0 * $n, 1.0)), "i64");
+$mine = np.take($A, $rows, 0);
+```
+
+A cluster with fewer than two members keeps the global covariance, because a
+one-point covariance is singular and `reg_covar` alone is not a distribution.
+
+**This change falsified a test that was passing**, which is the part worth
+recording. `tests/bkit_cluster_test.b` asserted that two EM iterations on
+separated blobs do **not** report convergence — true only because the old
+initialisation needed several iterations to undo itself. The claim moved to a
+fixture where a run really is cut short (200 uniform points, 4 components,
+`max_iter` 2 → not converged at −0.13251, against 15 iterations → converged at
+−0.114763), and the blob fixture now asserts that two iterations **are**
+convergence, which is what a good initialisation means.
+
+---
+
+### K88 — `max_features` on covertype, and six explanations that were wrong
+
+The forest gate was the one that did not pass on the first attempt: 77.3% at
+depth 12 and 82.0% at depth 20 against a target of 85%. Chasing it produced the
+most useful measurement in the phase, and six rejected hypotheses, each tested
+against scikit-learn on **identical** data:
+
+| hypothesis | verdict |
+|---|---|
+| the trees themselves differ | **no**: 154/507/1,478 leaves against 150/500/1,478 at depth 8/12/20, MSE within 0.01 |
+| one-vs-rest costs accuracy | **no, and the opposite**: scikit-learn's own OvR forest scored 0.8519 against its native multiclass 0.8437 at depth 20 |
+| 256-bin quantisation | **no**: binned scikit-learn 0.8559 against raw 0.8519 |
+| refusing zero-gain splits | **no effect at all**: 0.5905 either way |
+| the bootstrap RNG | **no**: distinct fraction 0.6312 against a theoretical 0.6321, no range artefacts |
+| one bootstrap shared by the K class-trees | **no measurable effect**: +0.07 and −0.44 points on two configurations — implemented, measured, reverted |
+
+The answer was `max_features`. On an identical 40,001/9,999 split at 25
+estimators and depth 30:
+
+| `max_features` | bkit | scikit-learn | gap |
+|---|---|---|---|
+| `"sqrt"` (7 of 54) | 83.59% | 86.47% | −2.9 points |
+| 0.33 (17 of 54) | 87.84% | 88.37% | −0.5 points |
+| 0.6 (32 of 54) | **88.57%** | 88.69% | **−0.1 points** |
+
+Two conclusions. **The gate uses 0.6**, because on this dataset `"sqrt"` is
+simply worse *for both implementations* — 44 of covertype's 54 columns are
+binary indicators (4 wilderness areas, 40 soil types) and most are constant
+inside any deep node, so a draw of 7 often contains nothing that can split. And
+**the residual discrepancy is a function of the draw size**, concentrated where
+the draw is small and gone where it is large, which is the signature of
+scikit-learn's rule that a *constant* feature does not count against the draw.
+
+**That rule is not implemented, and the reason is a measurement.** The stronger
+version — draw only among features that *can* split — was written and measured:
+a single tree grew from 1,277 to 1,400 leaves and the forest fell from 0.5905 to
+0.5803. It overshoots scikit-learn's guarantee, which is only that *at least
+one* non-constant feature is considered, up to a bounded number of redraws. The
+faithful rule and a fixture large enough to resolve a tenth of a point are the
+work; a change on this evidence would be a guess, so it is [§16.6]'s open item.
+
+---
+
+### K89 — the PCA gate as specified could not fail
+
+[§13.1] asks the PCA gate to agree with numba's SVD to 1e-10. **`PCA.fit` *is*
+the SVD of the centred matrix**, so that comparison passes at exactly 0.0, and
+it would keep passing if the centring were deleted — it is a tautology wearing a
+tolerance.
+
+The gate that can fail is against the **other** route to the same answer: the
+eigenvectors of `X'X/(n−1)`, which [§10] rejected as the implementation
+precisely because it squares the condition number. Rejected as a *gate* it is
+not — a second, independently wrong-for-production path is exactly what a
+differential test wants.
+
+`samples/bkit/gate_synthetic.b` computes both, gates on the eigendecomposition
+at 1e-8 (measured **8.33e-16**), and **reports the SVD comparison as the
+tautology it is** rather than printing a 0.0 that flatters the library.
+
+The same discipline caught a mistake of mine in the same file: "the same seed
+gives bit-identical centres" failed, and the library was right — the sample
+seeded before *generating* the data, not before the *fit*, so the two fits read
+the RNG stream at different points. The sample now re-seeds immediately before
+each fit, and says why in a comment, because this is the trap anyone writing a
+reproducibility check in Bantu will hit.
+
+---
+
+### K90 — the documented examples run in CI, and 25 of 60 did not
+
+numba's [B5] correction says that "documented examples run in CI" was once
+claimed in that project and was **false** — two of nine failed the first time a
+runner was actually pointed at them. btorch answered it with
+`tests/btorch_samples_test.sh`. bkit's docs are 1,421 lines with 61 ```bantu
+blocks, so the same gate exists here: `tests/bkit_samples_test.sh` extracts
+every block, prepends a preamble defining the names the prose introduces, and
+runs it. A block demonstrating a refusal is marked `// EXPECT-RAISES` and is
+**required** to fail.
+
+**25 of 60 blocks failed the first run.** None of them was a library defect, and
+that is the point: every one was a documentation defect, the class of mistake
+that looks right on the page for as long as nobody executes it.
+
+| what was wrong | blocks |
+|---|---|
+| `bantu engine bkit`, a **shell** command, inside a ```bantu fence | 1 |
+| signature *listings* — `lin.SGDRegressor(...)`, `DecisionTreeClassifier(/* the same six */)` | 2 |
+| names used but never introduced: `$X_new`, `$grid`, `$back`, `$dict`, `$e` | 8 |
+| `train_test_split($X, $y, 0.2, true, $y)` — **stratifying a continuous target** | 3 |
+| a classifier fitted to a continuous `y`: 120 classes, and `margin()` refuses | 2 |
+| `arctic.read_csv` columns named `col1, col2, col3` where a headerless frame is **`col0, col1, col2`** | 1 |
+| blocks that raise by design, unmarked | 3 |
+| aliases and fixture shape (`comp`, `ds`, `arctic`, a 4-column `$X` addressed at column 4) | 5 |
+
+**Every fix is in the documentation, not in the runner.** The signature listings
+became real calls with real arguments, which documents the defaults as well as
+the order. The stratified splits take a `$labels` variable, because a tutorial
+that stratifies a continuous target is teaching an error. And the `arctic` block
+is the one a reader would copy for their own CSV, where off-by-one column names
+cost an afternoon.
+
+**Two rules the runner enforces rather than trusts.** A gate must print
+`RESULT: ALL GREEN`; a demonstration program only has to run clean, because
+requiring a verdict from a program that checks nothing is a verdict nobody
+earned. And a dataset-dependent block carries `// NEEDS-DATASETS` and is skipped
+*loudly* when the data is absent, on the same condition as the gate it mirrors —
+a silent skip is how a suite reports green for work it never did.

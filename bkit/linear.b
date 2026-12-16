@@ -108,6 +108,47 @@ def _permutation($n) {
 //
 // `skip` is how many leading columns go unpenalised: 1 when there is an
 // intercept column, 0 when there is not.
+// ── parameter validation ([K68], and [K85] for why it is HERE) ──────────────
+// Every other module in this package validates through `_validateParams`, the
+// protocol hook `set_params` calls after it applies a dict. This file did it in
+// the CONSTRUCTORS instead, which is where it was written before the hook
+// existed -- so `Ridge(-1.0, true)` was refused while
+// `Ridge(1.0, true).set_params({"alpha": -1.0})` was accepted, and
+// GridSearchCV never calls a constructor. The checks therefore live in the
+// hook, and the constructors call it once their parameter dict is built.
+def _num($v, $name, $who) {
+    if (type($v) != "number") {
+        throw $who + ": " + $name + " must be a number, got " + type($v)
+              + " (" + str($v) + ")";
+    }
+    return $v;
+}
+def _whole($v, $lo, $name, $who) {
+    _num($v, $name, $who);
+    if ($v != floor($v) || $v < $lo) {
+        throw $who + ": " + $name + " must be a whole number >= " + str($lo)
+              + ", got " + str($v);
+    }
+    return $v;
+}
+def _bool($v, $name, $who) {
+    if (type($v) != "bool") {
+        throw $who + ": " + $name + " must be true or false, got " + type($v)
+              + " (" + str($v) + ")";
+    }
+    return $v;
+}
+def _nonneg($v, $name, $who) {
+    _num($v, $name, $who);
+    if ($v < 0.0) { throw $who + ": " + $name + " must be >= 0, got " + str($v); }
+    return $v;
+}
+def _positive($v, $name, $who) {
+    _num($v, $name, $who);
+    if ($v <= 0.0) { throw $who + ": " + $name + " must be > 0, got " + str($v); }
+    return $v;
+}
+
 def _ridge_solve($Xd, $yv, $lam, $skip) {
     if ($lam == null || $lam <= 0.0) { return nd_lstsq($Xd, $yv); }
     $p = nd_shape($Xd)[1];
@@ -216,6 +257,10 @@ class _LinearRegression extends _LinearModel {
         this.name_ = "LinearRegression";
         $fi = $fit_intercept;  if ($fi == null) { $fi = true; }
         this.params_ = {"fit_intercept": $fi};
+        this._validateParams();
+    }
+    def _validateParams() {
+        return _bool(this.params_.fit_intercept, "fit_intercept", this.name_);
     }
     def fit($X, $y) {
         $d = _check_fit($X, $y, "LinearRegression.fit");
@@ -237,9 +282,15 @@ class _Ridge extends _LinearModel {
         super();
         this.name_ = "Ridge";
         $a = $alpha;  if ($a == null) { $a = 1.0; }
-        if ($a < 0.0) { throw "Ridge: alpha must be >= 0, got " + str($a); }
         $fi = $fit_intercept;  if ($fi == null) { $fi = true; }
         this.params_ = {"alpha": $a, "fit_intercept": $fi};
+        this._validateParams();
+    }
+    def _validateParams() {
+        $who = this.name_;
+        _nonneg(this.params_.alpha, "alpha", $who);
+        _bool(this.params_.fit_intercept, "fit_intercept", $who);
+        return null;
     }
     def fit($X, $y) {
         $d = _check_fit($X, $y, "Ridge.fit");
@@ -293,16 +344,27 @@ class _ElasticNet extends _LinearModel {
         $fi = $fit_intercept;  if ($fi == null) { $fi = true; }
         $mi = $max_iter; if ($mi == null) { $mi = 1000; }
         $t = $tol;       if ($t == null) { $t = 1.0e-7; }
-        if ($a < 0.0) { throw "ElasticNet: alpha must be >= 0, got " + str($a); }
-        if ($r < 0.0 || $r > 1.0) {
-            throw "ElasticNet: l1_ratio must be in [0, 1], got " + str($r);
-        }
-        if ($mi < 1 || $mi != floor($mi)) {
-            throw "ElasticNet: max_iter must be a whole number >= 1, got " + str($mi);
-        }
-        if ($t <= 0.0) { throw "ElasticNet: tol must be > 0, got " + str($t); }
         this.params_ = {"alpha": $a, "l1_ratio": $r, "fit_intercept": $fi,
                         "max_iter": $mi, "tol": $t};
+        this._validateParams();
+    }
+
+    // l1_ratio is read through `_rho()`, not out of params_: Lasso IS this
+    // estimator at l1_ratio = 1 and drops the key, so a hook that read the key
+    // would reject every Lasso. `fit` reads it the same way and for the same
+    // reason.
+    def _validateParams() {
+        $who = this.name_;
+        _nonneg(this.params_.alpha, "alpha", $who);
+        $r = this._rho();
+        _num($r, "l1_ratio", $who);
+        if ($r < 0.0 || $r > 1.0) {
+            throw $who + ": l1_ratio must be in [0, 1], got " + str($r);
+        }
+        _bool(this.params_.fit_intercept, "fit_intercept", $who);
+        _whole(this.params_.max_iter, 1, "max_iter", $who);
+        _positive(this.params_.tol, "tol", $who);
+        return null;
     }
 
     def fit($X, $y) {
@@ -428,6 +490,7 @@ class _Lasso extends _ElasticNet {
                         "fit_intercept": this.params_.fit_intercept,
                         "max_iter": this.params_.max_iter,
                         "tol": this.params_.tol};
+        this._validateParams();
     }
     // Lasso IS ElasticNet at l1_ratio = 1, and it deliberately does not expose
     // l1_ratio as a tunable parameter -- a grid searching over it would be
@@ -473,20 +536,26 @@ class _LogisticRegression extends Estimator {
         $fi = $fit_intercept;  if ($fi == null) { $fi = true; }
         $mi = $max_iter;  if ($mi == null) { $mi = 100; }
         $t = $tol;  if ($t == null) { $t = 1.0e-8; }
-        if ($c <= 0.0) {
-            throw "LogisticRegression: C must be > 0 (it is an INVERSE penalty "
-                  + "strength, as in scikit-learn), got " + str($c);
-        }
-        if ($mi < 1 || $mi != floor($mi)) {
-            throw "LogisticRegression: max_iter must be a whole number >= 1, got "
-                  + str($mi);
-        }
         this.params_ = {"C": $c, "fit_intercept": $fi, "max_iter": $mi, "tol": $t};
+        this._validateParams();
         this.classes_ = null;
         this.W_ = null;          // (k, p[+1]) one row per binary fit
         this.nfeat_ = 0;
         this.n_iter_ = 0;
         this.converged_ = true;
+    }
+
+    def _validateParams() {
+        $who = this.name_;
+        _num(this.params_.C, "C", $who);
+        if (this.params_.C <= 0.0) {
+            throw $who + ": C must be > 0 (it is an INVERSE penalty strength, as "
+                  + "in scikit-learn), got " + str(this.params_.C);
+        }
+        _bool(this.params_.fit_intercept, "fit_intercept", $who);
+        _whole(this.params_.max_iter, 1, "max_iter", $who);
+        _positive(this.params_.tol, "tol", $who);
+        return null;
     }
 
     // One binary IRLS fit of `z` (0/1) against the design matrix.
@@ -686,27 +755,33 @@ class _SGDBase extends _LinearModel {
         $t = $tol;    if ($t == null) { $t = 1.0e-6; }
         $lr = $learning_rate;  if ($lr == null) { $lr = "invscaling"; }
         $pt = $power_t;        if ($pt == null) { $pt = 0.25; }
-        if ($a < 0.0) { throw "SGD: alpha must be >= 0, got " + str($a); }
-        if ($e <= 0.0) { throw "SGD: eta0 must be > 0, got " + str($e); }
-        if ($m < 1 || $m != floor($m)) {
-            throw "SGD: max_epochs must be a whole number >= 1, got " + str($m);
-        }
-        if ($bs < 1 || $bs != floor($bs)) {
-            throw "SGD: batch_size must be a whole number >= 1, got " + str($bs);
-        }
-        if ($lr != "invscaling" && $lr != "constant" && $lr != "optimal") {
-            throw "SGD: learning_rate must be \"invscaling\", \"constant\" or "
-                  + "\"optimal\", got \"" + str($lr) + "\"";
-        }
-        if ($lr == "optimal" && $a <= 0.0) {
-            throw "SGD: learning_rate=\"optimal\" is 1/(alpha*(t+t0)) and needs "
-                  + "alpha > 0 -- with alpha = 0 there is no strong convexity "
-                  + "constant for it to use. Use \"invscaling\" instead.";
-        }
-        if ($pt < 0.0) { throw "SGD: power_t must be >= 0, got " + str($pt); }
         this.params_ = {"alpha": $a, "eta0": $e, "max_epochs": $m,
                         "batch_size": $bs, "fit_intercept": $fi, "tol": $t,
                         "learning_rate": $lr, "power_t": $pt};
+        this._validateParams();
+    }
+
+    def _validateParams() {
+        $p = this.params_;
+        $who = "SGD";
+        _nonneg($p.alpha, "alpha", $who);
+        _positive($p.eta0, "eta0", $who);
+        _whole($p.max_epochs, 1, "max_epochs", $who);
+        _whole($p.batch_size, 1, "batch_size", $who);
+        _bool($p.fit_intercept, "fit_intercept", $who);
+        _positive($p.tol, "tol", $who);
+        if ($p.learning_rate != "invscaling" && $p.learning_rate != "constant"
+            && $p.learning_rate != "optimal") {
+            throw $who + ": learning_rate must be \"invscaling\", \"constant\" or "
+                  + "\"optimal\", got \"" + str($p.learning_rate) + "\"";
+        }
+        if ($p.learning_rate == "optimal" && $p.alpha <= 0.0) {
+            throw $who + ": learning_rate=\"optimal\" is 1/(alpha*(t+t0)) and needs "
+                  + "alpha > 0 -- with alpha = 0 there is no strong convexity "
+                  + "constant for it to use. Use \"invscaling\" instead.";
+        }
+        _nonneg($p.power_t, "power_t", $who);
+        return null;
     }
 
     // The step size at step t. A function of t and the declared schedule only
