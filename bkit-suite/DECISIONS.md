@@ -3249,3 +3249,23 @@ the roadmap's standing rule is that the draw is not changed without re-running
 `gate_covertype.b`, and a measurement nobody can re-run is an anecdote:
 `BKIT_COV_MF` and `BKIT_CONST_RETRY` on that gate reproduce all four rows of the
 table in §17.6.
+
+### K92 — the two binning hooks are exempt, and now they are exempt on the record
+
+The package-surface audit (ecosystem E26–E27) lists `tree_bin_at` and
+`tree_bin_bytes` as registered kernels no `bkit/` source calls. They are
+exactly that, and deliberately: K1 already wrote down that
+`tree_bin_shape`, `tree_bin_nbins`, `tree_bin_edges`, `tree_bin_at` and
+`tree_bin_bytes` "exist for the tests, not for callers". Three of the five are
+called by `tree.b` anyway; these two are not.
+
+Nothing changes about them. What changes is that the exemption is now **data in
+a gate** (`tests/package_surface_test.sh`) instead of a sentence in a document,
+so a kernel added tomorrow without a wrapper fails a test rather than waiting
+for the next audit. The distinction the gate enforces is the one that matters:
+a kernel is exempt because something else is its public face, or because it
+exists to let a test see inside — never because wrapping it was forgotten.
+
+`tree_bin_bytes` is also the assertion behind K1's central memory claim
+(200,000 x 50 is 10,000,000 bytes, not 80,000,000), so it earns its place
+without a caller.

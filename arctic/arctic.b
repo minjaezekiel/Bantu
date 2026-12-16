@@ -202,6 +202,20 @@ class Series {
     def is_in($list)  { return new Series(this.name, col_is_in(this.col, $list)); }
     def between($lo, $hi) { return new Series(this.name, col_and(col_ge(this.col, $lo), col_le(this.col, $hi))); }
     def is_not_null() { return new Series(this.name, col_not(col_is_null(this.col))); }
+
+    // Keep my value where the mask is true, take theirs where it is false --
+    // pandas' argument order and meaning, which is NOT the kernel's.
+    // col_where(mask, ifTrue, ifFalse) wants three operands; here `ifTrue` is
+    // the receiver, which is the difference between an API and an alias.
+    // $other may be a Series or a plain value.
+    //
+    // Until this existed `Series` had no conditional of any kind, and nothing
+    // noticed because `clip` mentions col_where internally, so a name diff
+    // reported the kernel covered (arctic-suite A9).
+    def where($mask, $other) {
+        return new Series(this.name,
+                          col_where(this._operand($mask), this.col, this._operand($other)));
+    }
     def drop_nulls()  { return new Series(this.name, col_filter(this.col, col_not(col_is_null(this.col)))); }
 
     // value_counts() -> DataFrame of [value, count], most frequent first
@@ -809,6 +823,20 @@ class GroupBy {
         return this.agg([[$first, "count", "count"]]);
     }
 
+    // Which group each ROW belongs to -- pandas' ngroup(). One value per row of
+    // the original frame, not one per group, so it lines up with the frame and
+    // can be added back as a column:
+    //
+    //     $df = $df.with_column("g", $df.groupby(["region"]).ngroup());
+    //
+    // Group numbers are assigned in order of first appearance, so a row's
+    // number is stable under anything that does not reorder the frame.
+    // GroupBy could aggregate and count but could not answer this at all
+    // (arctic-suite A9).
+    def ngroup() {
+        return new Series("ngroup", col_group_ids(this._keyCols()));
+    }
+
     // apply every op to one column at once, e.g. .stats("amount")
     def stats($colName) {
         return this.agg([
@@ -1157,6 +1185,46 @@ def series($name, $list, $dtype) {
 def from_column($name, $column) {
     _need();
     return new Series($name, $column);
+}
+
+// case_when([mask, value, mask, value, ...], otherwise) -- vectorised
+// `if / else if / else`, one branch per row. pandas 2.2 spells this
+// Series.case_when, polars when().then().otherwise(); arctic had no way to
+// express a multi-branch conditional through the package at all (A9).
+//
+//     $grade = pd.case_when([
+//         $score.ge(90), "A",
+//         $score.ge(80), "B",
+//         $score.ge(70), "C"
+//     ], "F");                     // the final else
+//
+// NOT `case`: that is a reserved word in Bantu (switch/case), and `def case()`
+// parses without complaint and then dies at the first use of a parameter.
+//
+// Masks and values may each be a Series or a plain value, so the pairs can mix
+// freely. The result is a Series named "case_when" -- rename it with .alias().
+//
+// A NULL IN A MASK TAKES THE OTHERWISE BRANCH. Over [90, null, 72] the example
+// above gives [A, F, F]: the null row is not "A" and is not null, because an
+// unknown condition is not a satisfied one. Asserted, not incidental.
+def case_when($pairs, $otherwise) {
+    _need();
+    if ($pairs == null || type($pairs) != "list") {
+        throw "arctic.case_when: needs a list of [mask, value, ...] pairs";
+    }
+    if (len($pairs) == 0) { throw "arctic.case_when: needs at least one mask and value"; }
+    if (len($pairs) % 2 != 0) {
+        throw "arctic.case_when: got " + str(len($pairs)) + " entries -- masks and values "
+            + "come in pairs, and the final else is the second argument";
+    }
+    $flat = [];
+    each ($p in $pairs) {
+        if (type($p) == "instance") { $flat[len($flat)] = $p.col; }
+        else { $flat[len($flat)] = $p; }
+    }
+    $d = $otherwise;
+    if (type($otherwise) == "instance") { $d = $otherwise.col; }
+    return new Series("case_when", col_case($flat, $d));
 }
 
 

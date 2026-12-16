@@ -133,6 +133,7 @@ Arithmetic and comparisons accept another Series **or** a scalar, and return a S
 | nulls | `is_null is_not_null null_count fill_null drop_nulls` |
 | set / membership | `unique value_counts mode is_in between` |
 | window / cumulative | `cumsum cumprod cummax cummin shift diff pct_change rank` |
+| conditional | `where(mask, other)` — keep mine where the mask is true, take theirs where it is false |
 | shaping | `clip round cast sort argsort take filter head tail slice reverse n_largest n_smallest` |
 | text | `upper lower strip str_len contains starts_with ends_with replace substr` |
 | datetime / categorical | `to_datetime to_date year month day hour minute second weekday strftime to_categorical categories codes` |
@@ -152,7 +153,27 @@ $amount = $df.get("amount");
 $net    = $amount.mul(1.1);          // a new Series
 $mask   = $amount.gt(1000);          // boolean Series
 $rich   = $df.filter($mask);
+$capped = $amount.where($amount.le(1000), 1000);   // if / else, per row
 ```
+
+### Conditionals: `where` and `case_when`
+Two branches is `where`, more than two is `case_when` — the module-level function, named as pandas 2.2
+names it. It is **not** `case`: that is a reserved word in Bantu.
+
+```
+$grade = arctic.case_when([
+    $score.ge(90), "A",              // if
+    $score.ge(80), "B",              // else if
+    $score.ge(70), "C"               // else if
+], "F");                             // else
+
+$df = $df.with_column("grade", $grade);
+```
+
+The **first** matching branch wins, so order is the logic — an overlapped later branch never fires.
+Masks and values may each be a Series or a plain value, so a branch can select per row rather than
+assign a constant. A **null in a mask takes the else branch**: over `[90, null, 72]` the example gives
+`[A, F, F]`, because an unknown condition is not a satisfied one.
 
 ## GroupBy
 ```
@@ -166,7 +187,15 @@ $g = $df.groupby("region").agg([
 `$df.groupby(["region", "year"])`.
 
 Convenience methods mirror the ops — `sum mean min max count std var median nunique any_ all_` — plus
-`.size()` (rows per group) and `.stats(col)` (count/sum/mean/min/max/std in one go).
+`.size()` (rows per group), `.stats(col)` (count/sum/mean/min/max/std in one go) and `.ngroup()`.
+
+`.ngroup()` answers *which* group each row is in, as pandas' `ngroup()` does — one value per **row**,
+not one per group, numbered by first appearance, so it lines up with the frame and goes straight back
+on it:
+
+```
+$df = $df.with_column("g", $df.groupby(["region"]).ngroup());
+```
 
 ## The `query()` filter language
 `predicate (and | or predicate)*`, evaluated left to right.

@@ -2038,3 +2038,18 @@ rather than a recorded finding, and this phase closes it.
 - **[docs]** Architecture §17 (six subsections) and [K91]. §16.3's table is
   labelled as the BEFORE, since its first conclusion no longer holds: `"sqrt"`
   was "simply worse" by five points and is now worse by 0.8.
+
+---
+
+## The two binning hooks are exempt on the record (2026-12-16)
+
+- **[test]** `tree_bin_at` and `tree_bin_bytes` are registered kernels no `bkit/` source calls, and
+  K1 had already written down why: they exist for the tests, not for callers. The exemption is now
+  **data in a gate** (`tests/package_surface_test.sh`) rather than a sentence in a document, so a
+  kernel added without a wrapper fails a test instead of waiting for an audit. Nothing about the
+  kernels changed. [K92]
+- **[bug fix, interpreter]** Found while auditing this: the ten `tree_*` kernels had **no entry in
+  the engine floor table**, so `bantu engine bkit` listed 69 of the builtins bkit calls and none of
+  the eight `tree_*` ones across 41 call sites. Its derived floor was right by coincidence —
+  `tree_*` shipped in the same release as `nd`. Fixed in the interpreter; see the root CHANGELOG and
+  `docs/ecosystem-architecture.md` E26.

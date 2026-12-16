@@ -215,7 +215,14 @@ handle, so a canvas is freed when the last reference drops:
 | `bp_fill_rect`, `bp_fill_polygon`, `bp_fill_path` | fills, nonzero |
 | `bp_stroke_polyline(…, width, opacity, dash, roundCap)`, `bp_stroke_path` | strokes, one mask each |
 | `bp_text(…, size, colour, anchor, rotate, opacity)`, `bp_text_width` | text, and its measurement |
-| `bp_png`, `bp_png_save`, and `bp_zlib` / `bp_crc32` / `bp_adler32` for tests | the file |
+| `bp_png`, `bp_png_save`, `bp_adler32` (tests), and `bp_zlib` / `bp_crc32` — **production, via pillow** | the file |
+
+> **Correction (2026-12-16).** That row used to list `bp_zlib`, `bp_crc32` and `bp_adler32` together
+> as "for tests". Two of the three are not: `pillow/codecs/png.b` calls `bp_zlib` and `bp_crc32` in
+> production for every PNG pillow writes, which also means **pillow's engine floor depends on
+> bplot's native family** — a dependency `bantu engine pillow` could not see until its source scan
+> learned to descend into subdirectories (ecosystem E26). Only `bp_adler32` is test-only.
+> `bp_png_save` is a redundant path kept unwrapped on measured grounds (bplot-suite BP39).
 
 **Layout asks the backend.** Each backend has `textWidth(text, size)` — Helvetica's table for SVG,
 `bp_text_width` for PNG — and `tight_layout` and legends call it on the backend they are drawing to.

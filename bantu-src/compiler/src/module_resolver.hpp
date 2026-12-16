@@ -382,6 +382,40 @@ inline ResolvedModule resolveAndParse(const std::string& rawPath,
         auto tokens = lex.tokenize();
         Parser parser(std::move(tokens));
         out.ast = parser.parse();
+        // THE PARSER DOES NOT THROW ON A SYNTAX ERROR. It recovers and
+        // accumulates, which is what lets one run report several mistakes --
+        // and it is why the catch below never fired for the commonest failure
+        // there is. A module with a syntax error used to come back ok = true
+        // with an AST full of holes, and the ONLY symptom was a runtime error
+        // later, from a line in a file nobody named:
+        //
+        //     def case($pairs, $d) { ... }        // `case` is a keyword
+        //     -> [FATAL] [REFERENCE ERROR] Undefined variable: pairs (line 2)
+        //
+        // reported against a line that plainly declares $pairs, while the
+        // valid function defined ABOVE it never ran at all. The top-level
+        // script path has always refused this correctly, through the lint gate
+        // in runCode(); included modules skipped that gate entirely, so every
+        // library author got the mystery instead of the message.
+        //
+        // Up to the first few errors are reported, with the file named, since
+        // the point of accumulating them is to show more than one.
+        if (parser.hasErrors()) {
+            const auto& errs = parser.errors();
+            out.err = "Parse error in '" + chosen + "':";
+            size_t shown = 0;
+            for (const auto& e : errs) {
+                if (shown++ == 5) {
+                    out.err += "\n                  ... and " +
+                               std::to_string(errs.size() - 5) + " more";
+                    break;
+                }
+                out.err += "\n                  line " + std::to_string(e.line) +
+                           ", col " + std::to_string(e.col) + ": " + e.message;
+            }
+            out.ast.clear();          // nothing half-parsed gets executed
+            return out;               // ok stays false
+        }
         out.ok = true;
     } catch (const std::exception& e) {
         out.err = std::string("Parse error in '") + chosen + "': " + e.what();

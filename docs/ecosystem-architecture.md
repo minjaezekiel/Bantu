@@ -545,6 +545,33 @@ the one package whose builtins were missing from the table. The loop now
 derives the list from the filesystem: every directory holding a `package.json`
 whose `main` ends in `.b`. A new package is covered the day it exists.
 
+**The audit was then run over the other three packages, and it is the gate that
+was missing rather than the wrappers.** `numba_surface_test.sh` existed only
+for numba; arctic, bkit and bplot had none, and eleven more kernels were
+sitting unreached — every one of them for as long as it had existed, with no
+test able to fail about it. `tests/package_surface_test.sh` now covers all
+three, exemptions as data with a reason each, and runs in both CI jobs.
+
+Nine of the eleven are legitimately exempt, for four different reasons, which
+is the point of recording a reason rather than a count: test oracles in bkit
+(K92) and bplot, `bp_crc32` and `bp_zlib` which are **production code in
+pillow** rather than test-only as bplot's own architecture doc claimed, and
+`bp_png_save`, a redundant path that was *measured* before being left alone
+(433 ms against `bp_png` + `writefile`'s 433 ms; BP39).
+
+The other two were real, and finding them needed the method to change.
+**A name diff is not a reachability check.** It is sound for numba, a flat
+façade where a mention of `nd_sum` IS the wrapper. arctic is a Series/DataFrame
+API, where a mention can be an internal use that exposes nothing: `col_where`
+is mentioned by `Series.clip`, which pins values to bounds with it, so the diff
+reported it covered while `Series` had **no conditional method of any kind**.
+Measuring mentions would have closed the audit with the most-used conditional
+in any dataframe library still unreachable from the package. So the shell gate
+is the necessary half — nothing is forgotten — and a Bantu suite per package is
+the sufficient half, calling each capability the way a caller reaches it
+(`tests/arctic_surface_test.b`, 23/23). The gate's own header says so, because
+a check that is mistaken for a stronger one is worse than no check (A9).
+
 ### E20 — stage 1 is resequenced: value-ordered, not completion-ordered
 **The original order inside stage 1 was wrong, and re-deriving it from
 dependencies rather than from tidiness is what showed it.**

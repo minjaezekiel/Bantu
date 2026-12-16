@@ -115,3 +115,56 @@ default stays C++17 with no new dependency. **Why:** Parquet (Thrift + encodings
 IPC (flatbuffers) are not sensibly implementable in an interpreter, and the dependency is heavy — so
 it must be strictly opt-in. arctic feature-detects via `has_native("arrow")`. Categoricals are written
 as their category text (round-trip values; re-encode with `col_to_categorical`).
+
+### A9 — two kernels the package could not reach, and a third the scan called reachable because something internal mentioned it
+
+Auditing every package's native surface after numba's (numba-suite N46,
+ecosystem E26–E27) found `col_case` and `col_group_ids` registered, tested and
+documented in `docs/arctic-foundations.md`, and **reachable from nowhere in
+`arctic.b`**. Both are everyday dataframe operations:
+
+- `col_case([mask, value, ...], default)` is vectorised `if / else if / else`.
+  pandas spells it `np.select`, polars `when().then().otherwise()`. There was
+  no way to express a multi-branch conditional over a column through the
+  package at all.
+- `col_group_ids(keys)` is a group number per row — pandas `ngroup()`. `GroupBy`
+  could aggregate and count but could not tell you which group a row is in.
+
+**The audit method had to change to find the third one.** numba's gate diffs
+the kernel list against the names `numba.b` mentions, which is sound there
+because numba is a flat façade: a mention *is* a wrapper. arctic is a
+Series/DataFrame API, and a mention can be an internal use that exposes
+nothing. `col_where` is mentioned — by `Series.clip`, which uses it to pin
+values to bounds — so a name diff reports it covered. **`Series` had no
+conditional method of any kind.** Measuring mentions instead of capability
+would have closed this audit with the most-used conditional in any dataframe
+library still unreachable.
+
+So the question for an OO package is not "does the name appear" but "can a
+caller get at it", and the three additions answer it in arctic's own idiom
+rather than as bare function aliases:
+
+```bantu
+$s.where($mask, $other)                   // keep mine where true, else theirs
+pd.case_when([$m1, "A", $m2, "B"], "F")   // if / else if / else, per row
+$df.groupby(["region"]).ngroup()          // which group each row is in
+```
+
+**It is `case_when`, not `case`, and finding that out cost a debugging round.**
+`case` is a reserved word in Bantu (`switch` / `case`), and `def case($pairs,
+$default) { ... }` **parses without a complaint** — it then dies at the first
+use of a parameter with `Undefined variable: pairs`, from a line that plainly
+declares it. A keyword where a function name belongs should be a parse error;
+it is recorded as a language defect in the root CHANGELOG. `case_when` is also
+the better name regardless: it is what pandas 2.2 calls the same operation.
+
+`where` takes pandas' argument order and meaning, not the kernel's:
+`col_where(mask, ifTrue, ifFalse)` is three operands, while
+`$s.where($mask, $other)` supplies `ifTrue` from the receiver. That is the
+difference between a wrapper and an API.
+
+**A null in the mask takes the default**, which is worth stating because it is
+not obviously right: `col_case([col_ge($score, 80), "A"], "F")` over
+`[90, null, 72]` gives `[A, F, F]`. The null row is not "A" and is not null —
+it falls through, because an unknown condition is not a satisfied one. Asserted
+in `tests/arctic_surface_test.b` so it is a decision rather than a side effect.

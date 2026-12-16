@@ -450,3 +450,45 @@ early probe run from the repository root wrote a chart into it.
 people copy into production, so it must be the safe version of itself — `plt.*` shares one current
 figure across the process (BP15), and SVG executes. `tests/bplot_sua_test.sh` holds it to that with a
 hostile query-string title and 40 concurrent requests, each of which must receive only its own chart.
+
+### BP39 — seven kernels with no wrapper, and all seven stay that way (one of them measured)
+
+The package-surface audit (ecosystem E26–E27) found seven `bp_*` kernels that
+no `bplot/` source calls. None of them wants a wrapper, and the reasons are
+four different reasons rather than one:
+
+- **`bp_canvas_info`, `bp_canvas_pixel`, `bp_canvas_raw`** — how a test sees
+  inside a canvas. `bp_canvas_pixel` returns one pixel as `#rrggbb` and is the
+  oracle for most of `tests/bplot_raster_test.b`: *"a half-covered pixel is
+  exactly #7f7f7f"* is an assertion only because this kernel exists. A chart
+  library's public surface is figures and files, not pixels.
+
+- **`bp_crc32`, `bp_zlib`** — **not test-only, and this document said they
+  were.** `pillow/codecs/png.b` calls both in production, for every PNG pillow
+  writes, which also means pillow's floor depends on bplot's native family. The
+  table in `docs/bplot-raster-architecture.md` listed them under "for tests"
+  and has been corrected. bplot's own PNG path is `bp_png`; these are reachable
+  through **pillow's** public surface, which is a stronger claim than a wrapper
+  in `bplot.b` would be.
+
+- **`bp_adler32`** — genuinely test-only: it asserts the zlib stream's
+  checksum, which nothing in production needs to recompute.
+
+- **`bp_png_save`** — a redundant path, and it was *measured* rather than
+  assumed before being left alone. `savefig` writes a PNG as
+  `writefile(path, to_png(dpi), "wb")`; `bp_png_save(canvas, path)` encodes and
+  writes natively, skipping the trip through a Bantu bytes value. The argument
+  for switching `savefig` to it is that the round trip is free to delete. It
+  isn't worth anything:
+
+  | canvas | `bp_png` + `writefile` | `bp_png_save` |
+  |---|---|---|
+  | 5000x3750, solid rects (87 KB PNG) | 433 ms | 433 ms |
+  | 5000x3750, 6,000 varicoloured rects (416 KB PNG) | 521 ms | 519 ms |
+
+  Best of five, alternating, same canvas. The cost is entirely in the deflate;
+  the bytes round trip does not show up. So `savefig` keeps the composed path,
+  which works with any sink rather than only a filesystem path and does not
+  duplicate `writefile`'s error handling. `bp_png_save` earns no wrapper and is
+  a candidate for deletion whenever a major version is willing to drop a
+  registered builtin.

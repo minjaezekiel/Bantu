@@ -863,3 +863,22 @@ at 144 dpi 215 → **118 ms**, at 300 dpi 468 → **368 ms**.
   mistake. Two lists now concatenate, as in Python (`docs/language-features.md`).
   `tests/lang_list_test.b` has 13 new assertions, including joining two 50,000-element lists. The
   branch sits inside the existing non-number path, so number arithmetic is untouched.
+
+---
+
+## Seven kernels audited, seven stay unwrapped, one of them measured (2026-12-16)
+
+- **[test]** `tests/package_surface_test.sh` now gates bplot's `bp_*` surface. All seven kernels no
+  `bplot/` source calls are exempt, with four different reasons recorded as data rather than as
+  prose: the three canvas inspectors are how a test sees inside a canvas, `bp_adler32` asserts the
+  zlib checksum, `bp_crc32`/`bp_zlib` are **production code in pillow**, and `bp_png_save` is a
+  redundant path. [BP39]
+- **[docs]** Corrected `docs/bplot-raster-architecture.md`, which listed `bp_zlib`, `bp_crc32` and
+  `bp_adler32` together as "for tests". `pillow/codecs/png.b` calls the first two for every PNG
+  pillow writes — so pillow's engine floor depends on bplot's native family, which nothing could see
+  until the engine's source scan learned to descend into subdirectories.
+- **[perf, measured]** `bp_png_save` was checked rather than assumed before being left unwrapped.
+  Against `writefile(path, bp_png(cv), "wb")`, best of five alternating on the same canvas:
+  **433 ms vs 433 ms** at 5000x3750 (87 KB PNG) and **521 vs 519** on a 416 KB PNG. The cost is
+  entirely in the deflate; the trip through a Bantu bytes value does not show up. `savefig` keeps
+  the composed path, which works with any sink and does not duplicate `writefile`'s error handling.

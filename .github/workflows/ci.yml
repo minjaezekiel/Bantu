@@ -98,11 +98,12 @@ jobs:
         run: bash tools/get_pillow_reference.sh
 
       - name: Engine floor table and package surfaces
-        # TWO GATES THAT EXISTED AND THAT NOTHING RAN. Both caught a real
-        # defect the moment they were first run from this file: eleven
-        # builtins with no floor (format and bkit's ten tree_* kernels) and
-        # three conv2d kernels no numba wrapper reached. See
-        # docs/ecosystem-architecture.md E26-E27.
+        # GATES THAT EXISTED AND THAT NOTHING RAN. Each caught a real defect
+        # the moment it was first run from this file: eleven builtins with no
+        # floor (format and bkit's ten tree_* kernels), three conv2d kernels no
+        # numba wrapper reached, and -- once the same audit was extended to the
+        # other three packages -- two arctic capabilities reachable from
+        # nowhere. See docs/ecosystem-architecture.md E26-E27.
         #
         # They run on BOTH platforms deliberately, even though the check looks
         # platform-independent: the two builds do not register the same set of
@@ -113,7 +114,8 @@ jobs:
         # errors for them rather than results.
         run: |
           fail=0
-          for s in tests/engine_field_test.sh tests/numba_surface_test.sh; do
+          for s in tests/engine_field_test.sh tests/numba_surface_test.sh \
+                   tests/package_surface_test.sh; do
             if out=$(zsh "$s" 2>&1); then
               echo "$out"
             else
@@ -302,11 +304,12 @@ jobs:
         run: bash tools/get_pillow_reference.sh
 
       - name: Engine floor table and package surfaces
-        # TWO GATES THAT EXISTED AND THAT NOTHING RAN. Both caught a real
-        # defect the moment they were first run from this file: eleven
-        # builtins with no floor (format and bkit's ten tree_* kernels) and
-        # three conv2d kernels no numba wrapper reached. See
-        # docs/ecosystem-architecture.md E26-E27.
+        # GATES THAT EXISTED AND THAT NOTHING RAN. Each caught a real defect
+        # the moment it was first run from this file: eleven builtins with no
+        # floor (format and bkit's ten tree_* kernels), three conv2d kernels no
+        # numba wrapper reached, and -- once the same audit was extended to the
+        # other three packages -- two arctic capabilities reachable from
+        # nowhere. See docs/ecosystem-architecture.md E26-E27.
         #
         # They run on BOTH platforms deliberately, even though the check looks
         # platform-independent: the two builds do not register the same set of
@@ -317,7 +320,8 @@ jobs:
         # errors for them rather than results.
         run: |
           fail=0
-          for s in tests/engine_field_test.sh tests/numba_surface_test.sh; do
+          for s in tests/engine_field_test.sh tests/numba_surface_test.sh \
+                   tests/package_surface_test.sh; do
             if out=$(zsh "$s" 2>&1); then
               echo "$out"
             else

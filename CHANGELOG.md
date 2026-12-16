@@ -9,6 +9,39 @@ All notable changes to the Bantu programming language are documented in this fil
 
 ### Fixed
 
+- **[bug fix] A syntax error inside an included module was not reported at all.** This is the worst
+  one in this release, and it was found by tripping over it. `resolveAndParse` wrapped the parse in
+  a `try`/`catch` — but **the Bantu parser does not throw on a syntax error.** It recovers and
+  accumulates, which is what lets one run report several mistakes, and it is why that `catch` never
+  fired for the commonest failure there is. A module with a syntax error came back `ok = true` with
+  an AST full of holes, and the module then ran.
+
+  What a library author saw:
+
+  ```
+  // mod.b
+  def good($a) { return $a + 1; }
+  def case($pairs, $d) { return $pairs; }     // `case` is a reserved word
+  ```
+  ```
+  [FATAL] [REFERENCE ERROR] Undefined variable: pairs (line 2, col 38)
+  ```
+
+  A variable the line plainly declares, reported against a file nobody names, while `good()` — valid,
+  defined above it, and the function actually being called — never ran. The top-level script path
+  has always refused this correctly, through the lint gate in `runCode()`; **included modules skipped
+  that gate entirely**, so every mistake in every library produced the mystery instead of the
+  message. Now:
+
+  ```
+  [INCLUDE ERROR] Parse error in '/path/to/mod.b':
+                  line 2, col 5: Expected '(' after function name (got: 'case')
+                  line 2, col 45: Unexpected token: '}'
+  ```
+
+  The file is named, up to five errors are listed (the point of accumulating them is to show more
+  than one), and the half-parsed AST is discarded rather than executed.
+
 - **[bug fix] A builtin the engine floor table did not know was skipped, not reported.** `bantu
   engine <dir>` derives the interpreter version a package needs from the builtins its sources call.
   The scan asked `familyFor(word)` which release first provided a name and, on `nullptr`, moved on
@@ -85,6 +118,29 @@ All notable changes to the Bantu programming language are documented in this fil
   [`docs/interpreter-performance.md`](docs/interpreter-performance.md) §7.7.
 
 ### Added
+
+- **[feature] arctic reaches three capabilities it was built on and could not use.**
+  `arctic.case_when(pairs, otherwise)` is vectorised `if / else if / else` per row (pandas 2.2's
+  name for it; **not** `case`, which is a reserved word). `Series.where(mask, other)` is the
+  two-branch form — `Series` previously had **no conditional of any kind**. `GroupBy.ngroup()` says
+  which group each row is in, one value per row, numbered by first appearance.
+
+  `col_case` and `col_group_ids` were registered, tested and documented, and reachable from nowhere
+  in `arctic.b`. `col_where` was the near-miss: it *is* mentioned, by `Series.clip`, which uses it
+  internally — so a name diff called it covered. For an object API a mention is not reachability,
+  and measuring mentions would have closed the audit with the most-used conditional in any dataframe
+  library still unreachable. `tests/arctic_surface_test.b` **23/23**, every assertion through the
+  package rather than the kernel. See [`arctic-suite/DECISIONS.md`](arctic-suite/DECISIONS.md) A9.
+
+- **[feature] `tests/package_surface_test.sh` — arctic, bkit and bplot get the gate numba has.**
+  Exemptions are data with a reason each, so adding one is a deliberate edit rather than a side
+  effect of adding a kernel. Its header states plainly what it cannot do: it diffs kernels against
+  names a package mentions, which catches a kernel nobody mentions at all and is **not** a
+  reachability check. Of the eleven kernels it found, arctic's two needed API (above), and nine are
+  exempt for four distinct reasons — test oracles in bkit and bplot, `bp_crc32`/`bp_zlib` which are
+  production code **in pillow**, and `bp_png_save`, a redundant path measured at 433 ms against
+  `bp_png` + `writefile`'s 433 ms rather than assumed. Both failure directions were verified by
+  breaking the exemption list on purpose. [K92], [BP39]
 
 - **[feature] `np.conv2d`, `np.conv2d_dw`, `np.conv2d_dx` — the direct convolution reaches the
   package surface.** The three kernels had no wrapper in `numba.b`, so the fastest convolution in

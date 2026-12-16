@@ -221,3 +221,8 @@ The Arrow builtins exist only in a `BANTU_ARROW=1` build; feature-detect with `h
   work inside columns where possible.
 - **`else if`.** The language now supports `if (a) {} else if (b) {} else {}` directly — the
   everyday version of `col_case`.
+- **These kernels have a package face now.** `col_case` and `col_group_ids` were documented here and
+  reachable from nowhere in `arctic.b` for as long as they had existed; `col_where` was reachable
+  only because `Series.clip` happens to use it internally. The package spellings are
+  `arctic.case_when(pairs, otherwise)`, `Series.where(mask, other)` and `GroupBy.ngroup()`
+  (arctic-suite A9). The raw kernels stay callable, as all of them do.

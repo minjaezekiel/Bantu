@@ -228,3 +228,29 @@ data work. Native atoms first (for speed), then the pure-Bantu API on top.
   with phases 1–5 (first-class `else if`; native-handle `Value` + `Column`; vectorized `col_*`
   kernels incl. `col_where`/`col_case`; fast typed I/O; consolidate & document). Each phase gated by
   feature + stress tests + full regression.
+
+---
+
+## Three capabilities the package could not reach (2026-12-16)
+
+- **[bug fix]** `col_case` and `col_group_ids` were registered, tested and documented in
+  `docs/arctic-foundations.md`, and reachable from **nowhere** in `arctic.b`. Added
+  `arctic.case_when(pairs, otherwise)` and `GroupBy.ngroup()`. [A9]
+- **[bug fix]** `Series` had **no conditional method of any kind** — not `where`, not `case`, not
+  `if_else`. This is the one the audit nearly missed: `col_where` *is* mentioned in `arctic.b`, by
+  `Series.clip`, which uses it internally to pin values to bounds, so a name diff reported the
+  kernel covered. A mention is not reachability for an object API. Added `Series.where(mask, other)`
+  with pandas' argument order: `col_where` takes three operands, `where` supplies `ifTrue` from the
+  receiver. [A9]
+- **[test]** `tests/arctic_surface_test.b`, **23/23** — every one through the package, not the
+  kernel. Includes that the first matching branch wins (an overlapped later branch never fires),
+  that a branch value may itself be a Series, that `where` is exactly the two-branch `case_when`,
+  that `ngroup` returns one value per row and its highest number plus one equals the group count
+  `size()` reports, and that **a null in a mask takes the otherwise branch** — `[90, null, 72]`
+  against `ge(80)` gives `[A, F, F]`, so the null row is neither "A" nor null.
+- **[test]** `tests/package_surface_test.sh` covers arctic, bkit and bplot the way
+  `numba_surface_test.sh` covers numba, with exemptions as data and a reason per exemption. arctic
+  needs none: all 103 `col_*` kernels are reached. Both failure directions were checked by breaking
+  the list on purpose.
+- **[docs]** `docs/arctic.md` gained a *Conditionals* section and `.ngroup()`; the kernel table in
+  `docs/arctic-foundations.md` now says which package call each of the three maps to.

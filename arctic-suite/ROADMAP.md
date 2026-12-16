@@ -88,6 +88,19 @@ file 11 MB vs 27 MB. Full regression green on both default and Arrow builds.
 clean (nulls, dedupe, cast, text), transform (window, group, join, reshape), and write back, eagerly
 or lazily with pushdown.
 
+> **Correction (2026-12-16).** That sentence was not true when it was written, and the row above it
+> is why it read as though it were. Phase 3's *Conditional* row is `[x]` because the **kernels** were
+> done — `col_where` and `col_case` both shipped, both tested, both documented. Neither had a
+> package face. `Series` had **no conditional method of any kind**, so "transform" did not include
+> *assign a value by condition*, which is among the most everyday operations there is; and
+> `GroupBy` could aggregate but could not say which group a row was in. Three calls were added
+> (`case_when`, `Series.where`, `GroupBy.ngroup` — A9) and `tests/package_surface_test.sh` now gates
+> the whole `col_*` surface so the next one cannot sit unreachable.
+>
+> **The lesson is about the checkbox, not the methods.** A row that tracks kernels ticks when the
+> kernels land, and reads afterwards as though the capability reached a user. For a package with an
+> object API those are two separate facts and this roadmap had columns for only one of them.
+
 ## Deferred (next efforts)
 - Predicate/row-group pushdown into the Parquet reader (skip row-groups by min/max stats).
 - Rolling/`over` window functions partitioned by group; timezone database (currently UTC-only);
