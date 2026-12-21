@@ -26,6 +26,15 @@
 #include "inflate.hpp"        // DEFLATE/zlib/gzip decoding -- the inverse of bp_zlib
 #include "mime_types.hpp"       // extension -> Content-Type for the static file server
 #include "event_loop.hpp"       // kqueue/epoll/poll readiness loop for the sua server
+// TCP_NODELAY / IPPROTO_TCP for the accept path below. These arrive
+// transitively through <sys/socket.h> on the platforms built today, but
+// relying on that is how a port to a stricter libc breaks.
+#if defined(_WIN32)
+  #include <winsock2.h>
+#else
+  #include <netinet/in.h>
+  #include <netinet/tcp.h>
+#endif
 #include "worker_pool.hpp"      // SO_REUSEPORT workers + the cross-worker broadcast bus
 #include "coroutine.hpp"        // opt-in suspending handlers (the baton scheduler)
 #include "pwa_native.hpp"       // manifest / service worker / offline rendering for sua.pwa
@@ -5541,6 +5550,17 @@ private:
                         }
 
                         bantu_loop::setNonBlocking(cfd);
+                        // Without this, a small response sits in the kernel
+                        // waiting for the peer's ACK (Nagle), and the peer
+                        // waits up to its delayed-ACK timer before sending
+                        // one -- 40 ms on Linux. Measured on Android: a
+                        // trivial keep-alive route goes from 49 to 2221
+                        // requests a second with it set.
+                        {
+                            int nd = 1;
+                            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY,
+                                       (const char*)&nd, sizeof(nd));
+                        }
                         BantuConn c;
                         c.fd = cfd;
                         c.serial = ++bantuConnSerialSeq;

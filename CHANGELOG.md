@@ -9,6 +9,42 @@ All notable changes to the Bantu programming language are documented in this fil
 
 ### Fixed
 
+- **[patch] `TCP_NODELAY` is now set on every accepted connection.** It was set in exactly
+  one place in the tree — the event loop's internal wakeup socketpair — and never on a socket
+  either server accepts. Both accept paths now set it: the sua server's in `evaluator.hpp`
+  and the relay/signalling server's in `server.hpp`. `<netinet/tcp.h>` is included explicitly
+  rather than arriving transitively through `<sys/socket.h>`, which is not guaranteed.
+
+  **This is defensive, not a speedup, and the measurements say so.** A minimal C control
+  server on an Android device, same generator, same device, back to back, 8 keep-alive
+  connections:
+
+  | Control server | req/s | p50 | p90 |
+  |---|---:|---:|---:|
+  | Two writes per response, Nagle on | 9–49 | 124–853 ms | 344–4107 ms |
+  | Two writes per response, `TCP_NODELAY` | 1,713–2,221 | 1.43–1.90 ms | 3.21–5.84 ms |
+  | One write per response, Nagle on | 2,856–5,507 | 0.89–1.29 ms | 1.43–1.90 ms |
+
+  Nagle is catastrophic for a server that writes a response in two pieces, and costs nothing
+  for one that writes it in a single piece. **Bantu already writes it in a single piece.**
+  Every byte a handler produces — HTTP response or `sua.ws.send` frame — goes through
+  `bantuConnWriteN`, which appends to the connection's `out` buffer; the event loop drains
+  that buffer with one `send()` on the next writable event. Two `sua.ws.send` calls in one
+  handler become one write, not two. So there was no stall to remove.
+
+  Measured against Bantu itself, stock versus fixed, interleaved across three rounds, both
+  for plain keep-alive HTTP and for a WebSocket handler deliberately sending two frames per
+  message: the difference is within run-to-run noise (roughly 4–6%, with the sign changing
+  between rounds). An earlier measurement that appeared to show 1.5–2.2x was drift on an
+  emulator that was degrading under host load, and it did not survive being re-run on a
+  healthy one.
+
+  Keeping the change anyway: it costs one `setsockopt` per connection, and it means the next
+  person who adds a second `send()` somewhere in the write path does not silently reintroduce
+  a 40 ms stall. The reason to document it is that the obvious conclusion — "no `TCP_NODELAY`
+  means Nagle is hurting us" — is wrong here, and the next person to find the missing option
+  deserves to know why it was not the win it looked like.
+
 - **[bug fix] A syntax error inside an included module was not reported at all.** This is the worst
   one in this release, and it was found by tripping over it. `resolveAndParse` wrapped the parse in
   a `try`/`catch` — but **the Bantu parser does not throw on a syntax error.** It recovers and

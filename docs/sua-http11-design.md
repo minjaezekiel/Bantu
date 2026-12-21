@@ -101,6 +101,61 @@ that overflows the budget is better served by a CDN than by a smarter policy her
 - **Absolute-form request targets** (`GET http://host/path`) have the scheme and authority stripped,
   as RFC 7230 §5.3.2 requires of every server.
 
+## 5. Nagle, and why buffering already solved it
+
+`TCP_NODELAY` was set in exactly one place in the tree — the event loop's internal wakeup
+socketpair — and never on a socket either server accepts. It is now set on both accept
+paths. That is worth knowing about, and it is **not** the performance bug it looks like.
+
+With Nagle's algorithm on, the kernel will not put a second small segment on the wire while
+an earlier small segment is still unacknowledged. The peer delays its acknowledgement hoping
+to piggyback it on data of its own; on Linux that delay has a floor of 40 ms
+(`TCP_DELACK_MIN`, `HZ/25`). So a server that writes a response in two pieces — headers,
+then body — stalls on a timer.
+
+Measured on an Android device with a minimal C control server written to have exactly that
+flaw, same generator, same device, back to back, 8 keep-alive connections:
+
+| Control server | req/s | p50 | p90 |
+|---|---:|---:|---:|
+| Two writes per response, Nagle on | 9–49 | 124–853 ms | 344–4107 ms |
+| Two writes per response, `TCP_NODELAY` | 1,713–2,221 | 1.43–1.90 ms | 3.21–5.84 ms |
+| One write per response, Nagle on | 2,856–5,507 | 0.89–1.29 ms | 1.43–1.90 ms |
+
+Read the third row against the first. **Writing the response in one piece is worth more than
+`TCP_NODELAY` is**, and it makes Nagle irrelevant: with nothing small and unacknowledged
+outstanding, there is nothing for the algorithm to hold.
+
+This server already writes in one piece. Every byte a handler produces goes through
+`bantuConnWriteN`, which appends to `BantuConn::out`; the loop drains that buffer with a
+single `send()` on the next writable event. Two `sua.ws.send` calls inside one handler
+become one write, not two. The buffering that exists for backpressure and partial-write
+handling also happens to be the thing that makes Nagle a non-event here.
+
+Measured against Bantu itself, stock versus fixed, interleaved so that drift in host load
+could not favour either side — plain keep-alive HTTP, and a WebSocket handler deliberately
+sending two frames per message, which is the pattern most likely to expose the problem:
+
+| Workload | Stock req/s | Fixed req/s |
+|---|---:|---:|
+| HTTP `GET`, 3 rounds | 659, 771, 748 | 768, 775, 722 |
+| WebSocket, two frames per reply, 3 rounds | 722, 800, 836 | 844, 858, 792 |
+
+Within noise, with the sign changing between rounds. An earlier run that appeared to show
+1.5–2.2x was measured on an emulator degrading under host load and did not reproduce on a
+healthy one. Two lessons, both of which cost real time here:
+
+- **Interleaving A and B is not enough when the platform is drifting that hard.** The control
+  server, unchanged, fell from 2,221 to 343 req/s over an hour on the same emulator. Re-run
+  the comparison on a machine you have reason to trust before believing it.
+- **A missing `TCP_NODELAY` is not evidence of a Nagle stall.** It is evidence that nobody
+  set it. Whether it costs anything depends entirely on whether the server writes once or
+  twice per response, and that is a property of the code above the socket.
+
+The change stays because it costs one `setsockopt` per connection and removes a trap: the
+next person who adds a second `send()` in the write path would otherwise reintroduce a 40 ms
+stall with no obvious cause.
+
 ## What is deliberately not here
 
 - **Handler-level concurrency.** One slow handler still blocks its worker; `sua.server.workers(n)`

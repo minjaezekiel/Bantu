@@ -45,6 +45,7 @@
 #else
     #include <sys/socket.h>
     #include <netinet/in.h>
+    #include <netinet/tcp.h>
     #include <arpa/inet.h>
     #include <unistd.h>
     #include <netdb.h>
@@ -858,6 +859,17 @@ public:
             SOCKET_TYPE clientSock = accept(httpSock_, (struct sockaddr*)&clientAddr, &clientLen);
 
             if (clientSock == INVALID_SOCK) continue;
+
+            // Same reason as the sua server's accept path: without this, a
+            // response small enough to fit one segment waits on the peer's
+            // ACK, and the peer waits out its delayed-ACK timer first --
+            // 40 ms minimum on Linux. Signalling traffic is all small
+            // messages, so this path is the one that suffers most from it.
+            {
+                int nd = 1;
+                setsockopt(clientSock, IPPROTO_TCP, TCP_NODELAY,
+                           (const char*)&nd, sizeof(nd));
+            }
 
             // Handle in a thread
             std::thread(&SuaServer::handleConnection, this, clientSock, clientAddr).detach();
