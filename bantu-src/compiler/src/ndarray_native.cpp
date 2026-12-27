@@ -583,7 +583,7 @@ void registerBuiltins(const DefineFn& rawDefine) {
     define("nd_is_contiguous", [](std::vector<Value> a) -> Value {
         needArgs(a, 1, "nd_is_contiguous(array, order?)");
         auto x = asArray(a[0]);
-        const std::string order = (a.size() > 1 && a[1].isString()) ? a[1].stringVal : "C";
+        const std::string order = (a.size() > 1 && a[1].isString()) ? a[1].stringVal.str() : "C";
         if (order == "F" || order == "f") return Value(x->isFContig());
         return Value(x->isCContig());
     });
@@ -898,10 +898,20 @@ void registerBuiltins(const DefineFn& rawDefine) {
             needArgs(a, 1, "nd_frombytes(src, elem?, shape?)");
             // A byte string costs one byte per byte; a byte-list is accepted
             // too, for callers that already hold one.
-            std::string buf;
+            //
+            // The string case BORROWS. It used to be `buf = a[0].stringVal`,
+            // which copied the payload a second time -- so loading a 40 MB
+            // tensor moved it twice before a single element was decoded. Now
+            // that Value's payload is copy-on-write (BantuStr) the argument
+            // itself is free to pass, and this is the only remaining copy worth
+            // removing on that path.
+            std::string owned;
+            const std::string* src = nullptr;
             if (a[0].isString()) {
-                buf = a[0].stringVal;
+                src = &a[0].stringVal.str();
             } else if (a[0].isList()) {
+                std::string& buf = owned;
+                src = &owned;
                 buf.reserve(a[0].listVal.size());
                 for (const auto& e : a[0].listVal) {
                     if (!e.isNumber()) {
@@ -914,6 +924,7 @@ void registerBuiltins(const DefineFn& rawDefine) {
                 throw std::runtime_error("nd_frombytes: src must be a byte string or a byte-list (got " +
                                          a[0].toString() + ")");
             }
+            const std::string& buf = *src;
 
             const Elem el = parseElem(
                 (a.size() > 1 && !a[1].isNull()) ? a[1].toString() : std::string("u8"),

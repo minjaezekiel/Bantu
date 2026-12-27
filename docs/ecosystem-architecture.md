@@ -222,10 +222,12 @@ no existing script breaks, and note the deprecation in the CHANGELOG.
 Numbered so code comments, tests and CHANGELOGs can cite them. A decision is
 recorded when a different choice was genuinely available.
 
+<a id="e1"></a>
 ### E1 — Kernels in the binary, libraries in packages, patterns in neither
 See §1. The corollary that matters: a package's `package.json` must be able to
 declare a **language** floor, not just package versions ([E17](#e17)).
 
+<a id="e2"></a>
 ### E2 — Not one mega-package
 A single `bai` fails for a concrete reason, not an aesthetic one: **btorch is
 at 1.0.0 behind MNIST accuracy gates.** Put a tokenizer in the same package and
@@ -242,12 +244,14 @@ a tutorial, a test tier and a registry publish. btorch just paid that bill.
 **Rejected:** grouping by technique (all the "linear" things together, all the
 "tree" things together). Users do not install by technique.
 
+<a id="e3"></a>
 ### E3 — GBDT lives inside `bkit`
 In Python, `xgboost` is separate from `scikit-learn` because they are separate
 *organizations* — not for architectural reasons. Metrics, preprocessing and
 cross-validation are exactly what wraps a GBDT in practice, so splitting forces
 co-installation anyway. [E2](#e2)'s rule applies: merge.
 
+<a id="e4"></a>
 ### E4 — FFT lives in `numba`, not `bsci`
 NumPy has `numpy.fft`, and that is correct: a DFT is an array transform. So
 `nd_fft`/`nd_rfft`/`nd_ifft` are kernels exposed through numba, and
@@ -257,16 +261,19 @@ on top.
 **Rejected:** FFT in bsci. It would mean a numba user cannot transform an array
 without a scipy-class dependency, which inverts the layering.
 
+<a id="e5"></a>
 ### E5 — Quantization lives inside `btorch`
 It must know every layer type in order to swap it. A separate package breaks
 every time `nn.b` adds a layer — a dependency edge pointing at a moving
 internal API. torch ships `torch.quantization` in core for the same reason.
 
+<a id="e6"></a>
 ### E6 — Parquet/Arrow in `arctic`; memory-mapping in `numba`
 Parquet is a dataframe format and arctic already has optional Arrow. `nd_memmap`
 belongs in numba because NumPy has `memmap` and the thing being mapped is an
 array. Neither is a new package.
 
+<a id="e7"></a>
 ### E7 — Serving is a sample, not a package
 It is `btorch` + `sua` + a documented pattern. Write
 `samples/btorch/serve.b`. If that sample gets copied three times in real use,
@@ -276,36 +283,44 @@ It is `btorch` + `sua` + a documented pattern. Write
 health checks are perhaps 300 lines, but designing them without a single user
 is how you get an API nobody wants and cannot remove.
 
+<a id="e8"></a>
 ### E8 — Experiment tracking is deferred entirely
 A run directory, a metrics JSONL and a config snapshot cover 80% of it, and
 `.btsd` plus `bplot` cover the rest. Revisit only if stages 3–6 produce a real
 need.
 
+<a id="e9"></a>
 ### E9 — No general protobuf package; a minimal reader inside `bonnx`
 ONNX has a fixed schema. A general protobuf library is a year of work for a
 feature nobody asked for. Write the wire-format reader in Bantu inside bonnx,
 profile it on a 100 MB model, and promote it to a `pb_` native family **only if
 measured to be the bottleneck** — not on suspicion.
 
+<a id="e10"></a>
 ### E10 — One model container: `.btsd` with a `kind` header
 See [C3](#c3-one-model-container).
 
+<a id="e11"></a>
 ### E11 — `nd_seed` is the only RNG
 See [C4](#c4-one-rng).
 
+<a id="e12"></a>
 ### E12 — The estimator protocol is defined by `bkit`, in one small file
 `bkit/base.b` holds the protocol and nothing else, so `btext` can depend on it
 without pulling in GBDT, SVMs and cross-validation. A protocol defined inside a
 large module becomes a reason not to conform.
 
+<a id="e13"></a>
 ### E13 — The dataset protocol is defined by `btorch.data`
 See [C2](#c2-one-dataset-protocol). It already exists and already works; a
 second one would be strictly worse.
 
+<a id="e14"></a>
 ### E14 — Metrics move to `bkit.metrics`, with an alias left behind
 See [C5](#c5-one-metrics-home). Non-destructive: the language is in production,
 so nothing that works today may stop working.
 
+<a id="e15"></a>
 ### E15 — Threading uses a deterministic fixed partition, not work stealing
 **The single most consequential decision here.** A work-stealing pool changes
 floating-point reduction order run to run, which makes results irreproducible —
@@ -321,6 +336,7 @@ that makes the stack worth choosing in a regulated setting.
 threads, which touch the GC and the evaluator and are a far larger change for
 the same arithmetic benefit.
 
+<a id="e16"></a>
 ### E16 — The dtype templating pass precedes f32
 Every kernel today has an f64 fast path and a generic path. Adding f32 and
 int8 by hand turns that into a 4×2 matrix of hand-written branches. Template
@@ -332,6 +348,7 @@ across `ndarray_*`, and `NdArray::ptr<T>()` is **already templated** with
 `offset`/`strides` counted in **elements, not bytes** — so f32 requires no
 stride arithmetic changes at all. The job is bounded.
 
+<a id="e17"></a>
 ### E17 — `package.json` gains a `bantu` engine field
 No manifest has one today (verified across the tree). The moment `btorch` 1.1
 needs `nd_fft`, it depends on a **binary** version, not a package version, and
@@ -339,6 +356,7 @@ the manifest cannot say so. The failure mode is the stale-binary bug already
 fixed once (B21), arriving through the registry and reported as
 `Undefined variable: nd_fft`.
 
+<a id="e22"></a>
 ### E22 — the version number had stopped moving, and that is what broke the manifest
 
 E17 predicted the engine field would be needed "the moment `btorch` 1.1 needs
@@ -357,6 +375,7 @@ So the rule is written where the number is defined, in `src/bantu_version.hpp`:
 version that does not exist, and a package author cannot declare a floor that
 has never shipped.
 
+<a id="e23"></a>
 ### E23 — a floor is computed from the code, not remembered by the author
 
 `bantu engine <dir>` scans a package's `.b` files for native builtin calls, maps
@@ -377,6 +396,7 @@ parser rejects is in the same position as one calling a builtin that does not
 exist, except it fails at parse time with a message about a brace. E25 has the
 features, how they were found, and the oracle that keeps the list honest.
 
+<a id="e25"></a>
 ### E25 — the syntax floor, found by asking the old binary
 
 The builtin floor was the easy half. The grammar has grown too, and
@@ -422,6 +442,7 @@ git or a compiler is unavailable rather than passing silently. A feature missing
 from the table shows up there as a file the oracle rejects and the detector
 passes, which is exactly how the fourth one surfaced.
 
+<a id="e24"></a>
 ### E24 — the table is checked against the BINARY, not against the sources
 
 `bantu engine --check-table` asks the running interpreter which builtins it
@@ -435,6 +456,7 @@ they are registered through a helper the pattern did not know about. The binary
 knew. A gate that reads the sources is a gate on the sources; a gate that asks
 the binary is a gate on what users get.
 
+<a id="e26"></a>
 ### E26 — a builtin the floor table does not know is skipped, not reported
 
 `--check-table` found eleven builtins with no floor: `format` and the ten
@@ -522,6 +544,7 @@ package list was typed, so it covered what somebody remembered. None of the
 three had a way to say "I did not look at everything", and a check that cannot
 say that will eventually say "[OK]" about nothing in particular.
 
+<a id="e27"></a>
 ### E27 — the gate that no scheduled thing ran
 
 Both of these failures were sitting in the working tree, reproducible in under
@@ -572,6 +595,7 @@ the sufficient half, calling each capability the way a caller reaches it
 (`tests/arctic_surface_test.b`, 23/23). The gate's own header says so, because
 a check that is mistaken for a stronger one is worse than no check (A9).
 
+<a id="e20"></a>
 ### E20 — stage 1 is resequenced: value-ordered, not completion-ordered
 **The original order inside stage 1 was wrong, and re-deriving it from
 dependencies rather than from tidiness is what showed it.**
@@ -599,6 +623,7 @@ Revised order, by value delivered per unit of risk:
 | after | **D2b** generic functors | helps f32 element-wise only |
 | after | **`nd_nanvar` / `nd_nanstd` / `nd_nanquantile`** | the four scalers refuse `NaN` only because these do not exist ([K14]); the Welford and selection kernels are already written and already thread |
 
+<a id="e21"></a>
 ### E21 — stage 1 and stage 3 are interleaved, not swapped
 The open trade was: *GBDTs are nearly insensitive to f32 vs f64, so should
 `bkit` jump ahead of the array layer?* Neither "yes" nor "no" is the best
@@ -633,9 +658,11 @@ interleave stops working and `bkit` is back to single-threaded.
 
 ---
 
+<a id="e18"></a>
 ### E18 — `bsci.optimize` does not depend on `btorch`
 See §2. The bridge is a documented pattern, not a dependency edge.
 
+<a id="e19"></a>
 ### E19 — f64 remains the default dtype, forever
 f32 is opt-in. Every existing test must pass unchanged after stage 1, bit for
 bit. A default-dtype change would silently alter every published result and
@@ -676,6 +703,67 @@ A per-package roadmap gets updated because the person updating it is inside that
 package; the cross-package table does not, because nobody is ever inside it. That
 is a structural reason to re-derive this table from the package roadmaps when any
 stage closes, not a reason to be more careful.
+
+
+<a id="e29"></a>
+### E29 — the substrate was broken, and a measurement taken on it would have justified the wrong fix
+
+Behind the stale blocker of [E28](#e28) there was a second real one, and it was
+not in `bonnx` or in `numba`. It was in the language.
+
+`Value` carried its string payload **by value**, and reading a variable returns
+a `Value` copy — so **every mention of a string variable deep-copied the whole
+string**. Reading one byte out of a 16 MB buffer cost 4.6 ms; out of the 100 MB
+ONNX model that `bonnx` O1 is specified against, ~29 ms. A reader that touched
+50,000 header bytes — conservative for a ResNet-18 — would have spent 24 minutes
+on the headers of a file it never finished.
+
+**The hazard this is an instance of is worth more than the bug.** O1's fourth
+roadmap item is *"profile on a 100 MB model: decides whether a `pb_` native
+family is needed"*, and [E9] commits the project to settling that by
+measurement. Had the reader been written and profiled first, the measurement
+would have been honest, reproducible, and would have said that protobuf parsing
+in Bantu is hopeless — and the project would have acquired a native protobuf
+family it does not need, permanently, on good evidence.
+
+A profile bounds the program *on the substrate it ran on*. "Measure, don't
+guess" is right and insufficient; the missing half is **check that what you are
+measuring is the thing you think you are measuring.** The tell here was
+available before any bonnx code existed: the same operation against buffers
+4,096× apart in size cost 2,719× more, and a ratio that tracks the input size
+means a copy, whatever the absolute numbers are.
+
+Fixed at the root rather than in `bonnx`: the payload is copy-on-write above 32
+bytes and inline below it, so the three rows above are now flat
+(`docs/interpreter-performance.md` §8). The reader was then written in Bantu,
+profiled as the roadmap asks, and the answer is no `pb_` family — on a
+substrate where that answer means something.
+
+**A third hand-typed package list.** `engine_syntax_oracle.sh` still iterated
+`hash crypto uuid random numba arctic pillow btorch bplot orm lugha` — eleven
+names by hand, with **bkit not among them**, which is precisely the defect
+[E26](#e26)/[E27](#e27) found in `package_surface_test.sh` and the engine floor
+table and that was fixed *there*. bkit has been complete since before that file
+was last touched and was never checked by it; `bonnx` would have been the second
+omission. The list is now derived the way `engine_field_test.sh` derives its
+own — every top-level directory with a `package.json` whose `main` is a `.b`
+file — with the same guard against a discovery that silently comes back empty.
+It finds **13**.
+
+The pattern is worth naming, because this is three for three: **a gate that
+enumerates its own subjects by hand reports ALL GREEN over a subset, and the
+report looks identical to real coverage.** Fixing one instance does not fix the
+others, so when one is found the right move is to grep for the rest.
+
+Two smaller lessons came with it, both from the project's own guard rails
+working:
+
+* **The first fix was a 1.64× regression on short strings** and
+  `benchmarks/bigstring.b`'s guard rows caught it before it shipped. A
+  performance phase needs a benchmark for the case it is *not* trying to
+  improve, or it trades silently.
+* **The structural prediction about where the time would go was inverted** —
+  [O6]. Three for three now, against btorch phase 9's two-of-three.
 
 ---
 
@@ -849,8 +937,13 @@ six stages, so they are not mistaken for oversights:
 
 Recorded rather than guessed, with the measurement that would settle each.
 
-1. **Does the protobuf reader need to be native?** Settled by profiling a
-   100 MB ONNX model in stage 4 ([E9](#e9)).
+1. ~~**Does the protobuf reader need to be native?**~~ **Settled 2026-12-27:
+   no.** A 100 MB model parses and loads every weight in **493 ms**
+   (`tests/bonnx_wire_stress.b`). The prediction behind the question was
+   inverted, though: it expected the blobs to dominate, and the split is
+   450 ms of header work to 43 ms of weights — the per-field Bantu work is
+   **~91 %** of the load. The answer stands on "fast enough", not on the reason
+   given for expecting it ([E29](#e29), [O6]).
 2. **How much does the packed GEMM actually buy at `K=25, N=6`?** The inner
    loop is too short to vectorise; the win may be in the packing, not the
    kernel. Measure before committing to D4's scope.
@@ -884,7 +977,7 @@ Recorded rather than guessed, with the measurement that would settle each.
 | **D3c** reductions | ✅ mostly done, and it turned out not to be about threads at all. Measuring first found a **27x loop-order defect**: `nd_sum` axis 0 took 66 ms where axis 1 took 2.4 ms. Inverting the loops is bit-identical and gives **sum 13.3x, max 16.1x, min 17.1x**, plus 1.83x on the contiguous `max` whose NaN early-return blocked vectorisation (N37). After that the fused sum is at the memory bus (12.46 GB/s), so threading it would buy nothing — only the compute-bound `nd_var`/`nd_std` (0.92 GB/s, a division per element) is still worth threads. `tests/numba_reduce_axis_test.b` 79/79 |
 | **stage 2** the engine field | ✅ done — `"bantu": ">=1.4.0"` parsed and enforced before any file is written; `bantu engine` computes a package's floor from the builtins its sources call; the floor table checked against the running binary, not the sources (E22–E24). The finding that forced it: **v1.3.2 contains no native builtins at all**, so all 11 packages required a binary that had never been released. **Completed 2026-12-16 (E26–E27):** the table was missing `format` and bkit's ten `tree_*` kernels, a builtin the table could not place was being silently skipped rather than reported, the package loop was eleven names typed by hand with bkit not among them, and neither gate was run by CI |
 | **stage 3 (`bkit`)** | ✅ done — K0–K13, 1,839 assertions, six accuracy gates; K13 put it 1.2 points *ahead* of a matched scikit-learn forest at `max_features="sqrt"` ([K91]) |
-| **stage 4 (`bonnx`)** | **next, and unblocked** — O0 done, O1 (the protobuf wire reader) is the first unwritten code. Its recorded blocker, "stage 1 item D2 (f32)", was stale: f32 shipped with D4's GEMM half. Checking it found the real one, in numba rather than bonnx — `nd_frombytes` read f32 as f64, doubling every weight payload — and that is now fixed ([E28](#e28), [N47]) |
+| **stage 4 (`bonnx`)** | **in progress** — O0 and O1 done (2026-12-27): `bonnx/wire.b`, the protobuf wire reader, 107 assertions across two suites; a 100 MB model loads in 493 ms and a 10M-parameter tensor in 46 ms, so **no `pb_` native family** ([O6]). O2, the schema, is next. Its recorded blocker, "stage 1 item D2 (f32)", was stale — but *two* real ones were found behind it, both outside bonnx: `nd_frombytes` read f32 as f64 ([E28](#e28), [N47]), and a Bantu string was deep-copied on every read, which made any reader over a model file quadratic ([E29](#e29)) |
 | **D4** packed GEMM (skinny shapes) | deferred — helps convolution only |
 | **D2b** generic ufunc functors | deferred — helps f32 element-wise only; its benefit was gated behind D4 (E20) |
 

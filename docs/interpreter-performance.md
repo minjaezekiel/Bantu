@@ -671,6 +671,259 @@ Split between the three changes, measured the same way at each step:
 
 ---
 
+## 8. Phase 3 — a string was copied every time it was read
+
+§4 deferred `Value`'s 208 bytes with a rule: *"only on a concrete measured wall."* The wall arrived
+on 2026-12-27, from an unexpected direction, and it is **not** the 208 bytes. It is one member of
+them.
+
+`Value` carries its string payload **by value**:
+
+```cpp
+class Value {
+    Type type;
+    double numberVal = 0;
+    std::string stringVal;     // ← here
+    ...
+};
+```
+
+Reading a variable is `evalVariable`, which ends `return *v;` — a `Value` copy. So **every mention of
+a string variable copied the whole string**, and a program that holds a large buffer and looks at
+bytes inside it was quadratic in the size of the buffer.
+
+### 8.1 The measurement
+
+`benchmarks/bigstring.b`. The same four operations against a 4 KB buffer and a 16 MB one — 4,096×
+the bytes. Per-operation cost, best of a 20,000-iteration loop (2,000 for 16 MB, because some rows
+cost milliseconds each):
+
+| operation | 4 KB | 16 MB | ratio |
+|---|---|---|---|
+| `$z = $buf` | 0.6 µs | **7,201 µs** | 12,002× |
+| `ord(substr($buf, $i, 1))` | 1.7 µs | **4,623 µs** | 2,719× |
+| `f($buf)`, the body only `len($s)` | 1.8 µs | **13,858 µs** | 7,699× |
+| `len($buf)` — the control | 0.6 µs | 0.5 µs | **0.8×** |
+
+The control is the point of the table. `len($var)` already has a no-copy fast path, added in §3's
+phase for exactly this reason (it is quoted in the source: *"Passing a list to ANY function copies
+it"*). It is flat. Everything without such a path scales with the buffer.
+
+**Reading one byte out of a 16 MB buffer cost 4.6 ms.** Extrapolated to the 100 MB ONNX model that
+`bonnx` phase O1 is specified against, one byte costs ~29 ms, and a reader that touches 50,000 header
+bytes — a conservative count for a ResNet-18 — would take **24 minutes to parse the field headers of
+a file it never finished reading.**
+
+### 8.2 Why the earlier phases did not find it
+
+Both earlier phases profiled a **20-million-iteration arithmetic loop**, and that is a fair profile of
+what interpreters usually spend their time on. It has no strings in it. §4's estimate — `Value` copy
+at 0.9 %, destruct 1.1 %, `bzero` 1.8 % — is correct for that program and says nothing about this
+one, because the cost here is not *per Value* but *per byte of payload*, and the benchmark had no
+payload.
+
+This is the second time in this project that a profile answered precisely the question it was given
+and the question turned out to be the wrong one. The lesson worth keeping is that **a profile of one
+program bounds that program**, and "~5 % of a loop that holds no data" does not bound a program whose
+whole job is to hold data.
+
+### 8.3 The fix: copy-on-write, not a smaller `Value`
+
+§4 proposed a tagged union or NaN boxing to shrink `Value` to 16 bytes. That would not have fixed
+this: a 16-byte `Value` pointing at a uniquely-owned string still copies the string when the `Value`
+is copied. The size of the handle is not the problem; the **ownership** of the payload is.
+
+So the payload becomes shared, and copies become copy-on-write. `Value`'s `std::string stringVal`
+becomes a `BantuStr`, which holds the string one of two ways:
+
+```cpp
+class BantuStr {
+    std::string s_;                      // the payload while p_ is null
+    std::shared_ptr<std::string> p_;     // the shared payload
+    static constexpr size_t kShareAbove = 32;
+public:
+    const std::string& str() const { return p_ ? *p_ : s_; }
+    std::string& mut();                  // detach if shared, promote if outgrown
+};
+```
+
+### 8.3.1 Why there are two representations, and what the first attempt cost
+
+The first version held the payload in a `shared_ptr` unconditionally. It fixed the large case
+completely — and it made **every short string ~230 ns more expensive**, because `std::string`'s
+small-string optimisation stores up to 22 bytes inside the string object, so copying `"abc"`
+allocates nothing at all while sharing it allocates a control block.
+
+The guard rows of `benchmarks/bigstring.b` exist for this and caught it. Best of three,
+300,000 iterations, same machine, back to back:
+
+| | before | shared always | |
+|---|---|---|---|
+| `$z = $k + "b"` | 232 ms | 381 ms | **1.64×** |
+| `$z = str($i)` | 301 ms | 406 ms | 1.35× |
+| `$z = ($k == "abc")` | 229 ms | 272 ms | 1.19× |
+| `$z = $i + 1` — the control | 185 ms | 207 ms | 1.12× |
+
+The control row is how much of that is the machine rather than the change; the top row is four times
+it. Bantu builds short strings constantly — `hash.b` and `crypto.b` do it per block, `json` per
+token, every `sua` response per header — so paying for 16 MB buffers with a 1.6× slower
+concatenation is not a trade worth making, and a phase that shipped it would have been a net loss
+for most programs.
+
+Hence the threshold. **At or below 32 bytes the string is stored inline exactly as before**: no
+allocation, no atomic, no indirection. Above it the payload is shared. 32 sits just above libc++'s
+22-byte and libstdc++'s 15-byte inline capacity, so the rule is really *inline whatever can be
+copied without allocating, share everything that would have allocated anyway* — and nothing
+interesting happens near the boundary, because the two regimes it separates are three orders of
+magnitude apart.
+
+### 8.3.2 Promotion happens on write, never on read
+
+A string can be born short and grow: `$doc = $doc + $part`, 20,000 times, is how a 200 KB document
+gets built, and it must not end up as a 200 KB inline buffer that is copied on every subsequent
+mention. So `mut()` **promotes** — moves the bytes into a shared buffer — as soon as the accumulator
+outgrows the threshold. Promotion is a move, not a copy, so the append peephole of §3 keeps its
+amortised O(1) append and gains an O(1) copy at the end of it.
+
+The tempting alternative was to promote lazily when a large inline string is first *copied*, which
+would catch every case with no threshold decision at construction. **It is not safe here.** `sua`
+runs each connection's Bantu handler on its own detached thread (numba `DECISIONS` N18), so two
+threads can evaluate the same global string variable at the same instant — and under lazy promotion
+*reading* a variable writes to it. Both threads would construct a `shared_ptr` into the same slot and
+both would move out of the same buffer. Promotion on write has no such problem: writing to a `Value`
+two threads share was already undefined, because a write was always a memcpy into its buffer.
+
+One consequence is worth stating plainly: `BantuStr` is 40 bytes where `std::string` was 24, so
+`Value` grows from 208 to 224. §1 measured zeroing a `Value` at 1.8 % of a bare arithmetic loop, so
+that is ~0.14 % — paid back many times over by the rows in §8.1.
+
+### 8.3.3 The one mutation mechanism
+
+One mechanism in the tree writes through a non-const reference to `stringVal`: the in-place append
+peephole of §3, reached from four call sites — `appendChain` and the inline plain-variable block of
+`evalAssign`, each with a one-operand and a multi-operand shape. Every other use of `.stringVal`, in
+the evaluator and in all six native layers, is a read. That is what makes copy-on-write a contained
+change here rather than an audit of every mutation in the interpreter, and it is a direct
+consequence of §3 having already centralised string mutation into one place.
+
+That site did need reordering, and the reason is the sharpest illustration of what changed.
+`appendChain` used to take the accumulator's buffer as a `std::string&` **before** evaluating the
+operands. With a shared payload, an operand that evaluates to the same string now *shares that
+buffer* — so `$s = $s + $s` would have appended into the very buffer it was reading. It now takes
+the slot instead and calls `mut()` after the operands are in hand, at which point the shared buffer
+is detached and the append lands somewhere the operands cannot see.
+`tests/lang_string_cow_test.b` pins that case at five lengths either side of the threshold.
+
+### 8.4 Why not a rope, again
+
+§3 considered and rejected ropes for `$s = $s + $part`. The same answer holds here for the same
+reason — a rope changes the complexity of concatenation and the *constant* of everything else, and
+every native in the tree would need a flatten before it could read a byte. Copy-on-write changes the
+complexity of **copying**, which is the operation this section measured, and leaves reading at one
+pointer dereference.
+
+### 8.5 What this does not fix
+
+**`std::vector<Value> listVal` has exactly the same shape and is not addressed here.** A list is
+copied on every read of the variable that holds it, so a 1M-element list costs ~8 MB of memcpy per
+mention.
+
+Two reasons to separate them, and only the second is about difficulty:
+
+- **The hot data path for machine learning is not a Bantu list.** It is a numba array, which is a
+  `NATIVE_HANDLE` — a `shared_ptr` — and has therefore always been free to copy. `nd_*` arrays,
+  arctic columns, bkit trees and btorch tensors all travel that way. The large *list* cases that
+  remain are real (`nd_to_list` of a big array, a parsed JSON document, `readfile_bytes`) but they
+  are the boundary rather than the loop, which is why §3's `len($var)` and `$a[$i]` fast paths were
+  enough to make lists usable where strings needed this.
+- **Lists are mutated through references all over the interpreter.** `resolveLValue` hands out a
+  `Value*` and the caller writes into `listVal` in place, so copy-on-write for lists means auditing
+  every one of those sites to detach first — and getting one wrong is a silent wrong answer rather
+  than a crash. Strings had exactly one such site, which is what made this phase contained.
+
+Lists get their own phase, with their own measurement, and `benchmarks/bigstring.b` gains a list
+column when it does.
+
+Two further costs stay measured-but-open:
+
+- `NativeFn` is `std::function<Value(std::vector<Value>)>` — **by value**, so the argument vector is
+  copied into every builtin call. With strings shared this is now cheap for strings and still a deep
+  copy for lists, which is the list phase's problem.
+- `Value::toString()` returns by value, so `a[0].toString()` on a large string still copies it. Call
+  sites that already know the value is a string read `.stringVal` instead and now pay nothing.
+
+### 8.6 Results
+
+`benchmarks/bigstring.b`, same machine, the pre-change binary and the post-change one run back
+to back. 20,000 iterations for the 4 KB column, 2,000 for the 16 MB one.
+
+| operation | 4 KB | 16 MB before | 16 MB after | |
+|---|---:|---:|---:|---|
+| `$z = $buf` | 0.6 µs | 7,201 µs | **0.5 µs** | **flat** |
+| `ord(substr($buf, $i, 1))` | 2.0 µs | 4,623 µs | **2.5 µs** | **flat** |
+| `f($buf)`, body only `len($s)` | 1.9 µs | 13,858 µs | **2 µs** | **flat** |
+| `len($buf)` — the control | 0.75 µs | 0.5 µs | 0.5 µs | was already flat |
+
+The ratio column of that benchmark is the real result: 12,002×, 2,719× and 7,699× against a
+4,096× difference in size, all three now between 0.8× and 1.2×. The operations stopped scaling
+with the buffer.
+
+Short strings, interleaved A/B, best of two rounds each, 300,000 iterations:
+
+| operation | before | after | |
+|---|---:|---:|---|
+| `$z = $i + 1` — the control, no strings at all | 210 ms | 214 ms | 1.02× |
+| `$z = $k` | 188 ms | 193 ms | 1.03× |
+| `$z = str($i)` | 334 ms | 326 ms | 0.98× |
+| `$z = $k + "b"` | 244 ms | 249 ms | 1.02× |
+| `$z = len($k)` | 255 ms | 268 ms | 1.05× |
+| `$z = ($k == "abc")` | 229 ms | 240 ms | 1.05× |
+| `substr($k, 0, 2)` | 562 ms | 546 ms | 0.97× |
+| `$z = $long40 + "b"` — 40 bytes, above the threshold | 435 ms | 466 ms | 1.07× |
+
+Every row is within the control's own margin but the last, which is the only one that crosses
+the threshold and therefore the only one paying for sharing — 7 %, against the three orders of
+magnitude the first table recovers.
+
+**What it unblocked.** `bonnx` phase O1, the protobuf wire reader, which could not have been
+written in Bantu at all: a 100 MB ONNX model's first byte cost ~29 ms to read. It now parses and
+loads 100 MB of weights in 493 ms. See `bonnx-suite/DECISIONS.md` O6 — including the part where
+the architecture's prediction about *where* that time would go turned out to be inverted.
+
+### 8.7 The six questions
+
+**Scalable?** Yes, in the dimension that was failing: holding a large string stops costing its
+size per access. The dimension left failing is `listVal`, named in §8.5.
+
+**Maintainable, long-term?** `BantuStr` is one class in `types.hpp` with a documented
+two-representation rule and one escape hatch, `mut()`. The compiler enforces the boundary:
+`.stringVal` is read-only unless you call `mut()`, and the conversion operator keeps every
+read-only use compiling unchanged. The 12 sites that needed an explicit `.str()` are all
+ternaries where both arms had to agree on a type.
+
+**Easy, and the Bantu way?** Invisible to users. No syntax, no builtin, no behaviour change —
+which is the right shape for a performance fix, and `tests/lang_string_cow_test.b` is the
+evidence rather than the claim.
+
+**Documentable and testable?** 73 assertions over value semantics at four lengths either side
+of the threshold, through dicts, lists and function parameters; four complexity assertions
+written as ratios rather than times, so the suite does not go red on a busy machine; and the
+whole file fails exactly 4 of 73 on the pre-change binary and 0 after.
+
+**Efficient?** §8.6. Three orders of magnitude on the rows that were broken, within noise on
+the rows that were not, and ~0.14 % for `Value` growing from 208 bytes to 224.
+
+**Secure?** The one new hazard is a shared buffer written through a stale reference, and it has
+one possible source: `mut()`. It detaches on `use_count() != 1` before returning, so a
+reference it hands out is to a buffer nobody else holds. The thread question is answered in
+§8.3.2 — promotion is a write, so two threads reading a shared string never race, which is the
+property the lazy-promotion design would have lost. No new allocation is reachable from
+attacker-controlled length (`nd_frombytes` borrows rather than copies now), and no path can
+observe a partially-promoted string, because promotion is a single pointer assignment after the
+move completes.
+
+---
+
 ## Sources
 
 - Itanium C++ ABI §2.9.5 and §15.3, *RTTI Layout* and *`__dynamic_cast`* — why a failing cast is a

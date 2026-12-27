@@ -1,0 +1,18 @@
+{
+  "name": "bonnx",
+  "version": "0.1.0",
+  "bantu": ">=1.4.0",
+  "main": "wire.b",
+  "description": "ONNX model import for Bantu. Phase O1 of nine: the protobuf wire reader, written in Bantu over nd_frombytes -- varints to ten bytes with the 64-bit range checked rather than rounded, tags, wire types 0/1/2/5, length-delimited regions as containment, unknown fields skipped by wire type so next year's opsets still load, and weight payloads handed to nd_frombytes in one call per tensor and kept at f32. No schema yet: O2 adds ModelProto/GraphProto/NodeProto/AttributeProto/TensorProto, O3-O5 the operators, O6 the graph executor. See bonnx-suite/ROADMAP.md.",
+  "keywords": [
+    "onnx",
+    "protobuf",
+    "model",
+    "import",
+    "inference",
+    "machine-learning"
+  ],
+  "dependencies": {
+    "numba": "*"
+  }
+}

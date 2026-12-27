@@ -90,6 +90,165 @@ inline void registerHandleLen(const std::string& tag, HandleLenFn fn) {
     handleLenRegistry()[tag] = fn;
 }
 
+// ── BantuStr: Value's string payload, inline when small, shared when not ────
+//
+// Value used to hold `std::string stringVal` BY VALUE, and evalVariable ends
+// `return *v;` -- so every mention of a string variable deep-copied the whole
+// string. Measured (benchmarks/bigstring.b, 16 MB buffer): reading one byte out
+// of it cost 4.6 ms, passing it to a function cost 13.9 ms, and the same
+// operations on a 4 KB buffer cost 1.7 us and 1.8 us. Any program holding a
+// model file, an image, an HTTP body or a checkpoint was therefore QUADRATIC in
+// the size of the thing it was reading. See interpreter-performance.md §8.
+//
+// TWO REPRESENTATIONS, and the reason there are two.
+//
+// A first version of this held the payload in a shared_ptr unconditionally.
+// That fixed the large case and cost ~230 ns on every SHORT string created,
+// because std::string's small-string optimisation stores up to 22 bytes inside
+// the string object itself -- so copying "abc" allocated nothing at all, while
+// sharing it allocates a control block. The guard rows of benchmarks/bigstring.b
+// caught it: `$z = $k + "b"` went 232 ms to 381 ms and `"a" + str($i) + "b"`
+// more than doubled. Bantu builds short strings constantly (hash.b, crypto.b,
+// json, templates, every sua response), so that is not a trade worth making.
+//
+//   * up to kShareAbove bytes: a plain std::string, inline, exactly as before.
+//     No allocation, no atomic, no indirection.
+//   * above it: a shared buffer, copied only when written to.
+//
+// PROMOTION HAPPENS ON WRITE, NEVER ON READ, and that is a correctness
+// requirement rather than a preference. sua runs each connection's Bantu
+// handler on its own detached thread (numba DECISIONS N18), so two threads can
+// read the same global string at the same instant. A version that promoted
+// lazily when a large inline string was first COPIED would have had both
+// threads construct a shared_ptr into the same slot -- a torn pointer and a
+// double move of the buffer. Reads here are pure. Writes already require that
+// no other thread is touching the same Value, exactly as they did when a write
+// meant memcpy into its buffer.
+//
+// Every path that produces a large string therefore ends up shared:
+//
+//   readfile(), substr() of a buffer, nd_tobytes(), a network body   construction
+//   `$s = $s + $part` building a document a piece at a time          mut()
+//
+// -- the second because mut() promotes as soon as the accumulator outgrows the
+// threshold, and promotion MOVES the buffer rather than copying it, so the
+// append peephole of §3 keeps its O(1) amortised append and gains an O(1) copy.
+class BantuStr {
+    std::string s_;                             // the payload while p_ is null
+    std::shared_ptr<std::string> p_;            // the shared payload
+
+    // Above this many bytes, share instead of copying. 32 is chosen to sit just
+    // above libc++'s 22-byte and libstdc++'s 15-byte small-string capacity: a
+    // string at or below it is copied without allocating, and one above it would
+    // have allocated on every copy anyway, so sharing is strictly cheaper from
+    // there up. It is not tuned to a measurement, because the two regimes it
+    // separates differ by three orders of magnitude and nothing interesting
+    // happens near the boundary.
+    static constexpr size_t kShareAbove = 32;
+
+    void promote() {
+        p_ = std::make_shared<std::string>(std::move(s_));
+        s_.clear();
+        s_.shrink_to_fit();
+    }
+
+public:
+    BantuStr() = default;
+    // EXPLICIT, all three. An implicit constructor would make the conversion
+    // run both ways, and `cond ? v.stringVal : std::to_string(n)` then has two
+    // equally good common types and does not compile. Going BantuStr ->
+    // std::string is the direction the tree needs; the other direction only
+    // ever happens where a Value is being built, which is direct
+    // initialisation and so unaffected by explicit.
+    explicit BantuStr(const std::string& v) { assign(v); }
+    explicit BantuStr(std::string&& v) { assign(std::move(v)); }
+    explicit BantuStr(const char* v) : BantuStr(std::string(v ? v : "")) {}
+
+    BantuStr& operator=(const std::string& v) { assign(v); return *this; }
+    BantuStr& operator=(std::string&& v) { assign(std::move(v)); return *this; }
+    BantuStr& operator=(const char* v) { return *this = std::string(v ? v : ""); }
+
+    // The read interface. The implicit conversion is what keeps the ~157
+    // read-only uses of `.stringVal` in the tree compiling unchanged, wherever
+    // they pass it to something taking a `const std::string&`.
+    const std::string& str() const { return p_ ? *p_ : s_; }
+    operator const std::string&() const { return str(); }
+
+    // Member access does NOT go through the conversion operator, so the handful
+    // of members the tree actually calls are forwarded explicitly.
+    size_t size() const { return str().size(); }
+    size_t length() const { return str().size(); }
+    bool empty() const { return str().empty(); }
+    const char* c_str() const { return str().c_str(); }
+    const char* data() const { return str().data(); }
+    char operator[](size_t i) const { return str()[i]; }
+    std::string::const_iterator begin() const { return str().begin(); }
+    std::string::const_iterator end() const { return str().end(); }
+    size_t find(const std::string& t, size_t pos = 0) const { return str().find(t, pos); }
+    size_t find(const char* t, size_t pos = 0) const { return str().find(t, pos); }
+    size_t find(char c, size_t pos = 0) const { return str().find(c, pos); }
+    std::string substr(size_t pos = 0, size_t n = std::string::npos) const { return str().substr(pos, n); }
+
+    // Write access: hand out the buffer, having first made sure it is ours
+    // alone. Three cases, in the order they are tested:
+    //
+    //   shared with somebody  copy it, which is what "copy on write" means
+    //   shared with nobody    write straight into it
+    //   inline and outgrown   promote (a MOVE) so the next copy of it is free
+    //
+    // use_count() is the right test even with sua's per-connection threads. The
+    // count only falls when an owner is destroyed, so reading 1 means this
+    // really is the only owner; reading a stale 2 costs one unnecessary copy
+    // and is safe. Two threads writing the SAME Value is undefined behaviour
+    // here as it was before, because a write was never atomic either.
+    std::string& mut() {
+        if (p_) {
+            if (p_.use_count() != 1) p_ = std::make_shared<std::string>(*p_);
+            return *p_;
+        }
+        if (s_.size() > kShareAbove) { promote(); return *p_; }
+        return s_;
+    }
+
+private:
+    void assign(const std::string& v) {
+        if (v.size() > kShareAbove) { p_ = std::make_shared<std::string>(v); s_.clear(); s_.shrink_to_fit(); }
+        else { p_.reset(); s_ = v; }
+    }
+    void assign(std::string&& v) {
+        if (v.size() > kShareAbove) { p_ = std::make_shared<std::string>(std::move(v)); s_.clear(); s_.shrink_to_fit(); }
+        else { p_.reset(); s_ = std::move(v); }
+    }
+};
+
+// std::string's own comparison and concatenation operators are TEMPLATES, and
+// template argument deduction does not run a user-defined conversion -- so
+// `v.stringVal == w.stringVal` would not compile through the conversion
+// operator above. These make it compile, and mean the same thing.
+inline bool operator==(const BantuStr& a, const BantuStr& b) { return a.str() == b.str(); }
+inline bool operator!=(const BantuStr& a, const BantuStr& b) { return a.str() != b.str(); }
+inline bool operator< (const BantuStr& a, const BantuStr& b) { return a.str() <  b.str(); }
+inline bool operator> (const BantuStr& a, const BantuStr& b) { return a.str() >  b.str(); }
+inline bool operator<=(const BantuStr& a, const BantuStr& b) { return a.str() <= b.str(); }
+inline bool operator>=(const BantuStr& a, const BantuStr& b) { return a.str() >= b.str(); }
+
+inline bool operator==(const BantuStr& a, const std::string& b) { return a.str() == b; }
+inline bool operator==(const std::string& a, const BantuStr& b) { return a == b.str(); }
+inline bool operator!=(const BantuStr& a, const std::string& b) { return a.str() != b; }
+inline bool operator!=(const std::string& a, const BantuStr& b) { return a != b.str(); }
+inline bool operator==(const BantuStr& a, const char* b) { return a.str() == (b ? b : ""); }
+inline bool operator==(const char* a, const BantuStr& b) { return (a ? a : "") == b.str(); }
+inline bool operator!=(const BantuStr& a, const char* b) { return a.str() != (b ? b : ""); }
+inline bool operator!=(const char* a, const BantuStr& b) { return (a ? a : "") != b.str(); }
+
+inline std::string operator+(const BantuStr& a, const std::string& b) { return a.str() + b; }
+inline std::string operator+(const std::string& a, const BantuStr& b) { return a + b.str(); }
+inline std::string operator+(const BantuStr& a, const char* b) { return a.str() + (b ? b : ""); }
+inline std::string operator+(const char* a, const BantuStr& b) { return (a ? a : "") + b.str(); }
+inline std::string operator+(const BantuStr& a, const BantuStr& b) { return a.str() + b.str(); }
+
+inline std::ostream& operator<<(std::ostream& os, const BantuStr& s) { return os << s.str(); }
+
 class Value {
 public:
     enum Type { NUMBER, STRING, BOOL, NULL_VAL, FUNCTION, CLASS_INSTANCE, CLASS_DEF, OBJECT, NATIVE_FN, LIST,
@@ -102,7 +261,7 @@ public:
     Type type;
 
     double numberVal = 0;
-    std::string stringVal;
+    BantuStr stringVal;          // copy-on-write; see BantuStr above
     bool boolVal = false;
     BantuFunction* functionVal = nullptr;
     std::shared_ptr<BantuFunction> functionPtr;

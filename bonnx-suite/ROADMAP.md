@@ -31,18 +31,52 @@ computed, which is exactly what differential testing needs to match.
 - [x] `docs/bonnx-architecture.md`
 - [x] `bonnx-suite/ROADMAP.md`, `DECISIONS.md`
 
-## Phase O1 — The protobuf wire reader
+## Phase O1 — The protobuf wire reader ✅
+
+`bonnx/wire.b`, 2026-12-27. Tests: `tests/bonnx_wire_test.b` (87 assertions)
+and `tests/bonnx_wire_stress.b` (20, including the two measurements).
 
 | Item | How | Test | Status |
 |---|---|---|---|
-| varint, tag, wire types 0/1/2/5 | pure Bantu over `nd_frombytes` | round-trip against hand-encoded bytes; 10-byte varints; truncation raises | [ ] |
-| **skip unknown fields by wire type** | never by guess | a message with injected unknown fields of every wire type parses identically | [ ] |
-| weight payloads | read via `nd_frombytes` out of the length-delimited region, **one call per tensor** | a 10M-parameter tensor loads in one call | [ ] |
-| **profile on a 100 MB model** | decides whether a `pb_` native family is needed ([O1] in DECISIONS) | the measurement recorded whatever it says | [ ] |
+| varint, tag, wire types 0/1/2/5 | pure Bantu over `nd_frombytes` | round-trip against hand-encoded bytes; 10-byte varints; truncation raises | ✅ |
+| **skip unknown fields by wire type** | never by guess | a message with injected unknown fields of every wire type parses identically | ✅ |
+| weight payloads | read via `nd_frombytes` out of the length-delimited region, **one call per tensor** | a 10M-parameter tensor loads in one call | ✅ |
+| **profile on a 100 MB model** | decides whether a `pb_` native family is needed ([O1] in DECISIONS) | the measurement recorded whatever it says | ✅ |
 
 Skipping unknown fields correctly is what gives this reader a lifespan: ONNX
 gains fields with every opset, and a reader that errors on an unrecognised
 field number breaks on next year's exports.
+
+**What it does beyond the table.** A 64-bit varint does not fit in a Bantu
+number, so the decoder accumulates into two 32-bit halves — which are exact —
+and refuses rather than rounds when the value needs more than 53 bits. A
+negative `int64` arrives as a ten-byte varint and its two's complement is
+undone in those halves, so `-1` reads back as `-1`. `skip()` steps over an
+unknown varint **without decoding it**, because refusing to skip a field we are
+not reading, on the grounds that we could not have represented its value, is
+exactly the breakage unknown-field skipping exists to prevent. A region is a
+sub-cursor that shares the buffer and narrows its own end, so a malformed
+length is contained rather than trusted, and entering a nested message costs
+nothing.
+
+**The two measurements** (`tests/bonnx_wire_stress.b`, i7-9750H):
+
+| | |
+|---|---|
+| 10M-parameter tensor, parsed and loaded | **46 ms**, 870 MB/s, 40 MB resident as f32 |
+| 100 MB model, 160 tensors + 2,000 nodes, 12,802 fields | **493 ms** — 450 ms of header work, 43 ms of weights |
+| per field, visited and skipped | 35 µs |
+
+**`pb_` is not needed** — see [O6] — but the structural argument that predicted
+it would not be is wrong, and that is the more useful half of the result.
+
+### What O1 was really blocked on
+Not `f32`, and not the schema. **A Bantu string was deep-copied on every read**,
+so a reader holding a model file was quadratic in the model: one byte out of a
+16 MB buffer cost 4.6 ms, and out of a 100 MB model ~29 ms. Writing this module
+first and profiling it would have "proved" that protobuf needs a native family,
+and the conclusion would have been wrong — the language was at fault, not the
+loop. Fixed in the same pass: `interpreter-performance.md` §8.
 
 ## Phase O2 — The schema subset
 `ModelProto`, `GraphProto`, `NodeProto`, `AttributeProto`, `TensorProto` —
@@ -107,34 +141,43 @@ catches it.
 ---
 
 ## Where to resume
-**O0 done; O1 next, and now unblocked.** ~~Blocked on stage 1 item D2 (`f32`).~~
 
-That sentence was stale, and when it was checked (2026-12-16) a narrower, real
-blocker was found behind it — and fixed, in the same pass.
+**O0 and O1 done; O2 next.** The wire reader is in `bonnx/wire.b` and knows
+nothing about ONNX — no field numbers, no message names. O2 is where the schema
+arrives, hand-written against that reader.
 
-f32 shipped long ago with D4's GEMM half: `nd(.., "f32")` is a real dtype,
-`nd_matmul` preserves it with an f64 accumulator, and btorch trains in it on half
-the memory. So O1 was never gated on the dtype existing. What *was* missing is
-the **byte reader**, which is exactly what O1 is built on: `nd_frombytes(buf,
-"f32")` read 4-byte floats correctly and then materialised them as **f64**,
-because `parseElem` in `ndarray_native.cpp` mapped `"f32"` to `DType::F64`.
+### Writing O2
+`ModelProto`, `GraphProto`, `NodeProto`, `AttributeProto`, `TensorProto`, with
+the field numbers the format fixes:
 
-That mattered here more than anywhere, because O1's own gate is *"a 10M-parameter
-tensor loads in one call"* and ONNX stores weights as f32. That tensor arrived as
-**80 MB in 148 ms** and needed an `nd_astype` to become the 40 MB it should have
-been — the whole memory argument for f32, undone at the only door a model comes
-through.
+```
+ModelProto       ir_version 1  producer_name 2  opset_import 8  graph 7
+GraphProto       node 1  name 2  initializer 5  input 11  output 12  value_info 13
+NodeProto        input 1  output 2  name 3  op_type 4  attribute 5  domain 7
+AttributeProto   name 1  f 2  i 3  s 4  t 5  type 20  floats 7  ints 8  strings 9
+TensorProto      dims 1  data_type 2  name 8  raw_data 9  float_data 4  int64_data 7
+```
 
-**Fixed in numba, not here** (`numba-suite/DECISIONS.md` N47): `parseElem` now
-targets `DType::F32` and `nd_frombytes` has a float32 fill path that writes
-straight into the float buffer. The same tensor now arrives as **40 MB in 47 ms**.
-No value changed — the test reads the same payload both ways and compares
-`nd_tobytes` output byte for byte — and i32 still widens to i64, which it must,
-numba having no i32 dtype.
+Three things the reader already decided, which O2 should not relitigate:
 
-**So when writing O1:** read weight payloads with `nd_frombytes(buf, "f32",
-shape)` and keep them f32. Do **not** copy
-`btorch/datasets.b`'s `nd_astype(nd_frombytes(...), "f64")` pattern, which exists
-for u8 image bytes and has its own reason; and `btorch/serialize.b`'s
-`if (nd_dtype($arr) != $dt) { nd_astype(...) }` guard is now a no-op for f32 —
-there is nothing left to correct for.
+* **Unknown fields are skipped, not refused.** Every message loop ends in
+  `else { wire.skip($c, $t.wire); }`. A schema reader that raises on a field
+  number it does not know breaks on next year's opset, and the test that pins
+  this is already written.
+* **Keep weights at f32.** `wire.array($region, "f32", $dims)` is the one call
+  per tensor; do **not** copy `btorch/datasets.b`'s
+  `nd_astype(nd_frombytes(...), "f64")` pattern, which exists for u8 image
+  bytes and has its own reason. `nd_frombytes` returns f32 as f32 since
+  2026-12-17 (numba `DECISIONS` N47), so there is nothing left to correct for.
+* **`TensorProto.dims` is `int64`,** which means `wire.packed_varints` when it
+  arrives packed and `wire.varint_i64` when it does not. Both forms are legal
+  and exporters emit both.
+
+`TensorProto` also carries the typed arrays (`float_data`, `int64_data`) as an
+alternative to `raw_data`; PyTorch's exporter writes `raw_data`, but ONNX files
+produced by other tools do use the typed form, and a packed `float_data` is a
+length-delimited region of fixed32s — which is `wire.array(..., "f32", ...)`
+again, not a loop.
+
+A per-message test file per phase, as O1 has, rather than one `bonnx_test.b`:
+the suites stay readable and a failure names the message.

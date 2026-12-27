@@ -3650,11 +3650,20 @@ private:
     }
 
     // Evaluate the chain's operands, then append them all. Shared by the three
-    // assignment forms; `acc` is the target's own buffer.
-    void appendChain(std::string& acc, BinaryOpNode* top, int pieces) {
+    // assignment forms.
+    //
+    // Takes the target SLOT rather than its buffer, because the buffer may not
+    // be detached yet: Value's string payload is copy-on-write (BantuStr), so
+    // an operand that evaluates to the same string SHARES it. mut() is
+    // therefore called only once every operand is in hand -- at which point a
+    // shared buffer is copied and the append lands somewhere the operands
+    // cannot see. Taking `std::string&` up front, as this did while strings
+    // were copied eagerly, would have made `$s = $s + $s` append into the very
+    // buffer it was reading.
+    void appendChain(Value* slot, BinaryOpNode* top, int pieces) {
         if (pieces == 1) {                            // nearly all of them: no container
             Value v = evalNode(top->right);
-            appendOne(acc, v);
+            appendOne(slot->stringVal.mut(), v);
             return;
         }
         // Every operand is evaluated before a single byte is appended, so
@@ -3670,6 +3679,7 @@ private:
         }
         size_t extra = 0;
         for (const Value& v : vals) extra += v.isString() ? v.stringVal.size() : 8;
+        std::string& acc = slot->stringVal.mut();     // detach now, not before
         size_t need = acc.size() + extra;
         if (need > acc.capacity()) acc.reserve(std::max(need, acc.capacity() * 2));
         // Collected right-to-left down the spine; applied in written order.
@@ -3741,12 +3751,14 @@ private:
         if (pieces > 0) {
             slot = env_->existingAssignSlotId(n->nameId);
             if (slot && slot->isString()) {
-                std::string& acc = slot->stringVal;
+                // mut() comes AFTER the operands, not before: the payload is
+                // copy-on-write, so an operand evaluating to the same string
+                // shares this buffer until it is detached. See appendChain.
                 if (pieces == 1) {
                     // Nearly every append is this shape, and it allocates
                     // nothing: one operand, one Value, one append.
                     Value v = evalNode(nodeAs<BinaryOpNode>(n->value.get())->right);
-                    appendOne(acc, v);
+                    appendOne(slot->stringVal.mut(), v);
                 } else {
                     // Every operand is evaluated before a single byte is
                     // appended, which is what makes `$s = $s + $s` read the
@@ -3764,6 +3776,7 @@ private:
                     // order the operators are written.
                     size_t extra = 0;
                     for (const Value& v : vals) extra += v.isString() ? v.stringVal.size() : 8;
+                    std::string& acc = slot->stringVal.mut();   // detach now
                     size_t need = acc.size() + extra;
                     if (need > acc.capacity()) acc.reserve(std::max(need, acc.capacity() * 2));
                     for (size_t i = vals.size(); i-- > 0; ) appendOne(acc, vals[i]);
@@ -3826,7 +3839,7 @@ private:
                         slot = &(*base->objectVal)[idx.toString()];
                     }
                     if (slot && slot->isString()) {
-                        appendChain(slot->stringVal, nodeAs<BinaryOpNode>(n->value.get()),
+                        appendChain(slot, nodeAs<BinaryOpNode>(n->value.get()),
                                     n->appendShape);
                         return n->resultDiscarded ? Value() : *slot;
                     }
@@ -3936,7 +3949,7 @@ private:
                     else if (base->isClassInstance() && base->classInstanceVal)
                         slot = &base->classInstanceVal->properties[n->key];
                     if (slot && slot->isString()) {
-                        appendChain(slot->stringVal, nodeAs<BinaryOpNode>(n->value.get()),
+                        appendChain(slot, nodeAs<BinaryOpNode>(n->value.get()),
                                     n->appendShape);
                         return n->resultDiscarded ? Value() : *slot;
                     }
@@ -7736,7 +7749,7 @@ private:
             // pwhash(password) -> encoded argon2id string (store this), or null.
             env_->define("pwhash", makeNative([](std::vector<Value> a) -> Value {
                 if (a.empty()) return Value(nullptr);
-                std::string pw = a[0].isString() ? a[0].stringVal : a[0].toString();
+                std::string pw = a[0].isString() ? a[0].stringVal.str() : a[0].toString();
                 bool ok = false;
                 std::string h = bantu_sodium::pwhash(pw, ok);
                 if (!ok) return Value(nullptr);
@@ -7746,7 +7759,7 @@ private:
             // pwhash_verify(encoded, password) -> bool (constant-time).
             env_->define("pwhash_verify", makeNative([](std::vector<Value> a) -> Value {
                 if (a.size() < 2 || !a[0].isString()) return Value(false);
-                std::string pw = a[1].isString() ? a[1].stringVal : a[1].toString();
+                std::string pw = a[1].isString() ? a[1].stringVal.str() : a[1].toString();
                 return Value(bantu_sodium::pwhashVerify(a[0].stringVal, pw));
             }));
 
@@ -8439,7 +8452,7 @@ private:
             env_->define("col_join", makeNative([colGuard](std::vector<Value> a) -> Value {
                 return colGuard("col_join", [&]() -> Value {
                     if (a.size() < 2) throw std::runtime_error("usage: col_join(leftKeys, rightKeys, how)");
-                    std::string how = (a.size() > 2 && a[2].isString()) ? a[2].stringVal : "inner";
+                    std::string how = (a.size() > 2 && a[2].isString()) ? a[2].stringVal.str() : "inner";
                     arctic::Join j = arctic::Join::INNER;
                     if (how == "left") j = arctic::Join::LEFT;
                     else if (how == "right") j = arctic::Join::RIGHT;

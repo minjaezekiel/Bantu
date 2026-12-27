@@ -1158,3 +1158,28 @@ threads reported), Apple Clang, `-O3 -ftree-vectorize` for `ndarray_native.cpp`.
   and an ONNX loader is exactly a thing that reads float32 initializers out of bytes. Corrected, and
   the two stale bkit rows in `docs/ecosystem-architecture.md`'s stage table ("K3 next", "next") now
   say what bkit's own roadmap has said since K13: complete.
+
+## nd_frombytes stopped copying the buffer it was handed (2026-12-27)
+
+`nd_frombytes` began with `std::string buf = a[0].stringVal;` — a full copy of
+the source before a single element was decoded. Loading a 40 MB tensor
+therefore moved it twice.
+
+It borrows now. The change is three lines and became worth making only once
+`Value`'s string payload was copy-on-write (`docs/interpreter-performance.md`
+§8): before that, the argument had already been deep-copied on its way into the
+call, so removing this copy would have halved a cost that was already the wrong
+shape. With the payload shared, this was the only copy left on the path.
+
+Measured through it, in `tests/bonnx_wire_stress.b`: **160 tensors totalling
+100 MB of f32 weights load in 43 ms**, and a single 10M-parameter tensor in
+46 ms end to end including the protobuf framing around it — 870 MB/s, arriving
+as 40 MB of f32 rather than 80 MB of f64, which is the other half of what N47
+fixed.
+
+One copy remains on the `bonnx` path and is left there deliberately:
+`wire.array()` hands `nd_frombytes` a `substr` of the tensor's region, and an
+`offset`/`length` pair on the builtin would remove it. The whole weight path is
+43 ms of a 493 ms model load, so the most it could buy is ~20 ms against a
+change to a builtin's signature. Declined on the measurement, not on principle
+(`bonnx-suite/DECISIONS.md` O6).

@@ -367,7 +367,7 @@ void registerBuiltins(const DefineFn& define) {
         if (!parseColour(a, 5, "bp_text", col)) return Value(false);
         int anchor = 0;
         if (!isAbsent(a, 6)) {
-            const std::string an = a[6].isString() ? a[6].stringVal : "";
+            const std::string an = a[6].isString() ? a[6].stringVal.str() : "";
             if (an == "middle") anchor = 1;
             else if (an == "end") anchor = 2;
             else if (an != "start") throw std::runtime_error("bp_text: anchor must be \"start\", \"middle\" or \"end\"");

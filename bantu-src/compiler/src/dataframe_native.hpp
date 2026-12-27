@@ -287,7 +287,7 @@ inline ColumnPtr makeColumn(const std::vector<Value>& items, DType dtype) {
                 c->b[i] = v.isTruthy() ? 1 : 0;
                 break;
             case DType::UTF8:
-                c->s[i] = v.isString() ? v.stringVal : v.toString();
+                c->s[i] = v.isString() ? v.stringVal.str() : v.toString();
                 break;
         }
     }
@@ -399,7 +399,7 @@ inline ColumnPtr fillNull(const Column& c, const Value& fill) {
             case DType::F64:  o->f64[i] = fill.isNumber() ? fill.numberVal : 0.0; break;
             case DType::I64:  o->i64[i] = fill.isNumber() ? (int64_t)std::llround(fill.numberVal) : 0; break;
             case DType::BOOL: o->b[i]   = fill.isTruthy() ? 1 : 0; break;
-            case DType::UTF8: o->s[i]   = fill.isString() ? fill.stringVal : fill.toString(); break;
+            case DType::UTF8: o->s[i]   = fill.isString() ? fill.stringVal.str() : fill.toString(); break;
         }
     }
     return o;
@@ -504,7 +504,7 @@ inline ColumnPtr toCategorical(const Column& c) {
     for (size_t i = 0; i < c.n; i++) {
         if (!c.valid[i]) { o->valid[i] = 0; continue; }
         Value v = elemToValue(c, i);
-        std::string key = v.isString() ? v.stringVal : v.toString();
+        std::string key = v.isString() ? v.stringVal.str() : v.toString();
         auto it = dict.find(key);
         int64_t code;
         if (it == dict.end()) { code = (int64_t)o->cats.size(); o->cats.push_back(key); dict.emplace(std::move(key), code); }
@@ -739,7 +739,7 @@ inline ColumnPtr compareOp(const Value& Ain, const Value& Bin, Cmp op) {
         if (aStrCol && bStrCol && asColumn(A)->n != asColumn(B)->n)
             throw std::runtime_error("length mismatch in comparison");
         ColumnPtr ca = aStrCol ? asColumn(A) : nullptr, cb = bStrCol ? asColumn(B) : nullptr;
-        std::string sa = aStrScalar ? A.stringVal : "", sb = bStrScalar ? B.stringVal : "";
+        std::string sa = aStrScalar ? A.stringVal.str() : "", sb = bStrScalar ? B.stringVal.str() : "";
         bool saNull = !isColumn(A) && A.isNull(), sbNull = !isColumn(B) && B.isNull();
         auto o = std::make_shared<Column>(); o->dtype = DType::BOOL; o->n = n; o->valid.assign(n,1); o->b.resize(n);
         for (size_t i = 0; i < n; i++) {
@@ -1365,7 +1365,7 @@ inline ColumnPtr fullOp(size_t n, const Value& v) {
             o->dtype = DType::I64; o->i64.assign(n, (int64_t)std::llround(v.numberVal));
         } else { o->dtype = DType::F64; o->f64.assign(n, v.numberVal); }
     }
-    else { o->dtype = DType::UTF8; o->s.assign(n, v.isString() ? v.stringVal : v.toString()); }
+    else { o->dtype = DType::UTF8; o->s.assign(n, v.isString() ? v.stringVal.str() : v.toString()); }
     return o;
 }
 
@@ -1507,7 +1507,7 @@ inline ColumnPtr isInOp(const Column& c, const std::vector<Value>& vals) {
     bool textual = (c.dtype == DType::UTF8 || c.logical == Logical::CAT);
     if (textual) {
         std::unordered_set<std::string> set;
-        for (auto& v : vals) if (!v.isNull()) set.insert(v.isString() ? v.stringVal : v.toString());
+        for (auto& v : vals) if (!v.isNull()) set.insert(v.isString() ? v.stringVal.str() : v.toString());
         ColumnPtr src = (c.logical == Logical::CAT) ? catToUtf8(c) : nullptr;
         const Column& u = src ? *src : c;
         for (size_t i = 0; i < c.n; i++) if (c.valid[i]) o->b[i] = set.count(u.s[i]) ? 1 : 0;

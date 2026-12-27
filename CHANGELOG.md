@@ -7,7 +7,95 @@ All notable changes to the Bantu programming language are documented in this fil
 
 ## [Unreleased]
 
+### Added
+
+- **[feature] `bonnx` phase O1 — the protobuf wire reader (`bonnx/wire.b`).** The first
+  piece of ONNX import: varints, tags, wire types 0/1/2/5, length-delimited regions and
+  weight payloads. It knows nothing about ONNX — no field numbers, no message names — which
+  is what lets O2's schema be hand-written against a reader whose own tests are exhaustive.
+  87 feature assertions in `tests/bonnx_wire_test.b`, 20 more in
+  `tests/bonnx_wire_stress.b`.
+
+  Three things it does that a weekend protobuf reader does not:
+
+  - **A 64-bit varint is decoded in two 32-bit halves**, because a Bantu number is a double
+    and only its low 53 bits are exact. Values that do not fit are **refused by name**, not
+    rounded. A negative `int64` arrives as a ten-byte varint and its two's complement is
+    undone in those halves, so `-1` reads back as `-1` rather than as 2⁶⁴−1 rounded.
+  - **Unknown fields are skipped by wire type, and a skipped varint is never decoded.**
+    ONNX gains fields with every opset; a reader that fails on an unrecognised field number
+    breaks on next year's exports. Refusing to *skip* a field because its value would not
+    fit in a Bantu number would be the same bug wearing a different hat. The test injects a
+    field of every wire type — including a varint above 2⁵³ — and asserts the message parses
+    identically.
+  - **A region is containment, not advice.** A length-delimited field yields a sub-cursor
+    that shares the buffer and narrows its own end, so a malformed length is caught rather
+    than trusted, and entering a nested message costs nothing.
+
+  Measured on an i7-9750H (`tests/bonnx_wire_stress.b`):
+
+  | | |
+  |---|---|
+  | 10M-parameter tensor, parsed and loaded | **46 ms**, 870 MB/s, 40 MB resident as f32 |
+  | 100 MB model — 160 tensors, 2,000 nodes, 12,802 fields | **493 ms** |
+  | of which header work / weights | 450 ms / 43 ms |
+
+  **So no `pb_` native family** (`bonnx-suite/DECISIONS.md` O6) — but the architecture doc's
+  reason for expecting that is *wrong*, and that is the more useful half. It predicted the
+  per-field Bantu work would be trivial next to the blobs; the field work is **~91 %** of the
+  load. The decision stands on "half a second for 100 MB is fast enough", not on the
+  prediction. Within the module, one-byte fast paths in `varint()`, `tag()` and `skip()`
+  (under 128 is most of a protobuf file) plus inline byte reads took it from 110 µs a field
+  to 35 µs — **3×, with nothing native.**
+
 ### Fixed
+
+- **[patch] A string was copied every time it was read, so holding a large one was
+  quadratic.** `Value` carried its string payload by value and `evalVariable` returns a
+  `Value` copy, so **every mention of a string variable deep-copied the whole string**. Any
+  program holding a model file, an image, an HTTP body or a checkpoint paid the buffer's
+  size per access. `benchmarks/bigstring.b`, the same operations against a 4 KB buffer and
+  a 16 MB one — 4,096× the bytes:
+
+  | operation | 4 KB | 16 MB before | 16 MB after |
+  |---|---:|---:|---:|
+  | `$z = $buf` | 0.6 µs | 7,201 µs | **0.5 µs** |
+  | `ord(substr($buf, $i, 1))` | 2.0 µs | 4,623 µs | **2.5 µs** |
+  | `f($buf)`, body only `len($s)` | 1.9 µs | 13,858 µs | **2 µs** |
+  | `len($buf)` — the control, already no-copy | 0.75 µs | 0.5 µs | 0.5 µs |
+
+  Reading one byte out of a 16 MB buffer cost **4.6 ms**; out of a 100 MB model it would
+  have been ~29 ms, which is what made `bonnx` O1 impossible to write in Bantu. The payload
+  is now **copy-on-write**: strings over 32 bytes share a buffer and duplicate only when
+  written to, and strings at or below 32 stay inline exactly as before.
+
+  **The threshold is not decoration.** A first version shared unconditionally and made every
+  short string ~230 ns dearer, because small-string optimisation stores up to 22 bytes
+  inside the string object — so copying `"abc"` allocated nothing while sharing it allocated
+  a control block. `$z = $k + "b"` went 232 ms → 381 ms. The guard rows of
+  `benchmarks/bigstring.b` exist for that and caught it; with the threshold every
+  short-string row is within ±7 % of the arithmetic control.
+
+  **Promotion happens on write, never on read**, which is a correctness requirement and not
+  a preference: `sua` runs each connection's handler on its own detached thread, so two
+  threads can read the same global string at once, and a version that promoted on first copy
+  would have had both of them move out of the same buffer. A string built by appending
+  promotes when it outgrows the threshold, by *moving* its bytes.
+
+  Semantics are unchanged and `tests/lang_string_cow_test.b` (73 assertions) is what says
+  so — value semantics at four lengths either side of the threshold, through dicts, lists
+  and function parameters, plus `$s = $s + $s`, which is the case that pins the one
+  reordering the fix needed: the in-place append peephole now detaches *after* reading its
+  operands. On the old binary that file fails 4 of its complexity assertions and passes all
+  69 semantics ones.
+
+  Full account, including what it deliberately does not fix (`listVal` has the same shape):
+  `docs/interpreter-performance.md` §8.
+
+- **[patch] `nd_frombytes` no longer copies the buffer it was handed.** It did
+  `buf = a[0].stringVal`, so loading a 40 MB tensor moved it twice before a single element
+  was decoded. With the payload copy-on-write the argument is free to pass, and this was the
+  only remaining copy on that path.
 
 - **[patch] `TCP_NODELAY` is now set on every accepted connection.** It was set in exactly
   one place in the tree — the event loop's internal wakeup socketpair — and never on a socket

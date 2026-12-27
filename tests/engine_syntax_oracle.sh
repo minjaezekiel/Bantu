@@ -93,9 +93,47 @@ verdicts() {   # $1 = file -> sets $oracle and $det
 }
 
 # ── 1. every package source file ────────────────────────────────────────────
+#
+# THE PACKAGE LIST IS DERIVED, NOT TYPED. It used to read
+#
+#   for p in hash crypto uuid random numba arctic pillow btorch bplot orm lugha
+#
+# -- eleven names by hand, with bkit not among them and no way for a twelfth
+# package to join. That is the same defect ecosystem E26/E27 found in
+# package_surface_test.sh and the engine floor table: a hand-typed list of
+# packages silently stops covering the tree the moment the tree grows, and the
+# symptom is a gate that reports ALL GREEN over a subset. bkit has been complete
+# since before this file was last touched and was never checked by it; bonnx
+# would have been the second omission.
+#
+# The rule is engine_field_test.sh's, deliberately identical: every top-level
+# directory holding a package.json whose `main` is a .b file. That condition is
+# what keeps vscode-extension's npm manifest out.
+#
+# awk, not grep: grep on the development machine is a wrapper that has twice
+# returned nothing where a match existed.
+pkgs=()
+for d in */; do
+  d="${d%/}"
+  [[ -f "$d/package.json" ]] || continue
+  awk '/"main"/ { if ($0 ~ /\.b"/) found = 1 } END { exit found ? 0 : 1 }' \
+      "$d/package.json" || continue
+  pkgs+=("$d")
+done
+# A derived list that comes out empty passes every check below and proves
+# nothing, which is the failure mode of deriving it at all.
+# ok() here takes no message, unlike engine_field_test.sh's, so the discovery is
+# printed rather than passed to it.
+if [[ ${#pkgs} -ge 12 ]]; then
+  print "  ${#pkgs} Bantu packages discovered: ${pkgs}"
+  ok
+else
+  bad "only ${#pkgs} packages found (${pkgs}) -- the discovery is broken, not the packages"
+fi
+
 rejected=0
 checked=0
-for p in hash crypto uuid random numba arctic pillow btorch bplot orm lugha; do
+for p in $pkgs; do
   [[ -d "$p" ]] || continue
   for f in $p/*.b; do
     [[ -f "$f" ]] || continue

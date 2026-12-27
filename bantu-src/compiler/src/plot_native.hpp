@@ -266,7 +266,7 @@ inline void registerBuiltins(const DefineFn& define) {
     // a million circles. There is still no way to emit an attribute WITHOUT
     // escaping it; this only makes the mandatory step cheap.
     define("bp_escape", [](std::vector<Value> a) -> Value {
-        const std::string s = a.empty() ? std::string() : (a[0].isString() ? a[0].stringVal : a[0].toString());
+        const std::string s = a.empty() ? std::string() : (a[0].isString() ? a[0].stringVal.str() : a[0].toString());
         std::string o;
         o.reserve(s.size() + 16);
         for (unsigned char c : s) {

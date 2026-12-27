@@ -57,18 +57,44 @@ Weight payloads are read with `nd_frombytes` directly out of the
 length-delimited region — no element-by-element decode, which would be
 1.78 µs per weight.
 
-### 2.2 Whether the reader must be native
+### 2.2 Whether the reader must be native — **settled 2026-12-27: no**
 
-**Open, and settled by measurement, not suspicion** ([E9]). Write it in Bantu
-first, profile it on a 100 MB model, and promote a varint/field scanner to a
-`pb_` native family **only if it is the bottleneck.**
+It was open, to be settled by measurement rather than suspicion ([E9]). It has
+been. `bonnx/wire.b` is Bantu, `tests/bonnx_wire_stress.b` profiles it, and a
+100 MB model — 160 tensors, 2,000 nodes, 12,802 fields — parses and loads every
+weight in **493 ms**. That is not a bottleneck, so there is no `pb_` family.
 
-The reason to resist the instinct: btorch's phase 9 found that **two of three
-performance suspects were wrong**, and the real cost was somewhere nobody had
-guessed. The structural argument here is that a 100 MB model is a few thousand
-protobuf *messages* wrapping a few hundred large tensor blobs — the blobs go
-through `nd_frombytes` in one call each, so the per-field Bantu work may be
-trivial. Or it may not. Measure.
+**The structural argument above was wrong, and the wrongness is the useful
+part.** It predicted that the per-field Bantu work would be trivial next to the
+blobs. The split is 450 ms of header work against 43 ms of weights: the field
+work is ~91 % of the load, the exact inverse. Reading 100 MB through
+`nd_frombytes` is nearly free; walking 12,802 fields in an interpreted language
+is not. The decision stands on "half a second is fast enough", not on the
+reason given for expecting it. Decision [O6] records both.
+
+The reason to resist the instinct was that btorch's phase 9 found **two of
+three performance suspects wrong**. This is the third.
+
+What the profile *did* reward was ordinary optimisation inside the module: the
+first version cost 110 µs a field, almost all of it interpreted calls —
+`tag` → `varint` → `varint_parts` → `u8` per byte, with a dict built for every
+varint however short. One-byte fast paths (values under 128 are the large
+majority in a protobuf file) and inline byte reads brought it to 35 µs. **3×,
+with nothing native.**
+
+### 2.2.1 What this phase was actually blocked on
+
+Neither f32 nor the schema. **A Bantu string was deep-copied on every read**,
+so a reader holding a model file was quadratic in the model: one byte out of a
+16 MB buffer cost 4.6 ms, and out of a 100 MB model ~29 ms. A reader written
+and profiled before that was found would have "proved" that protobuf needs a
+native family, and the measurement would have been honest and the conclusion
+wrong — the language was at fault, not the loop. Fixed in the same pass;
+`interpreter-performance.md` §8 has it.
+
+It is worth naming the general hazard, because this package is full of
+opportunities for it: **a measurement taken on a broken substrate justifies the
+wrong fix, and justifies it convincingly.**
 
 ### 2.3 The schema subset
 
@@ -194,7 +220,7 @@ catches it.
 
 | # | item | settled by |
 |---|---|---|
-| 1 | does the protobuf reader need `pb_`? | profiling a 100 MB model, O1 |
+| 1 | ~~does the protobuf reader need `pb_`?~~ | **settled 2026-12-27: no.** 100 MB in 493 ms; §2.2 and [O6]. The prediction behind the question was inverted — the field work is ~91 % of the load, not the blobs |
 | 2 | how much of a real export does the O3+O4 set cover? | survey ten exported torchvision models before committing to O5's list |
 | 3 | does `to_module` pattern matching pay for itself? | if fine-tuning an imported model is a real request; otherwise drop it |
 | 4 | external-data models (weights in a sidecar file) | common above 2 GB; needs a path-resolution and sandboxing decision |

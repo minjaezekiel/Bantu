@@ -539,6 +539,28 @@ Dicts and class instances never had this problem — they hold a `shared_ptr`, w
 why they have reference semantics and lists do not. Nothing about list semantics changed:
 `$b = $a;` is still a copy.
 
+### Holding a large string is no longer O(n) per read (fixed)
+The same shape, one level down. A `Value` owned its **string** inline too, so every mention
+of a string variable deep-copied the whole string — and a program holding a model file, an
+image, an HTTP body or a checkpoint paid the buffer's size on every access.
+
+The same operations against a 4 KB buffer and a 16 MB one — 4,096× the bytes:
+
+| | 4 KB | 16 MB before | 16 MB after |
+|---|---|---|---|
+| `$z = $buf` | 0.6 µs | 7,201 µs | **0.5 µs** |
+| `ord(substr($buf, $i, 1))` | 2.0 µs | 4,623 µs | **2.5 µs** |
+| `f($buf)` | 1.9 µs | 13,858 µs | **2 µs** |
+
+A string over 32 bytes now shares its buffer between copies and duplicates it only when one
+of them is written to; at or below 32 bytes it is stored inline exactly as before, because
+sharing a three-character string costs an allocation that copying it does not.
+
+**Nothing about string semantics changed, and `tests/lang_string_cow_test.b` is what says
+so.** `$b = $a;` is still a copy in every way a program can observe: appending to either one
+leaves the other alone, through plain variables, dict fields, list elements and function
+parameters. The full account is `docs/interpreter-performance.md` §8.
+
 ## Comparison
 
 `==` and `!=` are type-aware. `<`, `<=`, `>` and `>=` compare two **numbers**
