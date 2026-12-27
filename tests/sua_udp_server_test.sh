@@ -39,7 +39,28 @@ sua.udp.listen();
 EOF
 "$BANTU" -q run "$TMP/udp.b" > "$TMP/udp.log" 2>&1 &
 PIDS="$PIDS $!"
-sleep 2
+
+# Wait for THIS server, and fail loudly if the port was already taken. Its six
+# siblings (sua_memory_test.sh and friends) poll an HTTP endpoint; a UDP-only
+# server has none, so its own "[UDP] serving" line is the readiness signal.
+#
+# ponytail: without this, a STALE server left on $UDP_PORT by an earlier run
+# answers every datagram, the six functional assertions pass against a
+# stranger's process, and only the log check fails -- which reads exactly like
+# a product defect in sua and is not one. That cost an hour on 2026-12-27.
+# awk, not grep: grep is wrapped on some dev machines and drops output. Note
+# the flag form -- `/re/{exit 0} END{exit 1}` always reports failure, because
+# exit inside a rule still runs END and END's own exit overrides the status.
+for _ in $(seq 1 40); do
+    awk '/\[UDP\] serving/{f=1} END{exit !f}' "$TMP/udp.log" && break
+    sleep 0.2
+done
+if ! awk '/\[UDP\] serving/{f=1} END{exit !f}' "$TMP/udp.log"; then
+    echo "  FAIL  the UDP server did not start -- is port $UDP_PORT already in use?"
+    echo "        (lsof -nP -iUDP:$UDP_PORT)"
+    sed 's/^/          /' "$TMP/udp.log"
+    exit 1
+fi
 
 UDP_PORT="$UDP_PORT" python3 - > "$TMP/udp.out" 2>&1 <<'PY'
 import os, socket

@@ -32,6 +32,22 @@ PORT="${ONE_TAYLOR_STRESS_PORT:-4188}"
 BASE="http://127.0.0.1:$PORT"
 WORK="$(mktemp -d)"
 
+# ponytail: this suite needs privacy.encryptField, so on a binary without
+# libsodium the backend cannot start and all N assertions below fail for one
+# reason -- which reads like N defects. Skip instead, in the same words
+# tests/one_taylor_privacy_test.b already uses for the same build fact.
+# awk's flag form: `/re/{exit 0} END{exit 1}` always reports failure, because
+# exit inside a rule still runs END and END's own exit overrides the status.
+printf 'print(str(sodium_available()));\n' > "$WORK/sod.b"
+if ! "$BANTU" -q run "$WORK/sod.b" 2>/dev/null | awk '/true/{f=1} END{exit !f}'; then
+  echo "-- one-taylor stress: SKIPPED --"
+  echo "     this binary has no libsodium, so the one-taylor backend cannot start."
+  echo "     the linux-sodium CI job runs these; locally:"
+  echo "       BANTU_SODIUM=1 bash bantu-src/compiler/build.sh"
+  echo "  RESULT: ALL GREEN (0 run)"
+  exit 0
+fi
+
 POSTS="${STRESS_POSTS:-1200}"
 REQUESTS="${STRESS_REQUESTS:-1500}"
 CONCURRENCY="${STRESS_CONCURRENCY:-24}"

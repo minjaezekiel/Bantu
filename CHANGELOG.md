@@ -69,6 +69,25 @@ All notable changes to the Bantu programming language are documented in this fil
 
 ### Fixed
 
+- **[patch] A test suite passed six assertions against a stranger's server.**
+  `sua_udp_server_test.sh` started its server and slept, without checking that it
+  had bound. A stale server left on port 39261 by an earlier run answered every
+  datagram, six functional assertions passed against someone else's process, and
+  only the log check failed — which reads exactly like a defect in sua's UDP
+  handler-error reporting, and is not one: that reporting works, at
+  `evaluator.hpp:4450`. It now waits for its own `[UDP] serving` line and, if it
+  never comes, says the port is in use and prints the bind error. Its six sibling
+  suites (`sua_memory_test.sh` and friends) have always had this guard; this was
+  the one server-starting suite without it.
+
+- **[patch] The two `one_taylor_*` shell suites failed instead of skipping on a
+  build without libsodium.** The backend cannot start without
+  `privacy.encryptField`, so every assertion failed for one reason. They now
+  probe `sodium_available()` and skip with the rebuild command, in the same words
+  `tests/one_taylor_privacy_test.b` already used for the same build fact. CI is
+  unaffected: its `linux-sodium` job builds `BANTU_SODIUM=1`, where the probe
+  returns true and the suites run.
+
 - **[patch] A dict key cost more than a function call, and every dict literal was built
   twice.** Found by profiling bonnx's ONNX reader, where the schema layer measured only 1.35×
   the bare wire walk underneath it — the shape of "the primitive is slow". It was: one key in
