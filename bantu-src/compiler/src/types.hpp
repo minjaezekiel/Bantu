@@ -313,6 +313,20 @@ public:
     // member above. A const reference only requires ObjectMap to be
     // declared, not complete.
     explicit Value(const ObjectMap& obj) : type(OBJECT), objectVal(std::make_shared<ObjectMap>(obj)) {}
+    // And the same by MOVE, because without it every dict literal in the
+    // language was built twice. evalDict() has always written
+    // `return Value(std::move(obj));` -- which, with only the const-ref
+    // overload above to bind to, moved nothing: it copied the vector of
+    // entries (a std::string and a 208-byte Value each) and the hash index,
+    // then destroyed the original. The `std::move` read as if it did the
+    // right thing, which is why it survived.
+    //
+    // An rvalue reference parameter has exactly the same completeness
+    // requirement as the const reference above -- a reference parameter needs
+    // ObjectMap DECLARED, not complete -- so the GCC 11 problem the comment
+    // above describes does not come back. docs/interpreter-performance.md §9.
+    explicit Value(ObjectMap&& obj)
+        : type(OBJECT), objectVal(std::make_shared<ObjectMap>(std::move(obj))) {}
     // Adopt an existing map instead of copying it, so several Values can refer
     // to the SAME object. The constructor above always copies, which is right
     // for ordinary dict literals but wrong wherever an object has to hand out

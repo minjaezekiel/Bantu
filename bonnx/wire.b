@@ -265,6 +265,38 @@ def tag($c) {
 
 // ─── Fixed width ────────────────────────────────────────────────────────
 
+// The raw tag as ONE NUMBER -- (field << 3) | wire -- with no dict built.
+//
+// `tag()` above returns {"field", "wire"}, which is the readable form and
+// what this module's own tests use. A schema reader visits tens of thousands
+// of fields and pays an allocation for every one of them, so it gets this
+// instead -- and dispatching on the whole tag is how a C protobuf reader is
+// written anyway: comparing against the constant 34 ("field 4,
+// length-delimited") checks the WIRE TYPE for free, where `$t.field == 4`
+// does not.
+//
+//     $t = wire.tagnum($c);
+//     if ($t == 34) { $s = wire.lenbytes($c); }
+//     else          { wire.skip($c, wire.wtype($t)); }
+def tagnum($c) {
+    $p0 = $c.pos;
+    if ($p0 < $c.end) {
+        $b0 = ord($c.buf[$p0]);
+        if ($b0 < 128) {
+            if ($b0 < 8) { _fail("field number 0 is not a valid tag", $c); }
+            $c.pos = $p0 + 1;
+            return $b0;
+        }
+    }
+    $t = varint($c);
+    if ($t < 8) { _fail("field number 0 is not a valid tag", $c); }
+    return $t;
+}
+
+// The two halves of a raw tag, for the paths that need them.
+def wtype($t) { return $t - floor($t / 8) * 8; }
+def fnum($t)  { return floor($t / 8); }
+
 def fixed32($c) {
     $b0 = u8($c); $b1 = u8($c); $b2 = u8($c); $b3 = u8($c);
     return (($b3 * 256 + $b2) * 256 + $b1) * 256 + $b0;
@@ -293,6 +325,23 @@ def f64($c) { return nd_to_list(nd_frombytes(take($c, 8), "f64le", [1]))[0]; }
 // nested message is read by handing the sub-cursor to the next level down and
 // a weight blob is read by taking its offset and length without copying.
 def region($c) {
+    // One-byte length first, as in varint()/tag()/skip(): a sub-message under
+    // 128 bytes is every attribute, every ValueInfo and every dimension in a
+    // model file, and this is the difference between one interpreted call and
+    // three (region -> varint -> the dict varint_parts used to build).
+    $p0 = $c.pos;
+    if ($p0 < $c.end) {
+        $b0 = ord($c.buf[$p0]);
+        if ($b0 < 128) {
+            $o = $p0 + 1;
+            if ($o + $b0 > $c.end) {
+                _fail("a length-delimited field claims " + str($b0) + " bytes with only " +
+                      str($c.end - $o) + " left", $c);
+            }
+            $c.pos = $o + $b0;
+            return {"buf": $c.buf, "pos": $o, "end": $o + $b0};
+        }
+    }
     $n = varint($c);
     $off = $c.pos;
     if ($off + $n > $c.end) {
@@ -306,6 +355,23 @@ def region($c) {
 // The same, as bytes. Separate so that the common case -- a short string
 // field like a node's op_type -- is one call.
 def lenbytes($c) {
+    // The same one-byte fast path. A node's op_type, a tensor's name and an
+    // attribute's name are all well under 128 bytes, so this is the path a
+    // model file actually takes -- and it replaces three interpreted calls
+    // (lenbytes -> varint -> take) with none.
+    $p0 = $c.pos;
+    if ($p0 < $c.end) {
+        $b0 = ord($c.buf[$p0]);
+        if ($b0 < 128) {
+            $o = $p0 + 1;
+            if ($o + $b0 > $c.end) {
+                _fail("truncated: wanted " + str($b0) + " bytes, " +
+                      str($c.end - $o) + " left", $c);
+            }
+            $c.pos = $o + $b0;
+            return substr($c.buf, $o, $b0);
+        }
+    }
     $n = varint($c);
     return take($c, $n);
 }

@@ -21,10 +21,26 @@
 //  since 1.9. Bantu now matches, and matches itself across platforms.
 //
 //  Implementation: a vector of entries in insertion order, plus a hash index
-//  from key to position. Lookup stays O(1); iteration is a contiguous walk,
-//  which is friendlier to the cache than chasing an unordered_map's buckets.
-//  Erase is O(n) because it has to close the gap and reindex -- deliberate,
-//  since dict deletion is rare and order must survive it.
+//  from key to position -- BUT ONLY ONCE THE MAP IS BIG ENOUGH TO EARN ONE.
+//  Iteration is a contiguous walk, which is friendlier to the cache than
+//  chasing an unordered_map's buckets. Erase is O(n) because it has to close
+//  the gap and reindex -- deliberate, since dict deletion is rare and order
+//  must survive it.
+//
+//  WHY THE INDEX IS LAZY. Keeping it from the first key cost an
+//  unordered_map node allocation and a second copy of the key string on every
+//  insertion, and a hash of the key on every lookup. Measured on this machine
+//  (benchmarks/dictcost.b, 100,000 iterations): a dict literal cost ~0.55 us
+//  PER KEY -- more than a whole interpreted function call at 0.49 us -- so an
+//  eight-key dict cost 4.47 us to build. Bantu dicts are overwhelmingly small:
+//  a protobuf cursor is three keys, an ONNX node is eight, a sua request
+//  object a handful. Below the threshold a linear scan over a contiguous
+//  vector beats hashing, and it allocates nothing.
+//
+//  The index is built the moment the map crosses kIndexAbove and maintained
+//  from then on, so a genuinely large dict -- a word-frequency table, a JSON
+//  document's string pool -- keeps O(1) lookup. A map erased back down to a
+//  small size drops it again.
 // ════════════════════════════════════════════════════════════════════════════
 
 #include "gc.hpp"
@@ -69,46 +85,50 @@ public:
 
     void clear() { items_.clear(); index_.clear(); }
 
+    // A dict literal knows how many keys it has before it builds any of them,
+    // so it can say so and skip the vector's regrowth (1, 2, 4, 8 ... each
+    // copying every entry built so far).
+    void reserve(size_type n) { items_.reserve(n); }
+
     // Inserts at the END when the key is new, which is what makes iteration
     // insertion-ordered. An existing key keeps its original position.
     T& operator[](const std::string& key) {
-        auto it = index_.find(key);
-        if (it != index_.end()) return items_[it->second].second;
-        index_.emplace(key, items_.size());
+        size_type p = findPos(key);
+        if (p != kNone) return items_[p].second;
         items_.emplace_back(key, T());
+        noteInsert();
         return items_.back().second;
     }
 
     iterator find(const std::string& key) {
-        auto it = index_.find(key);
-        return (it == index_.end()) ? items_.end() : items_.begin() + (std::ptrdiff_t)it->second;
+        size_type p = findPos(key);
+        return (p == kNone) ? items_.end() : items_.begin() + (std::ptrdiff_t)p;
     }
     const_iterator find(const std::string& key) const {
-        auto it = index_.find(key);
-        return (it == index_.end()) ? items_.end() : items_.begin() + (std::ptrdiff_t)it->second;
+        size_type p = findPos(key);
+        return (p == kNone) ? items_.end() : items_.begin() + (std::ptrdiff_t)p;
     }
 
-    size_type count(const std::string& key) const { return index_.count(key); }
+    size_type count(const std::string& key) const { return findPos(key) == kNone ? 0 : 1; }
 
     T& at(const std::string& key) {
-        auto it = index_.find(key);
-        if (it == index_.end()) throw std::out_of_range("BantuOrderedMap::at: " + key);
-        return items_[it->second].second;
+        size_type p = findPos(key);
+        if (p == kNone) throw std::out_of_range("BantuOrderedMap::at: " + key);
+        return items_[p].second;
     }
     const T& at(const std::string& key) const {
-        auto it = index_.find(key);
-        if (it == index_.end()) throw std::out_of_range("BantuOrderedMap::at: " + key);
-        return items_[it->second].second;
+        size_type p = findPos(key);
+        if (p == kNone) throw std::out_of_range("BantuOrderedMap::at: " + key);
+        return items_[p].second;
     }
 
     // Returns {iterator, inserted}; an existing key is left untouched, matching
     // std::unordered_map::insert / emplace.
     std::pair<iterator, bool> insert(const value_type& kv) {
-        auto it = index_.find(kv.first);
-        if (it != index_.end())
-            return { items_.begin() + (std::ptrdiff_t)it->second, false };
-        index_.emplace(kv.first, items_.size());
+        size_type p = findPos(kv.first);
+        if (p != kNone) return { items_.begin() + (std::ptrdiff_t)p, false };
         items_.push_back(kv);
+        noteInsert();
         return { items_.end() - 1, true };
     }
     template <typename... Args>
@@ -134,10 +154,48 @@ public:
     bool operator!=(const BantuOrderedMap& o) const { return !(*this == o); }
 
 private:
+    // Past this many entries the hash index earns its allocation; at or below
+    // it, a linear scan over a contiguous vector is faster and allocates
+    // nothing. See the note at the top of this file for the measurement.
+    //
+    // WHY 16. The threshold does not remove the cliff, it moves it: the map
+    // that crosses it pays the index for every key it already has, at once.
+    // So it is placed where the linear scan it replaces is still cheaper than
+    // the interpreter overhead around it. A read of a dict field costs ~0.68
+    // us whatever the map's form (measured both ways); a scan of sixteen short
+    // keys is ~0.13 us, a fifth of that, and invisible. Sixteen also covers
+    // the sizes real Bantu dicts come in -- a sua request or response, a
+    // fitted bkit estimator's state, an ONNX node at eight -- where eight left
+    // a 3.5x cliff one key past the common case.
+    static constexpr size_type kIndexAbove = 16;
+    static constexpr size_type kNone = static_cast<size_type>(-1);
+
+    // The one lookup path. `index_` is empty exactly when the map is in its
+    // small form, so emptiness is the flag -- no separate bool to keep in
+    // step with it.
+    size_type findPos(const std::string& key) const {
+        if (index_.empty()) {
+            for (size_type i = 0; i < items_.size(); i++)
+                if (items_[i].first == key) return i;
+            return kNone;
+        }
+        auto it = index_.find(key);
+        return (it == index_.end()) ? kNone : it->second;
+    }
+
+    // Called after an entry has been appended.
+    void noteInsert() {
+        if (!index_.empty()) { index_.emplace(items_.back().first, items_.size() - 1); return; }
+        if (items_.size() > kIndexAbove) reindex();
+    }
+
     // Positions shift when an entry is removed, so the index is rebuilt whole.
-    // O(n), and only on erase.
+    // O(n), and only on erase and on crossing the threshold. Below the
+    // threshold this DROPS the index rather than rebuilding it, which is how a
+    // map erased back down to a small size returns to the cheap form.
     void reindex() {
         index_.clear();
+        if (items_.size() <= kIndexAbove) return;
         index_.reserve(items_.size());
         for (std::size_t i = 0; i < items_.size(); i++) index_.emplace(items_[i].first, i);
     }

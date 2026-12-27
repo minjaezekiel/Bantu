@@ -96,17 +96,164 @@ It is worth naming the general hazard, because this package is full of
 opportunities for it: **a measurement taken on a broken substrate justifies the
 wrong fix, and justifies it convincingly.**
 
-### 2.3 The schema subset
+### 2.3 The schema subset — **written and measured 2026-12-27**
 
-Only what is needed, hand-written rather than generated:
+Only what is needed, hand-written rather than generated, in `bonnx/schema.b`
+against `wire.b`:
 
 ```
-ModelProto      -> opset_import, graph
+ModelProto      -> ir_version, producer_*, opset_import, graph
 GraphProto      -> node[], initializer[], input[], output[], value_info[]
-NodeProto       -> op_type, name, input[], output[], attribute[]
-AttributeProto  -> name, type, i/f/s/ints/floats/t
-TensorProto     -> dims[], data_type, raw_data | float_data | int64_data
+NodeProto       -> op_type, name, domain, input[], output[], attribute[]
+AttributeProto  -> name, type, f/i/s/t/g/floats/ints/strings/tensors/graphs
+TensorProto     -> dims[], data_type, raw_data | float_data | int64_data | ...
+ValueInfoProto  -> name, type -> tensor_type -> elem_type, shape
 ```
+
+#### 2.3.1 What a parsed model is
+
+Plain dicts and lists, no class tree. A `ModelProto` becomes:
+
+```
+{ir_version, producer_name, producer_version, domain, model_version,
+ doc_string, opset {domain -> version}, opset_import [{domain, version}],
+ graph}
+```
+
+Dicts because they are reference values, so handing a sub-message to the next
+level down costs a pointer; and because a dict prints, which means a failing
+test shows the parse rather than a handle.
+
+**Lists are value values, and that is a trap this package has to know about.**
+`$nodes = $model.graph.node;` copies the list — 2,000 elements for a real
+graph. The elements are dict handles, so it is 2,000 refcount bumps and not
+2,000 deep copies, but it is not free and the executor should index
+`$model.graph.node[$i]` rather than bind the list in a loop.
+
+#### 2.3.2 Initializers are a dict, and `graph.input` is partitioned
+
+Every consumer of an initializer looks it up **by the name a node's input
+refers to**, so the natural form is `{name -> tensor}`, not a list that O6
+would index linearly 2,000 times.
+
+The partition is the part that is easy to get wrong. Through IR version 3 an
+initializer was **also required to appear in `graph.input`**; from IR version 4
+it must not. Both kinds of file exist in the wild, and a loader that reports
+`graph.input` verbatim tells the caller to feed it 160 weight tensors. So:
+
+| field | means |
+|---|---|
+| `graph.input` | what the caller must actually feed — entries shadowed by an initializer removed |
+| `graph.input_all` | exactly what the file listed, in order |
+
+Neither is derivable from the other after the fact, and the useful one gets
+the short name.
+
+A **duplicate initializer name raises.** A dict would otherwise silently keep
+the last one, and "the model loaded but one layer has another layer's weights"
+is the worst class of bug this package can ship.
+
+#### 2.3.3 `AttributeProto.type` is advisory; presence decides
+
+ONNX says an attribute carries its type in field 20. Real exporters have
+shipped files where it is absent, and `type == UNDEFINED` is also what a
+reader sees for a field it skipped. A reader that switches on `type` reads
+nothing from those files and reports an empty attribute rather than an error.
+
+So **which value field arrived decides**, and the declared `type` is kept
+alongside for diagnostics and cross-checked only when both are present. An
+attribute parses to `{name, kind, value, type}` where `kind` is the field that
+was actually there (`"f"`, `"i"`, `"s"`, `"t"`, `"g"`, `"floats"`, `"ints"`,
+`"strings"`, `"tensors"`, `"graphs"`).
+
+Two value fields in one attribute raises: that is a corrupt file, not an
+opset this reader has not seen.
+
+#### 2.3.4 Every storage form of a tensor, including the ones PyTorch never writes
+
+A `TensorProto` holds its payload in `raw_data` **or** in one of the typed
+repeated fields. PyTorch's exporter writes `raw_data`; TensorFlow's converter,
+`onnx.helper.make_tensor` with `raw=False`, and every hand-built test model
+write the typed form. Supporting only `raw_data` would pass every fixture this
+project generates from PyTorch and fail on half of what users bring.
+
+| storage | field | read as |
+|---|---|---|
+| `raw_data` | 9 | `wire.array(region, elem, dims)` — one call, no Bantu per element |
+| `float_data` | 4 | packed fixed32 region, which is the same `wire.array` call |
+| `double_data` | 10 | packed fixed64 region, likewise |
+| `int32_data` | 5 | packed varint |
+| `int64_data` | 7 | packed varint |
+| `uint64_data` | 11 | packed varint |
+| `string_data` | 6 | a list of byte strings; not an array |
+
+**Packed is a hint, not a guarantee.** `[packed = true]` tells an *encoder*
+what to prefer; a conforming encoder may emit the unpacked form, where each
+element is its own tag-and-value. So each typed field is read by wire type:
+wire type 2 is the packed region, and the scalar wire type appends one
+element. Costing nothing, this is the difference between reading a file and
+reading the files one toolchain happens to produce.
+
+#### 2.3.5 `data_type` maps to a numba element name, and refuses by name where it cannot
+
+```
+1 FLOAT -> f32le    6 INT32  -> i32le    11 DOUBLE -> f64le
+2 UINT8 -> u8       7 INT64  -> i64le    12 UINT32 -> u32le
+3 INT8  -> i8       9 BOOL   -> u8       13 UINT64 -> u64le
+4 UINT16-> u16le
+5 INT16 -> i16le
+```
+
+`FLOAT16` (10), `BFLOAT16` (16), `COMPLEX64/128` (14/15) and the float8 types
+**raise at load time, naming the type**, because numba has no dtype that holds
+them and a silent widen would change what the exporting framework computed —
+the whole reason stage 1 added `f32` ([D2]). Half-precision models are common
+enough that the message says so explicitly rather than "unsupported data_type
+10".
+
+`STRING` (8) parses to a list of byte strings, not an array; it appears in
+metadata-ish initializers and in `Constant` attributes, never as a weight.
+
+Integer types widen to numba's `i64` and `BOOL` to `i64` of 0 and 1, because
+those are the dtypes the array library has. That is lossless; the float16 case
+is not, which is why one refuses and the other does not.
+
+#### 2.3.6 External data refuses, and says which file
+
+A `TensorProto` with `data_location == EXTERNAL` keeps its bytes in a sidecar
+file named in `external_data`; models above protobuf's 2 GB message limit are
+all stored this way. Reading it means resolving a relative path out of a model
+file, with the traversal question that implies, and it is not what O2 is for.
+
+What O2 must not do is treat the empty `raw_data` as a tensor of zeros. It
+raises, **naming the tensor and the file it wanted**, so the message tells the
+user what to do (`onnx.load` with `load_external_data=True`, re-save). A
+`segment`ed tensor raises the same way.
+
+#### 2.3.7 Subgraphs recurse, with a depth cap
+
+`If`, `Loop` and `Scan` carry whole `GraphProto`s in their attributes, so
+graph parsing is recursive and the same function reads them. Recursion over
+attacker-supplied input needs a bound: a file can nest a graph attribute as
+deep as it has bytes for, and an interpreted recursion deep enough to exhaust
+the C++ stack is a crash rather than an error. **Depth is capped at 32** and
+exceeding it raises by name. No real model nests past 3.
+
+#### 2.3.8 Weights load eagerly
+
+Measured, not assumed: of a 493 ms load for a 100 MB model, **43 ms is the
+weights** ([O6]). Lazy loading would hold a cursor over the file for the life
+of the model, make every consumer handle a tensor that has no data yet, and
+buy at most those 43 ms. Eager.
+
+#### 2.3.9 O2 validates bytes, not meaning
+
+Whether `op_type` exists, whether shapes agree, whether an attribute is the
+one that operator wants — all of that is O3 and O6, which know the operator
+table. O2's contract is "these bytes became a model, or you were told exactly
+why not". Conflating the two makes both sets of messages worse: a loader that
+refuses an unknown `op_type` cannot load a model to *inspect* what operators
+it needs, which is the first thing anyone does with an import that failed.
 
 ---
 
@@ -223,4 +370,6 @@ catches it.
 | 1 | ~~does the protobuf reader need `pb_`?~~ | **settled 2026-12-27: no.** 100 MB in 493 ms; §2.2 and [O6]. The prediction behind the question was inverted — the field work is ~91 % of the load, not the blobs |
 | 2 | how much of a real export does the O3+O4 set cover? | survey ten exported torchvision models before committing to O5's list |
 | 3 | does `to_module` pattern matching pay for itself? | if fine-tuning an imported model is a real request; otherwise drop it |
-| 4 | external-data models (weights in a sidecar file) | common above 2 GB; needs a path-resolution and sandboxing decision |
+| 4 | external-data models (weights in a sidecar file) | common above 2 GB; needs a path-resolution and sandboxing decision. **O2 refuses them by name**, naming the file it wanted and the `onnx.load(..., load_external_data=True)` round trip that removes them, so nothing is silently wrong while this is open ([O11]) |
+| 5 | differential fixtures against `onnxruntime` | **blocked on a machine with the Python stack.** This one has no `onnx`, `torch` or `onnxruntime` (checked 2026-12-27), so every O1 and O2 fixture is hand-encoded from `onnx.proto3` — a better test of the reader and no test at all of agreement. O3's per-operator fixtures are the first that genuinely need it |
+| 6 | float16 models | refused by name, because widening to f32 would change the bits the exporter computed ([O11]). A real `f16` dtype in numba is the only honest answer, and it is a stage-1 question, not a bonnx one |

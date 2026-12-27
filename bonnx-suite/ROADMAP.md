@@ -78,10 +78,55 @@ first and profiling it would have "proved" that protobuf needs a native family,
 and the conclusion would have been wrong — the language was at fault, not the
 loop. Fixed in the same pass: `interpreter-performance.md` §8.
 
-## Phase O2 — The schema subset
-`ModelProto`, `GraphProto`, `NodeProto`, `AttributeProto`, `TensorProto` —
-hand-written, not generated. Initializer binding, input/output naming,
-`value_info` shapes.
+## Phase O2 — The schema subset ✅
+
+`bonnx/schema.b`, 2026-12-27. Tests: `tests/bonnx_schema_test.b` (156
+assertions) and `tests/bonnx_schema_stress.b` (tier 4).
+
+| Item | How | Test | Status |
+|---|---|---|---|
+| `ModelProto`, `GraphProto`, `NodeProto`, `AttributeProto`, `TensorProto`, `ValueInfoProto` | hand-written against `wire.b`, field numbers as literals so they check against `onnx.proto3` by eye | every message built from hand-encoded bytes | ✅ |
+| initializer binding | a dict keyed by name; a **duplicate name raises** | two initializers of one name | ✅ |
+| input/output naming | `input` is what you must feed, `input_all` is the file verbatim ([O8]) | an IR≤3 graph whose input list repeats its weights | ✅ |
+| `value_info` shapes | numeric, **symbolic** (`"batch_size"`) and unknown dims | all three, plus a type with no shape at all | ✅ |
+| every storage form of a tensor | `raw_data`, `float_data`, `double_data`, `int32_data`, `int64_data`, `uint64_data`, `string_data` | each, **packed and unpacked, and split across two tags** | ✅ |
+| refuse by name | float16, bfloat16, complex, float8, external data, segments, rank > 32 | the message is asserted, not just the raise | ✅ |
+| unknown fields skipped at **every** level | inside model, graph, node, attribute and tensor | five injected fields of every wire type, parse asserted identical | ✅ |
+| subgraphs | `If`/`Loop`/`Scan` recurse, **depth capped at 32** | 40 levels raise instead of exhausting the C++ stack | ✅ |
+
+**What it does beyond the table.** Fields may arrive **in any order**, so a
+tensor's payload is decoded *after* the message loop rather than inside it —
+`raw_data` cannot be read without `data_type` and `dims`, and protobuf does not
+promise those came first ([O9]). `AttributeProto.type` is treated as advisory
+and **presence decides**, because exporters have shipped files that leave it
+unset and a reader that switches on it returns an empty attribute for them
+([O10]). And because protobuf has no magic number, the wrong file *usually
+parses*: a PyTorch `.pt` would have been reported as "no GraphProto", so ZIP,
+JSON, XML and PNG are sniffed and named ([O12]).
+
+**Found by the stress suite, which is the point of having one:** a tensor of
+rank 5,000 surfaced `nd_frombytes`' own error, which names neither the tensor
+nor the file. It now refuses by name at 32.
+
+### What O2 found underneath itself
+The schema layer measured only **1.35× the bare wire walk**, which is the shape
+of "the primitive is slow", not "my code is slow". The primitive was **dict
+construction**: ~0.55 µs a key — more than a whole interpreted function call —
+because `BantuOrderedMap` built its hash index from the first key, and because
+`evalDict` ended `return Value(std::move(obj));` where the only matching
+constructor took a `const&`, so **every dict literal in the language was copied
+whole**. Fixed in the same pass; `interpreter-performance.md` §9 has it.
+
+| | before | after |
+|---|---:|---:|
+| an eight-key dict (an ONNX node) | 10.84 µs | **1.70 µs** |
+| the same, in function-calls' worth | 8.3 | **1.2** |
+| the ONNX schema walk, 28,104 fields | 1,086 / 1,040 / 969 ms | **758 / 733 / 689 ms** |
+
+**1.41× end to end**, interleaved: 1.21× from the interpreter fix and 1.21–1.25×
+from bonnx's own `wire.b` fast paths and inlined `eof`. Raw-tag dispatch was
+measured at a further 1.09× and **declined** — see [O13]. Second phase running
+in which profiling this package produced a fix to the language.
 
 ## Phase O3 — Operators: the MLP set
 `Gemm` `MatMul` `Add` `Mul` `Relu` `Sigmoid` `Tanh` `Softmax` `LogSoftmax`
@@ -142,42 +187,64 @@ catches it.
 
 ## Where to resume
 
-**O0 and O1 done; O2 next.** The wire reader is in `bonnx/wire.b` and knows
-nothing about ONNX — no field numbers, no message names. O2 is where the schema
-arrives, hand-written against that reader.
+**O0, O1 and O2 done; O3 next.** `bonnx/wire.b` knows the wire format,
+`bonnx/schema.b` knows the field numbers, and neither knows an operator. O3 is
+where operators arrive.
 
-### Writing O2
-`ModelProto`, `GraphProto`, `NodeProto`, `AttributeProto`, `TensorProto`, with
-the field numbers the format fixes:
+### What O3 inherits
+A parsed model, already shaped the way an executor wants it:
 
 ```
-ModelProto       ir_version 1  producer_name 2  opset_import 8  graph 7
-GraphProto       node 1  name 2  initializer 5  input 11  output 12  value_info 13
-NodeProto        input 1  output 2  name 3  op_type 4  attribute 5  domain 7
-AttributeProto   name 1  f 2  i 3  s 4  t 5  type 20  floats 7  ints 8  strings 9
-TensorProto      dims 1  data_type 2  name 8  raw_data 9  float_data 4  int64_data 7
+$m.graph.node[$i].op_type                  "Gemm"
+$m.graph.node[$i].input                    ["X", "W", "B"]   -- "" for an omitted optional
+$m.graph.node[$i].attribute["transB"]      {name, kind, value, type}
+$m.graph.initializer["fc1.weight"].data    an f32 ndarray, already the right shape
+$m.graph.input                             what the caller must FEED (not the weights)
+$m.graph.value_info[$i].shape              [1, 3, 224, 224] or ["batch_size", 3, 224, 224]
+$m.opset[""]                               17
 ```
 
-Three things the reader already decided, which O2 should not relitigate:
+### Writing O3
+`Gemm MatMul Add Mul Relu Sigmoid Tanh Softmax LogSoftmax Flatten Reshape
+Transpose Identity Constant`, each table entry supplying **both** `infer`
+(shape) and `run`, with per-operator differential fixtures — a whole-model
+mismatch is nearly undiagnosable while a per-operator one names the culprit.
 
-* **Unknown fields are skipped, not refused.** Every message loop ends in
-  `else { wire.skip($c, $t.wire); }`. A schema reader that raises on a field
-  number it does not know breaks on next year's opset, and the test that pins
-  this is already written.
-* **Keep weights at f32.** `wire.array($region, "f32", $dims)` is the one call
-  per tensor; do **not** copy `btorch/datasets.b`'s
-  `nd_astype(nd_frombytes(...), "f64")` pattern, which exists for u8 image
-  bytes and has its own reason. `nd_frombytes` returns f32 as f32 since
-  2026-12-17 (numba `DECISIONS` N47), so there is nothing left to correct for.
-* **`TensorProto.dims` is `int64`,** which means `wire.packed_varints` when it
-  arrives packed and `wire.varint_i64` when it does not. Both forms are legal
-  and exporters emit both.
+Five things O2 settled, which O3 should not relitigate:
 
-`TensorProto` also carries the typed arrays (`float_data`, `int64_data`) as an
-alternative to `raw_data`; PyTorch's exporter writes `raw_data`, but ONNX files
-produced by other tools do use the typed form, and a packed `float_data` is a
-length-delimited region of fixed32s — which is `wire.array(..., "f32", ...)`
-again, not a loop.
+* **An attribute's `kind` is what arrived, not what field 20 says** ([O10]). Read
+  `$a.value` and check `$a.kind`; do not switch on `$a.type`, which is 0 in
+  files real exporters have shipped.
+* **An omitted optional input is an empty name, not a missing entry.** `Conv`
+  without a bias arrives as `["X", "W", ""]`, and treating `""` as absent
+  shifts every later operand. The test for it is written.
+* **Weights are already f32 and already shaped.** `$t.data` is the array; there
+  is no `nd_astype` to do and no reshape. Do not copy
+  `btorch/datasets.b`'s `nd_astype(nd_frombytes(...), "f64")`, which exists for
+  u8 image bytes and has its own reason.
+* **A shape entry may be a string.** `"batch_size"` is a symbolic dimension, kept
+  by name on purpose ([O8]) so that a shape error can say which one. Shape
+  inference has to handle number, string and null.
+* **Refusing an unknown `op_type` belongs to O3, not the loader** ([O12]). The
+  loader must keep loading models whose operators it cannot run, because
+  inspecting *which* operators a failed import needs is the first thing anyone
+  does.
 
-A per-message test file per phase, as O1 has, rather than one `bonnx_test.b`:
-the suites stay readable and a failure names the message.
+### Two things the next phase should know about the language
+* **`nd_frombytes` has no offset/length pair**, so `wire.array()` copies each
+  region once via `substr`. Measured and declined twice now (~20 ms of a 493 ms
+  load). Revisit only if the header cost ever comes down far enough to make the
+  weights the majority.
+* **Lists are still copied by value on every read.** `$nodes = $m.graph.node`
+  copies 2,000 handles. Index `$m.graph.node[$i]` in a loop instead of binding
+  the list. It is the sibling of the string problem fixed in
+  `interpreter-performance.md` §8 and is listed as open in §9.5.
+
+### Differential testing is still blocked
+Tier 2 — agreement with `onnxruntime` to 1e-5 — needs fixtures generated
+offline. **This machine has no `onnx`, no `torch` and no `onnxruntime`**
+(checked 2026-12-27), so every O1 and O2 fixture is hand-encoded from
+`onnx.proto3` instead, which is a better test of the *reader* and no test at all
+of agreement. The `.btsd` fixtures have to come from a machine that has the
+Python stack, and O3's per-operator fixtures are the first ones that genuinely
+need it.

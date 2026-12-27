@@ -1,9 +1,9 @@
 {
   "name": "bonnx",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "bantu": ">=1.4.0",
-  "main": "wire.b",
-  "description": "ONNX model import for Bantu. Phase O1 of nine: the protobuf wire reader, written in Bantu over nd_frombytes -- varints to ten bytes with the 64-bit range checked rather than rounded, tags, wire types 0/1/2/5, length-delimited regions as containment, unknown fields skipped by wire type so next year's opsets still load, and weight payloads handed to nd_frombytes in one call per tensor and kept at f32. No schema yet: O2 adds ModelProto/GraphProto/NodeProto/AttributeProto/TensorProto, O3-O5 the operators, O6 the graph executor. See bonnx-suite/ROADMAP.md.",
+  "main": "schema.b",
+  "description": "ONNX model import for Bantu. Phases O1-O2 of nine. O1 is the protobuf wire reader, written in Bantu over nd_frombytes -- varints to ten bytes with the 64-bit range checked rather than rounded, tags, wire types 0/1/2/5, length-delimited regions as containment, unknown fields skipped by wire type so next year's opsets still load, and weight payloads handed to nd_frombytes in one call per tensor and kept at f32. O2 is the schema: ModelProto, GraphProto, NodeProto, AttributeProto, TensorProto and ValueInfoProto, hand-written with the field numbers as literals. onnx.load(path) gives plain dicts and lists with the weights already f32 and already shaped; fields may arrive in any order, packed and unpacked repeated fields both read, and what cannot be represented -- float16, external data, rank above 32 -- refuses by name rather than loading wrong. O3-O5 add the operators, O6 the graph executor. See bonnx-suite/ROADMAP.md.",
   "keywords": [
     "onnx",
     "protobuf",

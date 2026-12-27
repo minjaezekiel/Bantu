@@ -924,6 +924,154 @@ move completes.
 
 ---
 
+## 9. Phase 4 — a dict key cost more than a function call
+
+Found the same way as phase 3: by profiling something that is *supposed* to be slow and discovering
+the slowness was underneath it. bonnx's ONNX reader builds one dict per protobuf message, and the
+profile said the schema layer was only **1.35×** the bare wire walk it sits on. That is the wrong
+shape for "my code is slow" and the right shape for "the primitive is slow", so the primitives got
+measured instead.
+
+### 9.1 The measurement
+
+`benchmarks/dictcost.b`, 100,000 iterations a row, each row isolating one cost more than the one
+above it. The function-call row is there as the unit to compare against — and it is what made the
+fix obvious:
+
+| operation | cost |
+|---|---:|
+| an interpreted function call | **0.49 µs** |
+| reading a dict field | 0.09 µs |
+| `{}` | 0.40 µs |
+| `{"a": 1}` | 0.98 µs |
+| `{"field": 1, "wire": 2}` — a protobuf tag | 1.49 µs |
+| `{"buf":…, "pos":…, "end":…}` — a cursor | 2.23 µs |
+| eight keys — an ONNX node, a sua request | **4.70 µs** |
+
+**One key cost ~0.55 µs — more than a whole interpreted function call.** At 2.6 GHz that is ~1,400
+cycles to put one short string and one number into a hash map, which no hash map does.
+
+### 9.2 Two causes, both of them visible in the source
+
+**(a) The hash index was built from the first key.** `BantuOrderedMap` is a vector of entries in
+insertion order plus an `unordered_map<string, size_t>` from key to position (§ `ordered_map.hpp`,
+written to fix a *correctness* bug — platform-dependent iteration order — and never profiled). Every
+insertion did:
+
+```cpp
+index_.find(key);                      // hash the key
+index_.emplace(key, items_.size());    // a node allocation + a SECOND heap copy of the key
+items_.emplace_back(key, T());         // the entry itself
+```
+
+So a three-key cursor allocated six times. Bantu dicts are overwhelmingly small, and for a small map
+a linear scan over a contiguous vector beats hashing and allocates nothing at all.
+
+**(b) Every dict literal in the language was built twice.** `evalDict` has always ended:
+
+```cpp
+return Value(std::move(obj));
+```
+
+and the only constructor that could bind to it was
+
+```cpp
+explicit Value(const ObjectMap& obj) : objectVal(std::make_shared<ObjectMap>(obj)) {}
+```
+
+An rvalue binds happily to a const reference, so the `std::move` **moved nothing**: the map was
+copied whole — every key string and every 208-byte `Value`, plus the hash index — and the original
+was then destroyed. The call read as if it did the right thing, which is exactly why it survived
+three performance phases. It is the same class of defect as phase 3's: not a line anyone would flag
+in review, because it looks like the optimisation it fails to be.
+
+### 9.3 The fix
+
+1. **The index is lazy.** It is built the moment a map passes `kIndexAbove` entries and maintained
+   from then on, so a genuinely large dict — a word-frequency table, a JSON string pool — keeps O(1)
+   lookup. Below it, `findPos()` scans. `index_.empty()` *is* the flag, so there is no separate bool
+   to fall out of step with it, and a map erased back down to a small size returns to the cheap form.
+2. **`Value(ObjectMap&&)`.** An rvalue-reference parameter has the same completeness requirement as
+   the const reference beside it — a reference parameter needs `ObjectMap` *declared*, not complete —
+   so the GCC 11 problem recorded in that constructor's comment does not come back.
+3. **`evalDict` reserves.** A dict literal knows its key count before it evaluates a single value,
+   so the vector's 1→2→4→8 regrowth, which copies every entry built so far, is skipped.
+
+### 9.3.1 Where the threshold goes, and why it is 16
+
+The threshold does not remove the cliff, it moves it: whichever map crosses it pays for the index
+for every key it already holds, at once. With `kIndexAbove = 8`, a nine-key dict cost **6.04 µs**
+against **1.70 µs** for eight — a 3.5× cliff one key past the commonest size there is.
+
+So it is placed where the scan it replaces is still cheaper than the interpreter overhead around it.
+A dict field read costs ~0.68 µs in *either* form — measured both ways, and dominated by the
+interpreter, not the lookup. A scan of sixteen short keys is ~0.13 µs, a fifth of that, and
+invisible. Sixteen also spans the sizes real Bantu dicts come in: a cursor at three, an ONNX node at
+eight, a sua request or a fitted bkit estimator in the low teens. `benchmarks/dictcost.b` asserts the
+reads both ways, including a **miss** in a 16-key dict (the scan's worst case: every key compared,
+none matched) and the last key of a 200-key dict (which must stay O(1)).
+
+### 9.4 Results
+
+Interleaved against the previous binary — old, new, old, new — because this machine's load moves the
+absolute numbers by 2–3× between runs and the ratio is the only thing that survives it.
+
+**Dict construction**, normalised to the function-call row measured in the same process, since that
+row moved too:
+
+| | before | after |
+|---|---:|---:|
+| one key | 1.31 µs | **0.14 µs** |
+| two keys — a tag | 3.26 µs | **1.02 µs** |
+| three keys — a cursor | 4.85 µs | **1.24 µs** |
+| eight keys — an ONNX node | 10.84 µs | **1.70 µs** |
+| eight keys, assigned one at a time | 10.50 µs | **6.46 µs** |
+| in function-calls' worth (8 keys) | 8.3 | **1.2** |
+
+**The ONNX schema walk** — 2,000 nodes, 20 tensors, 28,104 fields — three interleaved rounds:
+
+| | ms |
+|---|---:|
+| before, three rounds | 1,086 / 1,040 / 969 |
+| after, three rounds | 758 / 733 / 689 |
+| | **1.41×** |
+
+Of which **1.21×** is this phase (measured old binary against new with the *same* Bantu sources) and
+**1.21–1.25×** is bonnx's own two changes on top, measured on one binary with the modules staged both
+ways.
+
+This is not a bonnx result. It is every dict in every package: arctic's column maps, bkit's fitted
+estimator state, btorch's `state_dict`, sua's request and response objects, and the JSON parser two
+rows above `evalDict` in the same file.
+
+### 9.5 What this does not fix
+
+**The remaining per-field cost is the interpreted call itself.** After the dict fix, a protobuf field
+costs ~28 µs in the reader, and the profile attributes it to calls and statements, not allocation. §2
+deferred a bytecode VM; this is the second phase to end by naming it. Until then a reader of hot
+Bantu code buys its speed by making *fewer calls*, which is what bonnx's `lenbytes`/`region` fast
+paths do — and there is a limit to how far that is worth taking before it damages the code that has
+to be read against a specification.
+
+**Lists are still copied by value on every read**, the sibling of §8's string problem and §8.5's
+open item. `listVal` is a `std::vector<Value>`, so binding `$nodes = $model.graph.node` copies 2,000
+elements. They are handles, so it is 2,000 refcount bumps rather than 2,000 deep copies, but it is
+not free and it has no copy-on-write yet.
+
+### 9.6 The six questions
+
+1. **Is it the real problem?** Yes, and twice over: measured per key, and visible in the source as a
+   `std::move` that moves nothing.
+2. **Is it the best fix, or the easiest?** The easiest was to shrink bonnx's dicts. That would have
+   left every other package paying, and bonnx's dicts are its product.
+3. **Does it break anything?** Iteration order, the reason `BantuOrderedMap` exists, is unchanged:
+   `items_` is still the insertion-ordered vector and is still what iteration walks. The index was
+   only ever a lookup accelerator.
+4. **Is it measured?** Interleaved, three rounds, with the function-call row normalising for load.
+5. **Is it recorded?** Here, in the header of `ordered_map.hpp`, and in the comment on the new
+   constructor — next to the old one, so the next reader sees why both exist.
+6. **What did it cost?** One constant, one `findPos()`, one constructor and one `reserve()`.
+
 ## Sources
 
 - Itanium C++ ABI §2.9.5 and §15.3, *RTTI Layout* and *`__dynamic_cast`* — why a failing cast is a

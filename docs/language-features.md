@@ -523,6 +523,31 @@ if ($page == null) { $page = 1; }
 
 ## Performance
 
+### Building a dict is no longer the most expensive thing in the language (fixed)
+
+A key in a dict literal used to cost ~0.55 µs — more than a whole function call
+at 0.49 µs — so an eight-key dict cost 4.7 µs to build. Two causes, both in the
+interpreter: the hash index behind a dict was built from the very first key,
+paying two heap allocations and two copies of the key string per insertion, and
+`evalDict`'s `return Value(std::move(obj))` bound to a `const&` constructor, so
+**every dict literal in the language was built and then copied whole**.
+
+Fixed 2026-12-27. The index is now built only once a dict passes 16 entries —
+below that a linear scan over the entries is faster and allocates nothing — and
+`Value` has a move constructor for the map. Insertion order, the reason Bantu
+dicts are ordered at all, is unchanged.
+
+```bantu
+$node = {"name": "", "op_type": "", "domain": "", "input": [], "output": [],
+         "attribute": {}, "attribute_order": [], "doc_string": ""};
+// 10.84 us before, 1.70 us after
+```
+
+Dicts of any size got faster; dicts of 2–16 keys, which is nearly all of them,
+got 3–6× faster. `benchmarks/dictcost.b` measures it and
+`docs/interpreter-performance.md` §9 explains it.
+
+
 ### List indexing is no longer O(n) (fixed)
 `$a[$i]` copied the **entire list** to read one element out of the copy, because a `Value`
 holding a list owns its elements inline and evaluation returns values by value. Every loop

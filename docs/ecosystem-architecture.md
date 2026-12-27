@@ -765,6 +765,52 @@ working:
 * **The structural prediction about where the time would go was inverted** —
   [O6]. Three for three now, against btorch phase 9's two-of-three.
 
+<a id="e30"></a>
+### E30 — profiling a package produced a fix to the language, for the second time running
+
+[E29](#e29) was found before `bonnx` O1 was written. This one was found *by*
+`bonnx` O2, and the tell was a number that looked good.
+
+The O2 schema reader builds one dict per protobuf message, so it was profiled
+against the bare wire walk it sits on — and it measured **1.35×** it. That is
+the wrong shape for "my code is slow" and the right shape for "the primitive is
+slow", so the primitives were measured instead:
+
+| operation | cost |
+|---|---:|
+| an interpreted function call | 0.49 µs |
+| reading a dict field | 0.09 µs |
+| **one key in a dict literal** | **0.55 µs** |
+
+One key cost more than a whole function call, and an eight-key dict — an ONNX
+node, a sua request — cost 4.7 µs to build. Two causes, both visible in the
+source. `BantuOrderedMap` built its hash index **from the first key**, so every
+insertion paid an `unordered_map` node allocation and a second heap copy of the
+key string; a three-key cursor allocated six times. And `evalDict` ended
+`return Value(std::move(obj));` where the only constructor that could bind to it
+took a `const ObjectMap&` — so **the move moved nothing and every dict literal
+in the language was copied whole**, then the original destroyed.
+
+Fixed at the root: the index is lazy above 16 entries, `Value` has an
+`ObjectMap&&` overload, and `evalDict` reserves the key count it already knows.
+An eight-key dict went from 10.84 µs to 1.70 µs and the ONNX walk 1.41× faster
+end to end (`interpreter-performance.md` §9). It is every dict in every package
+— arctic's columns, bkit's estimator state, btorch's `state_dict`, sua's request
+and response objects — and it had been there since `BantuOrderedMap` was written
+to fix a *correctness* bug and never profiled.
+
+**The pattern, now twice:** the package at the top of the stack is where the
+language's costs become legible, because it is the first thing to do a cheap
+operation tens of thousands of times. Both of the fixes that came out of
+`bonnx` are in the interpreter and neither is in `bonnx`.
+
+**The corollary for reviews.** Both defects read as correct. `index_.emplace`
+next to `items_.emplace_back` looks like a map maintaining its invariants;
+`Value(std::move(obj))` looks like the optimisation it fails to be. Neither is
+the kind of line anyone flags, and only a measurement with a *unit to compare
+against* — "a key costs more than a call" — makes them visible. That unit is why
+`benchmarks/dictcost.b` leads with a function-call row.
+
 ---
 
 ## 7. The stages
@@ -977,7 +1023,7 @@ Recorded rather than guessed, with the measurement that would settle each.
 | **D3c** reductions | ✅ mostly done, and it turned out not to be about threads at all. Measuring first found a **27x loop-order defect**: `nd_sum` axis 0 took 66 ms where axis 1 took 2.4 ms. Inverting the loops is bit-identical and gives **sum 13.3x, max 16.1x, min 17.1x**, plus 1.83x on the contiguous `max` whose NaN early-return blocked vectorisation (N37). After that the fused sum is at the memory bus (12.46 GB/s), so threading it would buy nothing — only the compute-bound `nd_var`/`nd_std` (0.92 GB/s, a division per element) is still worth threads. `tests/numba_reduce_axis_test.b` 79/79 |
 | **stage 2** the engine field | ✅ done — `"bantu": ">=1.4.0"` parsed and enforced before any file is written; `bantu engine` computes a package's floor from the builtins its sources call; the floor table checked against the running binary, not the sources (E22–E24). The finding that forced it: **v1.3.2 contains no native builtins at all**, so all 11 packages required a binary that had never been released. **Completed 2026-12-16 (E26–E27):** the table was missing `format` and bkit's ten `tree_*` kernels, a builtin the table could not place was being silently skipped rather than reported, the package loop was eleven names typed by hand with bkit not among them, and neither gate was run by CI |
 | **stage 3 (`bkit`)** | ✅ done — K0–K13, 1,839 assertions, six accuracy gates; K13 put it 1.2 points *ahead* of a matched scikit-learn forest at `max_features="sqrt"` ([K91]) |
-| **stage 4 (`bonnx`)** | **in progress** — O0 and O1 done (2026-12-27): `bonnx/wire.b`, the protobuf wire reader, 107 assertions across two suites; a 100 MB model loads in 493 ms and a 10M-parameter tensor in 46 ms, so **no `pb_` native family** ([O6]). O2, the schema, is next. Its recorded blocker, "stage 1 item D2 (f32)", was stale — but *two* real ones were found behind it, both outside bonnx: `nd_frombytes` read f32 as f64 ([E28](#e28), [N47]), and a Bantu string was deep-copied on every read, which made any reader over a model file quadratic ([E29](#e29)) |
+| **stage 4 (`bonnx`)** | **in progress** — O0, O1 and O2 done (2026-12-27): `bonnx/wire.b`, the protobuf wire reader (107 assertions; a 100 MB model loads in 493 ms and a 10M-parameter tensor in 46 ms, so **no `pb_` native family**, [O6]) and `bonnx/schema.b`, the six ONNX messages (156 feature and refusal assertions plus a tier-4 stress suite). O3, the MLP operator set, is next. Its recorded blocker, "stage 1 item D2 (f32)", was stale — but **three** real ones were found behind it, every one outside bonnx: `nd_frombytes` read f32 as f64 ([E28](#e28), [N47]); a Bantu string was deep-copied on every read, which made any reader over a model file quadratic ([E29](#e29)); and a dict key cost more than a function call while every dict literal was copied whole ([E30](#e30)) |
 | **D4** packed GEMM (skinny shapes) | deferred — helps convolution only |
 | **D2b** generic ufunc functors | deferred — helps f32 element-wise only; its benefit was gated behind D4 (E20) |
 

@@ -3458,6 +3458,7 @@ private:
 
     Value evalDict(DictNode* n) {
         ObjectMap obj;
+        obj.reserve(n->pairs.size());   // the key count is known here
         for (auto& [key, val] : n->pairs) {
             obj[key] = evalNode(val);
         }

@@ -141,3 +141,142 @@ may test `$c.pos < $c.end` directly instead of calling `wire.eof($c)`; at
 ~7 µs an interpreted call that is a quarter of the cost of visiting a field,
 and pretending the shape is private would make the module slower for no
 encapsulation anyone can use.
+
+---
+
+### O8 — The schema is dicts and lists, and `graph.input` is the partitioned one
+A parsed model is plain dicts and lists, no class tree. Dicts because they are
+**reference values**, so handing a sub-message down costs a pointer, and
+because a dict prints — a failing test shows the parse rather than a handle.
+
+The one place where the obvious shape is wrong is `graph.input`. Through IR
+version 3 an initializer was *also required* to appear in `graph.input`; from
+IR version 4 it must not. Both kinds of file exist, and a loader that reports
+the field verbatim tells the caller to feed it 160 weight tensors. So:
+
+| field | means |
+|---|---|
+| `graph.input` | what the caller must actually feed |
+| `graph.input_all` | exactly what the file listed, in order |
+
+Neither is recoverable from the other afterwards, so the useful one gets the
+short name.
+
+Initializers are a **dict keyed by name**, not a list, because every consumer
+looks one up by the name a node's input gives — and a **duplicate name raises**.
+A dict would otherwise keep the last one silently, and "the model loaded but
+one layer has another layer's weights" is the worst bug this package could
+ship. It is also the kind of bug that survives every smoke test.
+
+---
+
+### O9 — A tensor's payload is decoded AFTER the message loop, not inside it
+`raw_data` cannot be interpreted without `data_type` and `dims`, and **protobuf
+does not promise they arrived first.** Field order on the wire is the
+encoder's choice; ONNX's own writers happen to emit in field order, which is
+why a reader that decodes inside the loop passes every fixture this project
+generates and fails on a conforming file it has simply never been handed.
+
+So `tensor()` records *where* the bytes are — a cursor, which costs nothing —
+and decodes once the loop has ended and the type is known. The test for it is
+a message written in reverse field order, which is the only way to notice.
+
+The same reasoning covers the repeated fields. `[packed = true]` tells an
+*encoder* what to prefer, not what a decoder may assume, and a packed field may
+legally be **split across several occurrences of its tag**. Every repeated
+numeric field here therefore dispatches on the wire type and concatenates:
+wire type 2 is a packed region, the scalar wire type is one element, and the
+fixed-width ones accumulate as raw bytes so that packed regions, scalar
+elements and any mixture of them decode in one `nd_frombytes` at the end.
+
+---
+
+### O10 — `AttributeProto.type` is advisory; presence decides
+ONNX says an attribute carries its type in field 20. Exporters have shipped
+files where it is absent, and `0` is also what a reader sees for a field it
+skipped — so a reader that switches on `type` returns an *empty attribute*
+for those files rather than an error, which is the worst of both.
+
+Presence decides. The declared type is kept beside the value for diagnostics
+and cross-checked only when both are there. Two value fields in one attribute
+**raise**: `AttributeProto`'s value fields are separate optional fields rather
+than a `oneof`, so protobuf itself does not catch it, and picking one would
+hand an operator the wrong argument.
+
+---
+
+### O11 — What cannot be represented refuses by name, at load time
+Three refusals, each chosen over a plausible silent alternative:
+
+* **float16 and bfloat16 do not widen to f32.** numba has no dtype for them, and
+  widening would change the bits the exporting framework computed — which is
+  the entire reason stage 1 added `f32` ([D2]). Half-precision models are
+  common enough that the message names the type and says what to convert with,
+  rather than "unsupported data_type 10".
+* **External data does not become zeros.** A `TensorProto` with
+  `data_location == EXTERNAL` keeps its bytes in a sidecar file; every model
+  above protobuf's 2 GB limit is stored this way. The refusal names the file it
+  wanted and the `onnx.load(..., load_external_data=True)` round trip that
+  fixes it. Following the path itself means resolving a relative path out of a
+  model file, with the traversal question that implies, and is not what O2 is
+  for.
+* **A rank above 32 refuses by name.** ONNX puts no limit on rank and a numba
+  array holds 32 dimensions. The first version let `nd_frombytes` raise
+  instead, whose message names neither the tensor nor the file — found by the
+  stress suite, which is what a stress suite is for.
+
+Integer types widen to `i64` and `BOOL` to `i64` of 0 and 1, because those are
+the dtypes the array library has and that widening *is* lossless. One refuses
+and the other does not, and the difference is whether information is lost.
+
+---
+
+### O12 — O2 validates bytes, not meaning
+Whether `op_type` exists, whether shapes agree, whether an attribute is the one
+an operator wants: all of that is O3 and O6, which hold the operator table.
+O2's contract is "these bytes became a model, or you were told exactly why
+not".
+
+Conflating the two makes both sets of messages worse. A loader that refuses an
+unknown `op_type` cannot load a model in order to **inspect which operators it
+needs** — the first thing anyone does with an import that failed.
+
+The one exception is sniffing, and it is not a semantic check: protobuf has no
+magic number, so the *wrong file usually parses*. A leading `0x50` is "field
+10, varint"; `ModelProto` has no field 10; the field is skipped as an unknown
+one; and the user is told "no GraphProto" for a PyTorch checkpoint. Four
+comparisons once per load turn that into "this is a ZIP archive, not an ONNX
+model — export with `torch.onnx.export`". ZIP, JSON, XML and PNG are named.
+
+---
+
+### O13 — Raw-tag dispatch was measured and declined; the cheap half was taken
+A protobuf reader in C dispatches on the **whole tag** — comparing against the
+constant 34, "field 4, length-delimited" — rather than on the field number,
+which also checks the wire type for free. `wire.tagnum()` exists and does that,
+with no `{field, wire}` dict built.
+
+Measured on the 28,104-field benchmark, the three candidate savings separate
+cleanly:
+
+| change | gain |
+|---|---|
+| inline `$c.pos < $c.end` instead of calling `wire.eof()` | 1.05–1.11× |
+| one-byte fast paths inside `lenbytes()` and `region()` | (together with the above, 1.21–1.25×) |
+| raw-tag dispatch through the whole schema on top | a further **1.09–1.10×** |
+
+**The first two were taken, the third was not.** The fast paths are inside
+`wire.b` and invisible at the call site; the inlined `eof` is what [O7] made
+the cursor's shape public for. Raw-tag dispatch would scatter `if ($t == 42)`
+through a reader whose entire value is that it can be checked against
+`onnx.proto3` by eye — 9% is not worth that, and after phase 4's dict fix the
+remaining cost is the interpreted call itself, which is an interpreter problem.
+`tagnum()` stays because it is tested and O3's operator dispatch may want it.
+
+**What the profiling actually found was underneath bonnx.** The schema layer
+measured only 1.35× the bare wire walk, which is the shape of "the primitive is
+slow", not "my code is slow" — and the primitive was dict construction, at
+~0.55 µs a key, with every dict literal in the language then copied whole by a
+`std::move` that moved nothing. `interpreter-performance.md` §9 has it. Second
+phase running: **the useful result of profiling this package was a fix to the
+language.**

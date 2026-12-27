@@ -9,6 +9,25 @@ All notable changes to the Bantu programming language are documented in this fil
 
 ### Added
 
+- **[feature] `bonnx` phase O2 — the ONNX schema subset (`bonnx/schema.b`).** `ModelProto`,
+  `GraphProto`, `NodeProto`, `AttributeProto`, `TensorProto` and `ValueInfoProto`,
+  hand-written against O1's wire reader with the field numbers as literals so they can be
+  checked against `onnx.proto3` by eye. `onnx.load(path)` returns a model of plain dicts and
+  lists with its weights already f32 and already shaped. Four properties it gets right on
+  purpose: **fields may arrive in any order**, so a tensor's payload is decoded after the
+  message loop rather than inside it — `raw_data` cannot be read without `data_type` and
+  `dims`, and protobuf does not promise those came first; **packed is a hint**, so every
+  repeated numeric field reads the packed form, the scalar form and a packed field split
+  across several occurrences of its tag; **`AttributeProto.type` is advisory** and presence
+  decides, because exporters have shipped files that leave it unset; and **what cannot be
+  represented refuses by name** — float16 does not silently widen, external data does not
+  become zeros, and the message says which file it wanted. `graph.input` is what the caller
+  must feed, with IR≤3's initializer-shadowed entries removed, and `graph.input_all` is the
+  file verbatim. A duplicate initializer name raises rather than letting one layer take
+  another's weights. 156 feature and refusal assertions in `tests/bonnx_schema_test.b`, plus
+  a tier-4 `tests/bonnx_schema_stress.b` covering a ~100 MB model, a 1,000-node graph, every
+  truncation of a model, and 200 random byte strings.
+
 - **[feature] `bonnx` phase O1 — the protobuf wire reader (`bonnx/wire.b`).** The first
   piece of ONNX import: varints, tags, wire types 0/1/2/5, length-delimited regions and
   weight payloads. It knows nothing about ONNX — no field numbers, no message names — which
@@ -49,6 +68,26 @@ All notable changes to the Bantu programming language are documented in this fil
   to 35 µs — **3×, with nothing native.**
 
 ### Fixed
+
+- **[patch] A dict key cost more than a function call, and every dict literal was built
+  twice.** Found by profiling bonnx's ONNX reader, where the schema layer measured only 1.35×
+  the bare wire walk underneath it — the shape of "the primitive is slow". It was: one key in
+  a dict literal cost ~0.55 µs against 0.49 µs for a whole interpreted function call, so an
+  eight-key dict cost 4.7 µs to build. Two causes. `BantuOrderedMap` built its hash index
+  **from the first key**, paying an `unordered_map` node allocation and a second heap copy of
+  the key string on every insertion — so a three-key cursor allocated six times; the index is
+  now built only once a map passes 16 entries, and below that a linear scan over the
+  contiguous vector is both faster and allocation-free, with iteration order (the reason the
+  type exists) untouched. And `evalDict` ended `return Value(std::move(obj));` where the only
+  constructor that could bind to it took `const ObjectMap&`, so **the move moved nothing and
+  the whole map was copied** — every key string and every 208-byte `Value` — and then
+  destroyed; there is now a `Value(ObjectMap&&)` overload, and `evalDict` reserves the key
+  count it already knows. Interleaved against the previous binary: an eight-key dict 10.84 µs
+  → **1.70 µs**, a two-key protobuf tag 3.26 → **1.02 µs**, a three-key cursor 4.85 →
+  **1.24 µs**, and the ONNX schema walk over 28,104 fields **1.41× faster** end to end. This
+  is every dict in every package: arctic's column maps, bkit's estimator state, btorch's
+  `state_dict`, sua's request and response objects. `benchmarks/dictcost.b` and
+  `docs/interpreter-performance.md` §9.
 
 - **[patch] A string was copied every time it was read, so holding a large one was
   quadratic.** `Value` carried its string payload by value and `evalVariable` returns a
